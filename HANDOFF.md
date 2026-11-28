@@ -86,7 +86,13 @@ _Last updated: 2026-11-28_
     require('react-native')`와 대역을 번갈아) 1.62/1.60·2.74/2.74초, 재대입·구조 분해 2만·4만 개 2.14/2.17·3.44/3.03초, 모듈 객체가
     아닌 선언 2만·4만 개 1.53/1.51·2.35/2.72초(노드 시작 약 0.5초 포함). 중첩 5,000·10,000단계 0.94/0.91·1.15/1.04초이고 호출 스택을
     넘기지 않는다.
-  - 검증: VERIFY_PLACEHOLDER
+  - 검증(`12da1f0`·`8de8f9d`, 부하 20~31): `npm run verify`의 타입 검사·호환성·conformance 352는 통과했다. 제품 테스트 1,439개 중
+    1,438개가 통과하고 커버리지는 라인 99.22·분기 95.34·함수 98.43이다(`js-scan.ts` 99.55/93.53/99.53). 실패 하나는 템플릿·모듈 객체가
+    없는 벽시계 선형 시간 테스트(`js-scan.test.ts` "같은 범위의 var 재선언…", 상한 6초)로, 세 번 모두 8.6~9.2초였다(그중 한 번은
+    `--test-concurrency=2`). 같은 부하에서 main 워크트리의 `npm test`도 같은 테스트가 9.1초로 실패했다. 그 입력의 CPU 시간은
+    main/이 브랜치 0.56/0.55초로 같고, 이 브랜치에서 따로 돌리면 2.1초로 통과한다. 그 실패로 건너뛴 뒤 단계(Phase 0 조인 15, clean
+    build, 스크립트 225, CLI 0/1/2/64·패키지 계약)는 따로 돌려 통과했다. 부하가 없는 CI에서 전체 게이트를 다시 확인해야 한다. GLM
+    리뷰는 `packet-ask`가 없어 실행하지 못했다.
 - 생산자 사본 드리프트는 `node scripts/conformance-drift.mjs <producer>=<checkout> ...`로 본다. 이 후속 직전에는
   cartograph·kartograph의 `http-limitation-scope.json`만 생산자 케이스 차이였고, 나머지는 consumer 전용 케이스 차이
   (`stale-consumer-only`, 드리프트로 셈)였다. tsograph는 그 consumer 전용 `dispatch.validate` 케이스를 실행한다.
