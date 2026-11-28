@@ -179,9 +179,9 @@ interface SuspendedDeclaration {
 }
 
 /**
- * 선언 하나가 react-native 레지스트리를 담았는지 판정할 출처다. 이름별 지도와 달리 선언마다 들고 있어, 한 범위의
- * `const { NativeModules } = require('react-native')`가 다른 범위의 같은 이름 선언(테스트 대역)을 레지스트리로 만들지
- * 않는다.
+ * 선언 하나가 react-native 레지스트리를 담았는지, 모듈 객체를 담았는지 판정할 출처다. 이름별 지도와 달리 선언마다 들고
+ * 있어, 한 범위의 `const { NativeModules } = require('react-native')`·`const RN = require('react-native')`가 다른 범위의
+ * 같은 이름 선언(테스트 대역)을 레지스트리·모듈 객체로 만들지 않는다.
  */
 interface RegistryOrigin {
   /** 구조 분해한 최상위 속성 이름이다(`{ NativeModules: NM }`의 NativeModules). */
@@ -190,7 +190,42 @@ interface RegistryOrigin {
   readonly specifier?: string;
   /** 구조 분해 원천이 식별자 하나면 그 이름과 토큰 위치다(`= RN`). */
   readonly source?: { readonly name: string; readonly index: number };
+  /**
+   * 초기값이 모듈 객체 하나면 그 specifier다 — `require('spec')` 호출 하나, 네임스페이스 import 변환
+   * `_interopRequireWildcard(require('spec'))`(이름별 지도 `requireModules`와 같은 조건).
+   */
+  readonly module?: string;
+  /** 초기값이 기본 import 변환 `_interopRequireDefault(require('spec'))`이면 그 specifier다(`interopDefaultModules`). */
+  readonly interopDefault?: string;
 }
+
+/**
+ * 모듈 객체 출처 표의 수집 기록 하나다 — 이름 하나의 선언(모듈 객체 출처를 문자열로 실은 `literal` 포함)이나 재대입이다.
+ * 어느 이름이 모듈 객체 이름인지는 수집이 끝나야 알므로 모든 이름의 기록을 남기고, 동결할 때 그 이름의 것만 다시 넣는다.
+ */
+type BindingEvent =
+  | { readonly kind: 'declare'; readonly input: ScopedDeclarationInput }
+  | { readonly kind: 'invalidate'; readonly index: number; readonly floor: number; readonly certainFloor: number };
+
+/**
+ * 위치의 이름을 모듈 객체 출처 표로 해석한 결과다. OUTER_BINDING은 이 파일의 어떤 선언도 그 위치를 차지하지 않았다는
+ * 표시다(import나 전역). undefined는 모듈 객체가 아닌 선언·매개변수가 차지했거나, 재대입·정하지 못한 범위 때문에 어느
+ * 선언인지 정하지 못했다는 뜻이다.
+ */
+type ModuleObjectResolution = ModuleObjectOrigin | typeof OUTER_BINDING | undefined;
+
+/** 모듈 객체를 담은 선언 하나의 출처다(RegistryOrigin 중 모듈 객체 판정에 쓰는 부분). */
+interface ModuleObjectOrigin {
+  /** 초기값이 `require('spec')`로 시작하거나 구조 분해 원천이 `require('spec')`이다(`requireSpecifiers`와 같은 조건). */
+  readonly specifier?: string;
+  /** 초기값이 모듈 객체 하나다(RegistryOrigin.module, `requireModules`와 같은 조건). */
+  readonly module?: string;
+  /** 초기값이 기본 import 변환이다(RegistryOrigin.interopDefault, `interopDefaultModules`와 같은 조건). */
+  readonly interopDefault?: string;
+}
+
+/** ModuleObjectResolution에서 이 파일의 선언이 그 위치를 차지하지 않았다는 표시다. */
+const OUTER_BINDING = 'outer';
 
 /**
  * 레지스트리 출처 표에 다시 넣을 수집 기록 하나다 — 후보 이름의 선언(출처 포함)이나 재대입이다. 수집 순서대로 남긴다.
@@ -225,10 +260,11 @@ interface RegistryRead {
 const REGISTRY_VALUE: BoundName = { name: 'NativeModules' };
 
 /**
- * 레지스트리 출처 표에서 레지스트리를 담았지만 그 위치를 차지했다고 단정할 수 없는 선언의 값이다 — `require('react-native')`
- * 에서 별칭으로 구조 분해한 이름이 파일 어딘가에서 표가 가리지 않는 자리(식 본문 화살표·`catch` 매개변수, 함수·클래스 선언
- * 이름)에도 쓰인다. 그 자리는 바깥 선언을 가리지 않는 기존 한계라, 이 출처를 레지스트리로 확정하면 거짓 사실이 새로 생긴다.
- * 이 값에 닿는 위치는 사실 대신 센다(registryUndecided). 이름이 달라 REGISTRY_VALUE와 한 묶음으로 합쳐지지 않는다.
+ * 레지스트리 출처 표에서 레지스트리를 담았는지 단정할 수 없는 선언의 값이다. 두 경우다. 하나는 `require('react-native')`에서
+ * 별칭으로 구조 분해한 이름이 파일 어딘가에서 표가 가리지 않는 자리(식 본문 화살표·`catch` 매개변수, 함수·클래스 선언 이름)에도
+ * 쓰이는 경우다 — 그 자리는 바깥 선언을 가리지 않는 기존 한계라, 이 출처를 레지스트리로 확정하면 거짓 사실이 새로 생긴다. 다른
+ * 하나는 구조 분해 원천이 이름으로만 react-native 모듈 객체인 경우다(nameOnlyRegistrySource). 이 값에 닿는 위치는 쓰임마다 사실
+ * 대신 센다(registryUndecided). 이름이 달라 REGISTRY_VALUE와 한 묶음으로 합쳐지지 않는다.
  */
 const REGISTRY_AT_RISK_VALUE: BoundName = { name: 'NativeModules?' };
 
@@ -337,6 +373,15 @@ interface ScanContext {
   readonly namespaceImports: ReadonlyMap<string, string>;
   /** `import * as NAME from 'react-native'`의 NAME 목록이다. */
   readonly reactNativeNamespaces: ReadonlySet<string>;
+  /** 이름별 선언·재대입 기록이다(수집 순서). 수집이 끝나면 모듈 객체 이름의 것으로 모듈 객체 출처 표를 만든다. */
+  readonly bindingEvents: Map<string, BindingEvent[]>;
+  /**
+   * 모듈 객체 출처 표다 — 이름별 지도(`requireSpecifiers`·`requireModules`·`interopDefaultModules`·import)가 모듈 객체로
+   * 아는 이름의 선언을 `scopes`와 같은 범위로 넣고, 모듈 객체를 담은 선언에만 그 출처를 문자열 값(`literal`)으로 준다.
+   * 그래서 위치의 이름을 차지한 선언이 모듈 객체인지를 블록 범위·`var` 끌어올림·재대입·매개변수 규칙으로 답한다.
+   * 수집이 끝난 뒤에 만든다(수집 중에는 undefined다).
+   */
+  moduleObjectScopes?: ScopedBindingTable;
   readonly unstableAliasNames: ReadonlySet<string>;
   defaultExport?: BoundName;
 }
@@ -538,6 +583,7 @@ function createBoundContext(source: string): ScanContext {
     namespaceImports,
     reactNativeNamespaces: new Set([...namespaceImports].flatMap(([name, specifier]) =>
       specifier === 'react-native' ? [name] : [])),
+    bindingEvents: new Map(),
     unstableAliasNames: new Set(tokens.filter((token, index) =>
       token.kind === 'identifier' && tokens[index - 1]?.text !== 'as' &&
       (!['(', '<'].includes(tokens[index + 1]?.text ?? '') ||
@@ -546,6 +592,7 @@ function createBoundContext(source: string): ScanContext {
   };
   collectBindings(context);
   context.scopes.freeze();
+  context.moduleObjectScopes = moduleObjectTable(context);
   context.registryScopes = replayRegistryEvents(context);
   validateRegistryReads(context);
   context.moduleBindings = context.scopes.moduleBindings();
@@ -590,7 +637,7 @@ function registryCandidateNames(tokens: readonly JsToken[]): Set<string> {
 function isRegistryOrigin(context: ScanContext, name: string, origin: RegistryOrigin | undefined): boolean {
   if (origin === undefined) return false;
   if (origin.property === 'NativeModules' && origin.source !== undefined &&
-    isReactNativeNamespace(context, context.reactNativeNamespaces, origin.source.name, origin.source.index)) {
+    isReactNativeNamespace(context, origin.source.name, origin.source.index)) {
     return true;
   }
   if (origin.property === 'NativeModules' && origin.specifier === 'react-native') return true;
@@ -684,16 +731,46 @@ function replayRegistryEvents(context: ScanContext): ScopedBindingTable {
     }
     // 표의 추적 초기값 위치를 선언 번호로 써서 동결 뒤 값이 살아남은 레지스트리 선언을 가린다. 다른 모듈 require에서 온
     // 선언은 그 specifier를 문자열 값(`literal`) 자리에 둔다 — 이 표에는 문자열 상수가 없고, 모듈 값·`hidesModule` 판정에 닿지
-    // 않는다(importedFromOtherModule만 읽는다).
-    const value = registryValueFor(context, event.input.name, event.origin);
+    // 않는다(importedFromOtherModule만 읽는다). 원천이 이름으로만 모듈 객체인 구조 분해는 REGISTRY_AT_RISK_VALUE로 넣고, 이름으로
+    // 레지스트리를 읽던 때처럼 값이 살아남지 못하면(재대입·같은 범위의 다른 값 재선언) 그 선언도 하나 센다.
+    const nameOnly = nameOnlyRegistrySource(context, event.origin);
+    const value = registryValueFor(context, event.input.name, event.origin) ?? (nameOnly ? REGISTRY_AT_RISK_VALUE : undefined);
     const other = otherModuleRequire(event.input.name, event.origin);
-    table.declare(value === REGISTRY_VALUE
+    table.declare(value === REGISTRY_VALUE || (nameOnly && value === REGISTRY_AT_RISK_VALUE)
       ? { ...event.input, value, initializerStart: registryDeclarations++ }
       : value !== undefined ? { ...event.input, value } : other === undefined ? event.input : { ...event.input, literal: other });
   });
   table.freeze();
   context.counts.escapedModuleReferences += registryDeclarations - table.trackedInitializerStarts().length;
   return table;
+}
+
+/**
+ * 레지스트리 구조 분해(`const { NativeModules } = RN`·`{ NativeModules: NM } = RN`)의 원천 식별자가 이름으로는 react-native
+ * 모듈 객체지만 그 위치에서는 아닌지 본다 — 다른 함수의 `require('react-native')` 선언과 이름만 같은 대역·재대입한 바인딩·선언
+ * 없는 전역이거나, 어느 선언인지 정하지 못한 위치다. 전에는 이름으로 레지스트리를 읽어 그 이름의 쓰임마다 사실을 냈다. 이제
+ * 그 선언에 REGISTRY_AT_RISK_VALUE를 줘 레지스트리로 읽지 않되, 쓰임(멤버 접근·계산 접근·값으로 넘긴 이름, 재대입 뒤 접근)과
+ * 거기서 만든 바인딩의 쓰임을 하나씩 `js-binding-scope:` 첫 수로 센다 — 한 번만 세면 여러 사실이 수 하나로 줄어든다. 확실한
+ * 매개변수가 차지한 원천은 인자라 세지 않는다(전에도 레지스트리가 아니었다). 정하지 못한 목록의 매개변수나 매개변수 구간 안의
+ * 더 안쪽 선언이 차지한 원천은 이름 판정의 매개변수 검사(isShadowed)가 레지스트리로 읽지 않았지만 모듈 객체일 수 있어 센다.
+ */
+function nameOnlyRegistrySource(context: ScanContext, origin: RegistryOrigin | undefined): boolean {
+  if (origin?.property !== 'NativeModules' || origin.source === undefined) return false;
+  const { name, index } = origin.source;
+  return !certainlyParameter(context, name, index) && reactNativeNamespaceName(context, name) &&
+    !isReactNativeNamespace(context, name, index);
+}
+
+/**
+ * 위치의 이름을 확실한 매개변수가 차지하는지 본다 — 함수 머리인지 정하지 못한 목록(`wrap(RN)` 뒤 다음 줄 블록)은 매개변수가
+ * 아닐 수 있고, 매개변수 구간 안의 더 안쪽 선언(이름 있는 함수식 본문의 `const RN = require('react-native')`)은 매개변수를
+ * 이긴다. 둘 다 아니고 확실한 매개변수가 차지하면 그 위치의 값은 인자다.
+ */
+function certainlyParameter(context: ScanContext, name: string, index: number): boolean {
+  const certainFloor = context.paramShadows.innermostCertainFrom(name, index);
+  if (certainFloor === undefined) return false;
+  const resolution = context.scopes.resolve(name, index, certainFloor);
+  return resolution.claimed && resolution.parameter === true;
 }
 
 /**
@@ -1127,6 +1204,7 @@ function invalidateBinding(context: ScanContext, name: string, index: number, un
   const floor = uncertain ? Infinity : context.paramShadows.innermostFrom(name, index) ?? -Infinity;
   const certainFloor = context.paramShadows.innermostCertainFrom(name, index) ?? -Infinity;
   context.scopes.invalidate(name, index, floor, certainFloor);
+  recordBindingEvent(context, name, { kind: 'invalidate', index, floor, certainFloor });
   if (context.registryCandidates.has(name)) {
     // 레지스트리 바인딩에 무엇을 대입했는지(레지스트리를 다시 넣었을 수도 있다) 스캔은 모른다 — 대상이 확실하지 않은
     // 재대입으로 넣어, 그 바인딩의 접근을 사실로도 조용한 누락으로도 두지 않고 센다.
@@ -1551,7 +1629,7 @@ function collectDeclaration(
           return cursor - 1;
         }
       }
-      // `const X = require('spec')…`의 specifier다 — 이 선언의 레지스트리 출처로도 싣는다.
+      // `const X = require('spec')…`의 specifier다 — 이 선언의 레지스트리·모듈 객체 출처로도 싣는다.
       let origin: RegistryOrigin | undefined;
       if (declarator && tokens[cursor]?.text === '=') {
         const required = readRequireSpecifier(tokens, cursor + 1);
@@ -1560,9 +1638,11 @@ function collectDeclaration(
           context.requireSpecifiers.set(token.text, required);
           if (endsExpression(tokens, cursor + 4) && !isShadowed(context, 'require', cursor + 1)) {
             context.requireModules.set(token.text, required);
+            origin = { specifier: required, module: required };
           }
         }
-        recordInteropRequire(context, token.text, cursor + 1);
+        const interop = recordInteropRequire(context, token.text, cursor + 1);
+        if (interop !== undefined) origin = { ...origin, ...interop };
         const bound = readModuleExpression(context, cursor + 1);
         if (bound !== undefined && endsExpression(tokens, bound.endIndex)) {
           declareName(context, token.text, scope, { value: bound.value, initializerStart: cursor + 1 }, origin);
@@ -1635,12 +1715,47 @@ function declareName(
     ...(undecidedAt !== undefined ? { undecidedAt } : redeclared ? { undecidedAt: varAt } : {}),
   };
   context.scopes.declare({ ...input, ...extra });
+  // 모듈 객체 출처 표에는 범위와 모듈 객체 출처만 넣는다 — 어느 이름이 모듈 객체 이름인지는 수집이 끝나야 안다.
+  const moduleObject = moduleObjectLiteral(origin);
+  recordBindingEvent(context, name, {
+    kind: 'declare',
+    input: moduleObject === undefined ? input : { ...input, literal: moduleObject },
+  });
   // 레지스트리 출처 표에는 범위와 출처만 넣는다 — 수집 중에는 그때까지 본 import로 출처를 정한다(replayRegistryEvents).
   if (context.registryCandidates.has(name)) {
     context.registryEvents.push({ kind: 'declare', input, ...(origin === undefined ? {} : { origin }) });
     const value = registryValueFor(context, name, origin);
     context.registryScopes.declare(value === undefined ? input : { ...input, value });
   }
+}
+
+/** 이름 하나의 선언·재대입 기록을 수집 순서대로 남긴다(moduleObjectTable이 모듈 객체 이름의 것만 다시 넣는다). */
+function recordBindingEvent(context: ScanContext, name: string, event: BindingEvent): void {
+  const events = context.bindingEvents.get(name);
+  if (events === undefined) context.bindingEvents.set(name, [event]);
+  else events.push(event);
+}
+
+/**
+ * 선언 출처 중 모듈 객체 판정에 쓰는 부분을 표의 문자열 값으로 만든다. 모듈 객체 출처가 없으면 undefined다. 같은 가림
+ * 구간의 선언이 모두 같은 문자열일 때만 표가 그 값을 답하므로(문자열 상수와 같은 규칙), 같은 출처의 `var` 재선언은 값을
+ * 지키고 다른 출처·출처 없는 재선언은 값을 지운다.
+ */
+function moduleObjectLiteral(origin: RegistryOrigin | undefined): string | undefined {
+  if (origin?.specifier === undefined && origin?.module === undefined && origin?.interopDefault === undefined) {
+    return undefined;
+  }
+  return JSON.stringify([origin.specifier ?? null, origin.module ?? null, origin.interopDefault ?? null]);
+}
+
+/** moduleObjectLiteral이 만든 문자열을 출처로 되돌린다. */
+function parseModuleObjectLiteral(literal: string): ModuleObjectOrigin {
+  const [specifier, module, interopDefault] = JSON.parse(literal) as [string | null, string | null, string | null];
+  return {
+    ...(specifier === null ? {} : { specifier }),
+    ...(module === null ? {} : { module }),
+    ...(interopDefault === null ? {} : { interopDefault }),
+  };
 }
 
 /** 위치 `at`의 `var` 이름이 그 `var`가 끌어올려지는 함수 본문(`body`)의 매개변수인지 본다. */
@@ -1991,17 +2106,23 @@ const interopHelpers: ReadonlyMap<string, 'default' | 'namespace'> = new Map([
 /**
  * `NAME = HELPER(require('spec'))`(위치 `start`가 HELPER)를 모듈 객체로 기록한다. 네임스페이스 변환은 NAME이 모듈
  * 객체이고, 기본 변환은 `NAME.default`가 기본 export다 — react-native의 기본 export는 모듈 객체다(`import RN`과 같다).
+ * 기록했으면 그 선언의 모듈 객체 출처를 돌려준다(아니면 undefined).
  */
-function recordInteropRequire(context: ScanContext, name: string, start: number): void {
+function recordInteropRequire(
+  context: ScanContext,
+  name: string,
+  start: number,
+): Pick<RegistryOrigin, 'module' | 'interopDefault'> | undefined {
   const { tokens } = context;
   const shape = interopHelpers.get(tokens[start]?.text ?? '');
   const specifier = readRequireSpecifier(tokens, start + 2);
   if (shape === undefined || tokens[start]!.kind !== 'identifier' || tokens[start + 1]?.text !== '(' ||
     specifier === undefined || tokens[start + 6]?.text !== ')' || !endsExpression(tokens, start + 6) ||
     isShadowed(context, 'require', start + 2)) {
-    return;
+    return undefined;
   }
   (shape === 'namespace' ? context.requireModules : context.interopDefaultModules).set(name, specifier);
+  return shape === 'namespace' ? { module: specifier } : { interopDefault: specifier };
 }
 
 /**
@@ -2842,22 +2963,89 @@ function importedFromOtherModule(context: ScanContext, name: string, index: numb
 }
 
 /**
- * 식별자가 react-native 모듈 객체(`import * as RN`·`import RN`·`const RN = require('react-native')`)인지 본다.
- * 같은 이름의 매개변수가 가리면 아니다.
+ * 위치 `index`의 식별자가 react-native 모듈 객체(`import * as RN`·`import RN`·`const RN = require('react-native')`)인지
+ * 본다. 같은 이름의 매개변수가 가리면 아니다.
+ *
+ * 이름 판정(reactNativeNamespaceName)과 그 위치의 판정이 둘 다 모듈 객체일 때만 그렇다. 위치 판정은 그 위치를 차지한 선언의
+ * 초기값이 `require('react-native')`로 시작하거나 react-native 모듈 객체 하나(네임스페이스 import 변환 포함)인지, 차지한 선언이
+ * 없으면 react-native 네임스페이스·기본 import인지다. 그래서 한 함수의 `const RN = require('react-native')`가 다른 함수의
+ * `const RN = mock`·재대입한 바인딩·선언 없는 전역 `RN`을 모듈 객체로 만들지 않는다. 이름 판정도 요구해 결과는 이름 판정의
+ * 부분집합이다 — 식 본문 화살표·`catch` 매개변수와 함수·클래스 선언 이름은 블록 범위 표에 없어(기록된 가림 공백) 위치
+ * 판정만 쓰면 이름 판정이 읽지 않던 자리를 새로 모듈 객체로 읽을 수 있다.
  */
-function isReactNativeNamespace(
+function isReactNativeNamespace(context: ScanContext, name: string, index: number): boolean {
+  if (isShadowed(context, name, index) || !reactNativeNamespaceName(context, name)) return false;
+  const table = context.moduleObjectScopes;
+  // 수집 중에는 표가 없다 — 이름 판정을 잠정 답으로 둔다. 이 답은 수집 중 레지스트리 출처 표에만 들어가고, 그 표는 읽히지
+  // 않은 채 동결 뒤 이 판정으로 다시 만들어진다(replayRegistryEvents).
+  if (table === undefined) return true;
+  const at = moduleObjectAt(context, table, name, index);
+  if (at === OUTER_BINDING) return importedReactNativeNamespace(context, name);
+  return at?.specifier === 'react-native' || at?.module === 'react-native';
+}
+
+/**
+ * 이름 단위 판정이다(위치를 보지 않는다) — react-native 네임스페이스·기본 import 이름이거나, 그 이름의 import가 없고
+ * 파일의 마지막 같은 이름 `require('react-native')` 선언(구조 분해 포함)이 있으면 모듈 객체 이름이다.
+ */
+function reactNativeNamespaceName(context: ScanContext, name: string): boolean {
+  if (importedReactNativeNamespace(context, name)) return true;
+  return !context.importsByLocalName.has(name) && context.requireSpecifiers.get(name) === 'react-native';
+}
+
+/** 이름이 react-native 네임스페이스 import(`import * as RN`)나 기본 import(`import RN`·`import RN = require(…)`)인지 본다. */
+function importedReactNativeNamespace(context: ScanContext, name: string): boolean {
+  return context.reactNativeNamespaces.has(name) || (context.importsByLocalName.get(name) ?? [])
+    .some(({ specifier, exportedName }) => specifier === 'react-native' && exportedName === 'default');
+}
+
+/**
+ * 이름 판정이 모듈 객체로 아는 이름이다 — 네임스페이스 import, react-native 기본 import, `require()`로 시작하는 초기값·
+ * `require()` 원천 구조 분해, import 변환 선언의 이름이다. 모듈 객체 출처 표는 이 이름의 선언만 넣는다(다른 이름은 이름
+ * 판정이 먼저 걸러 위치를 묻지 않는다).
+ */
+function moduleObjectNames(context: ScanContext): Set<string> {
+  const names = new Set([
+    ...context.namespaceImports.keys(), ...context.requireSpecifiers.keys(), ...context.requireModules.keys(),
+    ...context.interopDefaultModules.keys(),
+  ]);
+  for (const name of context.importsByLocalName.keys()) if (importedReactNativeNamespace(context, name)) names.add(name);
+  return names;
+}
+
+/**
+ * 수집 기록 중 모듈 객체 이름(moduleObjectNames)의 선언·재대입을 수집 순서대로 새 표에 넣고 동결한다. 수집 중에는 어느
+ * 이름이 모듈 객체 이름인지 몰라(뒤에 오는 import·`require()`) 기록만 남겼다. 동결할 때 재대입을 모든 선언을 본 해석으로
+ * 다시 반영하는 것은 `scopes`와 같다.
+ */
+function moduleObjectTable(context: ScanContext): ScopedBindingTable {
+  const table = new ScopedBindingTable();
+  for (const name of moduleObjectNames(context)) {
+    for (const event of context.bindingEvents.get(name) ?? []) {
+      if (event.kind === 'declare') table.declare(event.input);
+      else table.invalidate(name, event.index, event.floor, event.certainFloor);
+    }
+  }
+  table.freeze();
+  return table;
+}
+
+/**
+ * 위치 `index`의 이름을 모듈 객체 출처 표로 해석한다(`resolveLocal`과 같은 매개변수 규칙). 그 위치를 차지한 선언이 모듈 객체를
+ * 담았으면 그 출처, 이 파일의 어떤 선언도 차지하지 않았으면 OUTER_BINDING이다. 모듈 객체가 아닌 선언·매개변수가 차지했거나,
+ * 재대입됐거나, 블록 밖 `var`·넓게 잡힌 선언처럼 어느 선언인지 정하지 못하면 undefined다 — 호출자는 모듈 객체로 읽지 않는다.
+ */
+function moduleObjectAt(
   context: ScanContext,
-  namespaceImports: ReadonlySet<string>,
+  table: ScopedBindingTable,
   name: string,
   index: number,
-): boolean {
-  if (isShadowed(context, name, index)) return false;
-  if (namespaceImports.has(name)) return true;
-  const imports = context.importsByLocalName.get(name) ?? [];
-  if (imports.length > 0) {
-    return imports.some(({ specifier, exportedName }) => specifier === 'react-native' && exportedName === 'default');
-  }
-  return context.requireSpecifiers.get(name) === 'react-native';
+): ModuleObjectResolution {
+  const resolution = resolveIn(context, table, name, index);
+  if (!resolution.claimed) return OUTER_BINDING;
+  // 매개변수·정하지 못한 위치(`hidesOuter` 포함)의 해석에는 문자열 값이 없다 — 넓게 잡힌 for 머리 선언의 문장 본문은 import일
+  // 수도 루프 변수일 수도 있다.
+  return resolution.literal === undefined ? undefined : parseModuleObjectLiteral(resolution.literal);
 }
 
 /**
@@ -3015,10 +3203,13 @@ function collectPropertyApi(context: ScanContext, index: number): number {
 /**
  * 속성 자리 토큰 앞 객체가 가리키는 모듈의 specifier다. 객체가 식별자 하나(react-native 모듈 객체, 네임스페이스
  * import, `const X = require('spec')`, 네임스페이스 import 변환), 기본 import 변환 결과의 `X.default`, 인라인
- * `require('spec')`일 때만 알고, 그 밖(더 긴 체인, 다른 호출의 결과, 매개변수가 가린 이름)은 undefined다.
+ * `require('spec')`일 때만 알고, 그 밖(더 긴 체인, 다른 호출의 결과, 매개변수가 가린 이름)은 undefined다. 식별자는
+ * 이름 판정과 그 위치를 차지한 선언(없으면 import)의 판정이 같은 모듈일 때만 안다(isReactNativeNamespace와 같은 규칙).
  */
 function propertyBaseSpecifier(context: ScanContext, index: number): string | undefined {
   const { tokens } = context;
+  // 속성 자리 API는 수집이 끝난 뒤(두 번째 순회)에만 읽는다 — 모듈 객체 출처 표가 있다.
+  const table = context.moduleObjectScopes!;
   const base = tokens[index - 2];
   const requireIsLocal = declaredLocallyAt(context, 'require', index);
   if (base?.text === ')') {
@@ -3040,15 +3231,26 @@ function propertyBaseSpecifier(context: ScanContext, index: number): string | un
       isShadowed(context, object.text, index - 4) || requireIsLocal) {
       return undefined;
     }
-    return context.interopDefaultModules.get(object.text) === 'react-native' ? 'react-native' : undefined;
+    if (context.interopDefaultModules.get(object.text) !== 'react-native') return undefined;
+    const at = moduleObjectAt(context, table, object.text, index - 4);
+    return at !== OUTER_BINDING && at?.interopDefault === 'react-native' ? 'react-native' : undefined;
   }
   if (base?.kind !== 'identifier' || ['.', '?.'].includes(tokens[index - 3]?.text ?? '') ||
     isShadowed(context, base.text, index - 2)) {
     return undefined;
   }
-  if (isReactNativeNamespace(context, context.reactNativeNamespaces, base.text, index - 2)) return 'react-native';
-  return context.namespaceImports.get(base.text) ??
+  // 이름 판정이 react-native 모듈 객체면 그 위치도 그래야 한다 — 위치가 아니라고 다른 모듈(`requireModules`)로 넘어가지 않는다
+  // (결과가 이름 판정의 부분집합으로 남는다).
+  if (reactNativeNamespaceName(context, base.text)) {
+    return isReactNativeNamespace(context, base.text, index - 2) ? 'react-native' : undefined;
+  }
+  const byName = context.namespaceImports.get(base.text) ??
     (requireIsLocal ? undefined : context.requireModules.get(base.text));
+  if (byName === undefined) return undefined;
+  // 위치의 모듈은 선언이 차지하지 않았으면 네임스페이스 import, 차지했으면 그 선언의 모듈 객체다(로컬 `require`면 모른다).
+  const at = moduleObjectAt(context, table, base.text, index - 2);
+  const atPosition = at === OUTER_BINDING ? context.namespaceImports.get(base.text) : requireIsLocal ? undefined : at?.module;
+  return atPosition === byName ? byName : undefined;
 }
 
 /**

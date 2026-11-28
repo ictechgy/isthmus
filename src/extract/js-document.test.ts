@@ -1363,6 +1363,129 @@ test('레지스트리 출처는 이름이 아니라 그 위치를 차지한 선�
   ]);
 });
 
+test('모듈 객체 출처도 이름이 아니라 그 위치를 차지한 선언의 것이다', () => {
+  // 기록된 결함 B2의 남은 부분: react-native 모듈 객체 판정(`require()` 선언·import 변환·import의 이름별 지도)이 이름 단위라,
+  // 한 범위의 `const RN = require('react-native')`나 import가 다른 범위의 같은 이름(대역, 재대입한 바인딩, 선언 없는 전역,
+  // for 머리 변수)을 모듈 객체로 만들어 `RN.NativeModules.B.b()`·`const { NativeModules } = RN` 뒤 접근이 거짓 사실을 냈다.
+  // 이제 사실 없이 그 접근을 `unattributed-js-native-modules:`로 하나씩 센다. 어느 선언인지 정하지 못한 위치(블록 밖 `var`,
+  // 라벨 블록 `var`, 본문이 블록이 아닌 for 머리 선언 뒤)도 사실 대신 센다.
+  for (const text of [
+    "function f() { const RN = require('react-native'); }\nfunction g() { const RN = mock; RN.NativeModules.B.b(); }",
+    "function f() { const RN = require('react-native'); }\nfunction g() { RN.NativeModules.B.b(); }",
+    "import * as RN from 'react-native';\nfunction g() { const RN = mock; RN.NativeModules.B.b(); }",
+    "import RN from 'react-native';\nfunction g() { let RN; RN.NativeModules.B.b(); }",
+    "let RN = require('react-native');\nRN = mock;\nRN.NativeModules.B.b();",
+    "const RN = require('react-native');\nfunction r() { RN = other; }\nfunction g() { RN.NativeModules.A.a(); }",
+    "var _rn = _interopRequireDefault(require('react-native'));\nfunction g() { var _rn = mock; _rn.default.NativeModules.B.b(); }",
+    "var _rn = _interopRequireWildcard(require('react-native'));\nfunction g() { var _rn = mock; _rn.NativeModules.B.b(); }",
+    "const RN = require('react-native');\nfunction g() { const RN = mock; RN.TurboModuleRegistry.get('T'); }",
+    "const RN = require('react-native');\nfunction g() { const RN = mock; RN.requireNativeComponent('V'); }",
+    "const Core = require('expo-modules-core');\nfunction g() { const Core = mock; Core.requireNativeModule('Y'); }",
+    // 전에 `dynamic-module-names:`·`dynamic-component-names:`·`js-binding-scope:`로 세던 접근도 하나씩 이 줄로 옮는다(리뷰 SF2).
+    "const RN = require('react-native');\nfunction g() { const RN = mock; RN.NativeModules[name].go(); }",
+    "const RN = require('react-native');\nfunction g() { const RN = mock; RN.requireNativeComponent(viewName); }",
+    "const RN = require('react-native');\nfunction g() { const RN = mock; use(RN.NativeModules.A); }",
+    "const RN = require('react-native');\nfunction f() { for (const RN of xs) RN.NativeModules.B.b(); }",
+    "import * as RN from 'react-native';\nfor (const RN of xs) RN.NativeModules.B.b();",
+    "if (x) { var RN = require('react-native'); }\nRN.NativeModules.B.b();",
+    "function f() { l: { var RN = require('react-native'); } RN.NativeModules.B.b(); }",
+    "const RN = require('react-native');\nfor (const RN of xs) noop();\nRN.NativeModules.B.b();",
+  ]) {
+    const document = assemble({ 'src/a.js': text });
+    assert.deepEqual(document.facts, [], text);
+    assert.ok(document.limitations.some((line) => line.startsWith('unattributed-js-native-modules: 1 ')), text);
+    assert.ok(!document.limitations.some((line) => /^dynamic-(?:module|component)-names:/u.test(line)), text);
+    assert.ok(bindingScope(document)?.startsWith('js-binding-scope: 0 native module references '), text);
+  }
+  // 그런 원천에서 구조 분해한 `NativeModules`(별칭 포함)는 레지스트리로 읽지 않되, 전에 사실을 내던 쓰임마다 `js-binding-scope:`
+  // 첫 수로 센다 — 멤버 접근, 계산 접근, 값으로 넘긴 이름, 거기서 만든 바인딩의 쓰임이다. 재대입하면 값이 살아남지 못한 그 선언과
+  // 대입 대상도 전처럼 센다. 독립 리뷰 SF1: 구조 분해를 한 번만 세면 쓰임 셋(사실 셋과 js-binding-scope 3)이 수 하나로 줄었다.
+  const tail = 'function f() { const RN = require(\'react-native\'); }\nfunction g() {\n  const RN = mock;\n';
+  for (const [body, count] of [
+    ['  const { NativeModules } = RN;\n  NativeModules.C.c();\n}', 1],
+    ['  const { NativeModules: NM } = RN;\n  NM.C.c();\n}', 1],
+    ['  const { NativeModules } = RN;\n  use(NativeModules.A);\n  use(NativeModules.B);\n  use(NativeModules.C);\n}', 3],
+    ['  const { NativeModules } = RN;\n  NativeModules[a];\n  NativeModules[b];\n  NativeModules[c];\n}', 3],
+    ['  const { NativeModules } = RN;\n  use(NativeModules);\n  if (NativeModules) {}\n}', 2],
+    ['  const { NativeModules } = RN;\n  const C = NativeModules.C;\n  C.go();\n}', 2],
+    ['  let { NativeModules } = RN;\n  NativeModules = other;\n  NativeModules.A.a();\n}', 3],
+    ['  const { NativeModules } = RN;\n}', 0],
+  ] as const) {
+    const document = assemble({ 'src/d.js': tail + body });
+    assert.deepEqual(document.facts, [], body);
+    assert.ok(bindingScope(document)?.startsWith(`js-binding-scope: ${count} native module references `), body);
+    assert.ok(!document.limitations.some((line) => line.startsWith('unattributed-js-native-modules:')), body);
+  }
+  // 원천을 확실한 매개변수가 차지하면 인자라 세지 않는다(main도 조용했다). 함수 머리인지 정하지 못한 목록(`wrap(RN)` 뒤 다음 줄
+  // 블록)이나 이름 있는 함수식 본문의 더 안쪽 `require()` 선언이 차지하면 모듈 객체일 수 있어 센다 — main은 매개변수 검사로 사실도
+  // 계수도 내지 않았다(오라클 모듈 객체 모드 넓은 실행이 찾은 조용한 누락).
+  for (const [text, count] of [
+    ["const RN = require('react-native');\nfunction f(RN) { const { NativeModules } = RN; NativeModules.C.c(); }", 0],
+    ["import * as RN from 'react-native';\nfunction f() {\n  wrap(RN)\n  {\n    const { NativeModules: K } = RN; K.Cam.go();\n  }\n}", 1],
+    ["import * as RN from 'react-native';\n(function RN(x) {\n  {\n    const RN = require('react-native');\n    const { NativeModules: K } = RN; K.Cam.go();\n  }\n})();", 1],
+  ] as const) {
+    const document = assemble({ 'src/p.js': text });
+    assert.deepEqual(document.facts, [], text);
+    assert.ok(bindingScope(document)?.startsWith(`js-binding-scope: ${count} native module references `), text);
+  }
+  // 그 위치를 차지한 모듈 객체 선언·import는 그대로 사실이다 — 선언 앞에 선언된 함수, 클래스 메서드 안 화살표, Babel·TS import
+  // 변환, 같은 범위의 모듈 객체 구조 분해와 거기서 꺼낸 바인딩(수집 중에 만든다), 같은 출처의 `var` 재선언, 형제 함수 각자의
+  // 선언, Expo 모듈 객체, 대역이 없는 함수의 네임스페이스 import(대역이 있는 함수의 접근만 센다).
+  const kept = assemble({
+    'src/k.ts': [
+      'function early() { RN.NativeModules.A.a(); }',
+      "const RN: any = require('react-native');",
+      "var _rn = _interopRequireDefault(require('react-native'));",
+      "var _rw = __importStar(require('react-native'));",
+      'class K { m() { return () => { _rn.default.NativeModules.B.b(); _rw.NativeModules.C.c(); }; } }',
+      'function d() { const { NativeModules } = RN; NativeModules.D.d(); const Cam = NativeModules.Cam; Cam.go(); }',
+      "function f() { const Own = require('react-native'); Own.NativeModules.F.f(); }",
+      "function g() { const Own = require('react-native'); Own.NativeModules.G.g(); }",
+      "const Core = require('expo-modules-core');",
+      "function h() { Core.requireNativeModule('H'); }",
+    ].join('\n'),
+    'src/s.js': "var Same = require('react-native');\nvar Same = require('react-native');\nSame.NativeModules.E.e();",
+    // 이름 판정은 다른 함수의 `require('react-native')`가 정하고, 위치는 네임스페이스 import 변환 선언이 차지한다.
+    'src/w.js': [
+      "function a() { var RN = _interopRequireWildcard(require('react-native')); RN.NativeModules.W.w(); }",
+      "function b() { const RN = require('react-native'); }",
+    ].join('\n'),
+    'src/i.js': [
+      "import * as NS from 'react-native';",
+      'function a() { NS.NativeModules.I.i(); }',
+      'function b() { const NS = mock; NS.NativeModules.Fake.x(); }',
+    ].join('\n'),
+  });
+  assert.deepEqual(factLines(kept).sort(), [
+    'method-invoke A.a@1', 'method-invoke B.b@5', 'method-invoke C.c@5', 'method-invoke Cam.go@6', 'method-invoke D.d@6',
+    'method-invoke E.e@3', 'method-invoke F.f@7', 'method-invoke G.g@8', 'method-invoke I.i@2', 'method-invoke W.w@1',
+    'module-import A@1', 'module-import B@5', 'module-import C@5', 'module-import Cam@6', 'module-import D@6',
+    'module-import E@3', 'module-import F@7', 'module-import G@8', 'module-import H@10', 'module-import I@2',
+    'module-import W@1',
+  ]);
+  assert.ok(kept.limitations.some((line) => line.startsWith('unattributed-js-native-modules: 1 ')), kept.limitations.join('\n'));
+  // 이름 판정이 모듈 객체로 읽지 않던 자리는 그 위치를 차지한 선언이 모듈 객체여도 새로 읽지 않는다(결과는 이름 판정의
+  // 부분집합이다). 여기서 이름 판정은 같은 이름의 마지막 `require('other')`라 아니다 — 식 본문 화살표 매개변수 `RN`은 블록 범위
+  // 표에 없어(기록된 가림 공백) 위치 판정만 쓰면 바깥 `require('react-native')` 선언으로 읽어 거짓 B.b를 내고, `catch (RN)`에서
+  // 구조 분해한 `NativeModules`도 레지스트리로 읽어 거짓 C.c를 낸다. 이름 판정이
+  // react-native 모듈 객체인 이름(같은 이름의 마지막 `require('react-native').default`)도 위치가 아니라고 다른 모듈
+  // (`require('expo-modules-core')` 선언)로 읽지 않는다 — 읽으면 화살표 매개변수 `Core`의 거짓 X가 난다.
+  const nameLevel = assemble({
+    'src/n.js': [
+      "function f() { const RN = require('react-native'); items.map(RN => RN.NativeModules.B.b()); }",
+      "function e() { const RN = require('react-native'); try { x(); } catch (RN) { const { NativeModules } = RN; NativeModules.C.c(); } }",
+      "function g() { const RN = require('other'); }",
+    ].join('\n'),
+    'src/x.js': [
+      "function h() { const Core = require('expo-modules-core'); items.map(Core => Core.requireNativeModule('X')); }",
+      "function k() { const Core = require('react-native').default; }",
+    ].join('\n'),
+  });
+  assert.deepEqual(nameLevel.facts, []);
+  assert.ok(nameLevel.limitations.some((line) => line.startsWith('unattributed-js-native-modules: 2 ')),
+    nameLevel.limitations.join('\n'));
+});
+
 test('레지스트리가 아닌 NativeModules에서 꺼낸 바인딩·구조 분해는 모든 선언을 본 판정으로 거두거나 센다', () => {
   // PR #167 리뷰: 모듈 식 판정이 `NativeModules.X`·`NativeModules['X']`를 출처 없이 바인딩해, jest 대역에서 꺼낸
   // `const Camera = NativeModules['Camera']`의 `Camera.take()`가 module-import 없는 거짓 method-invoke로 남았다. 수집 중에는 뒤에

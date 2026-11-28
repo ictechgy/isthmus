@@ -90,6 +90,46 @@
 
 ### Fixed
 
+- `extract-js` decides whether a name is a module object from the declaration that covers each position, in addition
+  to the name. This covers the react-native module object (`import * as RN`, `import RN`,
+  `const RN = require('react-native')`, the Babel and TypeScript forms `_interopRequireWildcard(…)`/`__importStar(…)`,
+  and `_interopRequireDefault(…)` read through `.default`) and a module object from `require()` of another package
+  (`const Core = require('expo-modules-core')` for `Core.requireNativeModule`). These were read by name only. So one
+  such declaration or import anywhere in a file made every same-name binding the module object. That covered a
+  `const RN = mock` in a test helper, a `let RN` without a value, a reassigned binding (`RN = mock`, also from another
+  function), a `for (const RN of xs)` loop variable and an undeclared global `RN` in another function. They produced
+  false `module-import`, `method-invoke` and `component-require` facts through `RN.NativeModules.X.m()`,
+  `RN.TurboModuleRegistry.get('X')`, `RN.requireNativeComponent('X')` and `Core.requireNativeModule('X')`. A
+  `const { NativeModules } = RN` destructured from such a binding was read as the registry. A position is now a module
+  object only when the name-level reading says so (unchanged) and the position agrees. The position agrees when the
+  declaration that covers it holds that module object, or when no declaration of the file covers it and the name is
+  the import. The block scope, `var` hoisting, parameter and reassignment rules of module bindings apply. Requiring
+  both keeps the facts a subset of the previous ones. Expression-body arrow parameters, `catch` parameters and
+  function or class declaration names are not in the block scope table (a recorded gap). They stay read as before
+  instead of newly reaching an inner `require()` declaration where the name-level reading said no. Positions where the
+  scan cannot tell which declaration applies are no longer read as the module object either. These are a `var` read
+  outside its declaring block or declared in a label block or another block the scan cannot classify, a name after a
+  `for` header declaration whose body is not a block, and a reassigned binding. The scan also reads a same-name class
+  field (`class K { RN = 1 }`) or JSX attribute (`<View RN={1} />`) as a reassignment, so true calls through that
+  binding are counted too. Some of these are true at runtime. Nothing that is no longer read disappears silently. Each property
+  access (`RN.NativeModules`, as for any untraced object, except an assignment target) is counted in
+  `unattributed-js-native-modules:`. A `NativeModules` destructured from such a binding
+  (`const { NativeModules } = RN`, also under an alias) is not read as the registry. Each of its uses that used to
+  produce a fact is counted in `js-binding-scope:`, the rule for an undecided registry declaration: member and
+  computed accesses, the bare name passed as a value, and the uses of a binding made from it. If it is reassigned, the
+  declaration itself is counted once, as before. The same counting now also covers a destructuring source that only an
+  undecided parameter list hides (`wrap(RN)` followed by a block on the next line), or a source where an inner
+  `require()` declaration wins over a named function expression's name. Main read neither a fact nor a count there. A
+  source that a parameter certainly holds is the argument and stays uncounted, as before. Some of those accesses used
+  to be counted elsewhere and move one for one: from `js-binding-scope:` when the module value left the tracked
+  bindings (`const C = RN.NativeModules.Camera`, `use(RN.NativeModules.A)`), from `dynamic-module-names:`
+  (`RN.NativeModules[name]`, or `NativeModules[name]` after such a destructuring) and from `dynamic-component-names:`
+  (`RN.requireNativeComponent(viewName)`). So `dynamic-module-names:` and `dynamic-component-names:` can go down, and
+  `js-binding-scope:` can go down or up. For the 12 published packages listed below and six more
+  (react-native-permissions 5.7.0, react-native-image-picker 8.3.0, react-native-maps 1.29.11,
+  @react-native-community/datetimepicker 9.3.0, react-native-share 12.3.1, react-native-fs 2.20.0), facts, limitations
+  and `--events` output are unchanged. Their module objects are bound at module scope.
+
 - `extract-js` skips regular expression literals inside template interpolations when it looks for the end of a
   template. A quote, backtick, brace or `//` inside such a literal (`` `${s.replace(/"/g, '')}` ``, `/\//g`, `/{/`) was
   read as the start of a string, a nested template, a brace or a line comment, so the template ran on into the code
