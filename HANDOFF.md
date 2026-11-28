@@ -42,8 +42,8 @@ _Last updated: 2026-11-28_
   오라클, 실제 파일 948개, 12개 패키지 비교, 시간)는 [HANDOFF-HISTORY](HANDOFF-HISTORY.md)의 "완료 — extract-js 보간 안 정규식 리터럴
   (PR #168)" 절에 옮겼다.
 - 2026-11-28 브랜치 `ccr-37904670-hxdjsx`(main `4dc8e33`에서 다시 시작, 미푸시 — 푸시·PR은 조정자가 한다): 계열 6차 배치
-  "더 개선할 것을 찾아 개선하라"로 후속 후보의 "extract-js 남은 파일 전역 지도"(기록된 결함 B2의 남은 부분 — react-native 모듈
-  객체 출처가 이름 단위)를 고쳤다(CHANGELOG `[Unreleased]` `### Fixed` 첫 항목, `src/extract/js-scan.ts`).
+  "더 개선할 것을 찾아 개선하라"로 후속 후보에 있던 "extract-js 남은 파일 전역 지도"(기록된 결함 B2의 남은 부분 — react-native 모듈
+  객체 출처가 이름 단위, 지금은 "extract-js 모듈 객체 출처" 항목)를 고쳤다(CHANGELOG `[Unreleased]` `### Fixed` 첫 항목, `src/extract/js-scan.ts`).
   - 결함: 모듈 객체 판정(`isReactNativeNamespace`·`propertyBaseSpecifier`)이 이름별 지도(`requireSpecifiers`·`requireModules`·
     `interopDefaultModules`·import)만 봐서, 한 범위의 `const RN = require('react-native')`나 import가 다른 범위의 같은 이름(대역,
     값 없는 `let`, 재대입, for 머리 변수, 선언 없는 전역)을 모듈 객체로 만들었다.

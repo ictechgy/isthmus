@@ -116,7 +116,7 @@
   counted elsewhere: in `js-binding-scope:` when the module value left the tracked bindings
   (`const C = RN.NativeModules.Camera`, `use(RN.NativeModules.A)`), or in `dynamic-module-names:`
   (`RN.NativeModules[name]`). Those two counts can therefore go down by the accesses that moved. For the 12
-  published packages above and six more (react-native-permissions 5.7.0, react-native-image-picker 8.3.0,
+  published packages listed below and six more (react-native-permissions 5.7.0, react-native-image-picker 8.3.0,
   react-native-maps 1.29.11, @react-native-community/datetimepicker 9.3.0, react-native-share 12.3.1,
   react-native-fs 2.20.0), facts, limitations and `--events` output are unchanged. Their module objects are bound at
   module scope.
