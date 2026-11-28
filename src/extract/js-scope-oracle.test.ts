@@ -58,22 +58,37 @@ interface OracleProgram {
  *   — 별칭은 브리지 API 낱말이 아니라 하한이 아닌 첫 수로 세어야 한다.
  * - `collision`: 본문 뒤에 다른 함수의 레지스트리 별칭 `function alias() { const { NativeModules: M } = RN; }`을 붙인다(본문
  *   줄 번호 그대로). 추적 이름 `M`이 파일 어딘가의 레지스트리 별칭과 같아도 각 위치의 바인딩은 그대로 읽어야 한다.
+ * - `moduleObject`: 추적 이름이 react-native 모듈 객체 `RN`이다 — 모듈 선언 자리에 `require('react-native')`·
+ *   `_interopRequireWildcard(require('react-native'))`를, 호출 자리에 `RN.NativeModules.Cam.go()`를 낸다. `'imported'`는 머리의
+ *   `import * as RN from 'react-native'`가 바깥 모듈 객체이고, `'global'`은 머리에 그 import가 없어 어떤 선언도 차지하지 않은
+ *   위치의 `RN`은 모듈 객체가 아니다 — 본문 뒤에 다른 함수의 `const RN = require('react-native')`를 붙여(본문 줄 번호 그대로)
+ *   파일 어딘가에 같은 이름의 모듈 객체 선언이 있게 한다. 놓친 호출은 `unattributed-js-native-modules:`로 센다.
  */
 interface OracleOptions {
   readonly extended?: boolean;
   readonly registry?: boolean;
   readonly alias?: boolean;
   readonly collision?: boolean;
+  readonly moduleObject?: 'imported' | 'global';
 }
 
-/** 본문 줄로 문서 원문을 만든다. 머리 import는 한 줄에 모은다(줄 번호 그대로). 별칭 충돌 모드는 본문 뒤에 한 줄을 붙인다. */
+/**
+ * 본문 줄로 문서 원문을 만든다. 머리 import는 한 줄에 모은다(줄 번호 그대로). 별칭 충돌 모드와 전역 모듈 객체 모드는 본문 뒤에
+ * 한 줄을 붙인다.
+ */
 function programText(lines: readonly string[], options: OracleOptions = {}): string {
-  const header = options.alias === true
-    ? "import { NativeModules as NM } from 'react-native'; import * as RN from 'react-native';"
-    : options.registry === true || options.collision === true
-      ? "import { NativeModules } from 'react-native'; import * as RN from 'react-native';"
-      : "import { NativeModules } from 'react-native';";
-  const trailer = options.collision === true ? 'function alias() { const { NativeModules: M } = RN; }\n' : '';
+  const header = options.moduleObject === 'imported'
+    ? "import * as RN from 'react-native';"
+    : options.moduleObject === 'global'
+      ? "import { View } from 'react-native';"
+      : options.alias === true
+        ? "import { NativeModules as NM } from 'react-native'; import * as RN from 'react-native';"
+        : options.registry === true || options.collision === true
+          ? "import { NativeModules } from 'react-native'; import * as RN from 'react-native';"
+          : "import { NativeModules } from 'react-native';";
+  const trailer = options.collision === true
+    ? 'function alias() { const { NativeModules: M } = RN; }\n'
+    : options.moduleObject === 'global' ? "function other() { const RN = require('react-native'); }\n" : '';
   return `${header}\n${lines.join('\n')}\n${trailer}`;
 }
 
@@ -94,19 +109,22 @@ const REGISTRY = 'R';
 function generateProgram(random: () => number, options: OracleOptions = {}): OracleProgram {
   const pick = <T>(items: readonly T[]): T => items[Math.floor(random() * items.length)]!;
   const alias = options.alias === true;
-  const registry = options.registry === true || alias;
+  const moduleObject = options.moduleObject !== undefined;
+  const registry = options.registry === true || alias || moduleObject;
   const extended = options.extended === true || registry;
   /**
    * 모듈 값 선언 한 줄이다 — 레지스트리 모드는 레지스트리를 담은 선언 꼴 중 하나다(값은 REGISTRY). 별칭 모드는 별칭 이름으로
    * 레지스트리를 담는 구조 분해 꼴만 낸다(`const NM = require('react-native').NativeModules`는 스캔이 속성 자리 API 초기값으로
-   * 한 번 센다 — 쓰임마다 세지 않아 이 오라클의 호출별 계수 판정 밖이다).
+   * 한 번 센다 — 쓰임마다 세지 않아 이 오라클의 호출별 계수 판정 밖이다). 모듈 객체 모드는 모듈 객체를 담는 초기값 꼴이다.
    */
-  const moduleDeclaration = (kind: string, module: string): string => (alias
-    ? pick([`${kind} { NativeModules: M } = RN;`, `${kind} { NativeModules: M } = require('react-native');`])
-    : registry
-      ? pick([`${kind} M = require('react-native').NativeModules;`, `${kind} { M } = require('react-native');`,
-        `${kind} { M } = RN;`, `${kind} { NativeModules: M } = RN;`])
-      : `${kind} M = NativeModules.${module};`);
+  const moduleDeclaration = (kind: string, module: string): string => (moduleObject
+    ? pick([`${kind} M = require('react-native');`, `${kind} M = _interopRequireWildcard(require('react-native'));`])
+    : alias
+      ? pick([`${kind} { NativeModules: M } = RN;`, `${kind} { NativeModules: M } = require('react-native');`])
+      : registry
+        ? pick([`${kind} M = require('react-native').NativeModules;`, `${kind} { M } = require('react-native');`,
+          `${kind} { M } = RN;`, `${kind} { NativeModules: M } = RN;`])
+        : `${kind} M = NativeModules.${module};`);
   /** 선언한 값이다 — 레지스트리 모드의 모듈 값은 모두 레지스트리다. */
   const declaredValue = (module: string): string => (registry ? REGISTRY : module);
   const lines: string[] = [];
@@ -285,7 +303,7 @@ function generateProgram(random: () => number, options: OracleOptions = {}): Ora
         declare(current, kind, value === null ? null : declaredValue(value));
       }
     } else if (choice < 0.38) {
-      if (registry && !alias && random() < 0.25) {
+      if (registry && !alias && !moduleObject && random() < 0.25) {
         // 레지스트리 멤버로 만든 바인딩이다 — 그 자리의 NativeModules가 레지스트리면 K는 모듈 Cam이고, 대역이면 모듈이 아니다.
         // 선언과 호출은 같은 범위의 이어진 줄이라 K의 기준은 그 범위에서 M이 가리키는 값이다.
         const id = functions++;
@@ -296,9 +314,11 @@ function generateProgram(random: () => number, options: OracleOptions = {}): Ora
       } else {
         // 확장 모드는 템플릿 보간 안 호출도 낸다 — 귀속하지 않고 세어야 한다(레지스트리 이름 그대로는 하한으로 세므로 별칭
         // 모드에서만 낸다).
-        const call = alias && random() < 0.3
-          ? 'log(`${M.Cam.go()}`);'
-          : registry ? 'M.Cam.go();' : extended && random() < 0.3 ? 'log(`${M.go()}`);' : 'M.go();';
+        const call = moduleObject
+          ? 'M.NativeModules.Cam.go();'
+          : alias && random() < 0.3
+            ? 'log(`${M.Cam.go()}`);'
+            : registry ? 'M.Cam.go();' : extended && random() < 0.3 ? 'log(`${M.go()}`);' : 'M.go();';
         calls.push({ line: emit(call, depth), scope: current });
       }
     } else if (choice < 0.44) {
@@ -335,7 +355,8 @@ function generateProgram(random: () => number, options: OracleOptions = {}): Ora
         emit('}', depth);
       } else {
         emit('for (const M of xs)', depth);
-        calls.push({ line: emit(registry ? 'M.Cam.go();' : 'M.go();', depth + 1), scope: loop });
+        const call = moduleObject ? 'M.NativeModules.Cam.go();' : registry ? 'M.Cam.go();' : 'M.go();';
+        calls.push({ line: emit(call, depth + 1), scope: loop });
       }
     } else if (budget > 0 && choice < 0.82) {
       // 메서드 본문 — 다음 줄 `{`의 메서드는 호출 뒤 블록과 구분되지 않는다. 상속절 호출(`extends mixin(M)`)·세미콜론
@@ -393,13 +414,15 @@ function generateProgram(random: () => number, options: OracleOptions = {}): Ora
     const values = declarations !== undefined && !reassigned.has(declarations)
       ? new Set([...declarations.map(({ value }) => value), ...(parameter ? [null] : [])])
       : undefined;
-    // 레지스트리 모드에서 어떤 선언·매개변수도 차지하지 않은 위치는 import한 레지스트리다.
-    const outer = registry && declarations === undefined && !parameter ? REGISTRY : null;
+    // 레지스트리 모드에서 어떤 선언·매개변수도 차지하지 않은 위치는 import한 레지스트리다(전역 모듈 객체 모드는 import가 없다).
+    const outer = registry && options.moduleObject !== 'global' && declarations === undefined && !parameter ? REGISTRY : null;
     // 줄 번호는 앞의 import 줄 하나만큼 밀린다.
     expected.set(call.line + 1, values?.size === 1 ? [...values][0]! : outer);
   }
-  // 레지스트리 모드는 추적 이름 `M`을 `NativeModules`(별칭 모드는 `NM`)로 바꾼다(낱말 경계만 — 다른 이름·문자열 안은 그대로다).
-  const emitted = registry ? lines.map((line) => line.replace(/\bM\b/gu, alias ? 'NM' : 'NativeModules')) : lines;
+  // 레지스트리 모드는 추적 이름 `M`을 `NativeModules`(별칭 모드는 `NM`, 모듈 객체 모드는 `RN`)로 바꾼다(낱말 경계만 — 다른
+  // 이름·문자열 안은 그대로다).
+  const tracked = alias ? 'NM' : moduleObject ? 'RN' : 'NativeModules';
+  const emitted = registry ? lines.map((line) => line.replace(/\bM\b/gu, tracked)) : lines;
   // 한 줄로 낸 머리(`function f(x)\n{`)는 두 줄이다 — 줄 번호를 실제 줄로 다시 센다.
   const text = emitted.join('\n').split('\n');
   return text.length === emitted.length
@@ -431,11 +454,19 @@ function remapLines(
   };
 }
 
-/** 문서의 js-binding-scope 계수다(없으면 0). */
-function bindingScopeCount(text: string): number {
+/**
+ * 문서의 js-binding-scope 계수다(없으면 0). 모듈 객체 모드는 놓친 모듈 객체 접근을 세는 `unattributed-js-native-modules:` 수를
+ * 더한다.
+ */
+function bindingScopeCount(text: string, options: OracleOptions = {}): number {
   const document = createJsFactsDocument([{ path: 'a.tsx', text }], '0', '2026-01-01T00:00:00.000Z', 'p');
-  const line = document.limitations.find((entry) => entry.startsWith('js-binding-scope: '));
-  return line === undefined ? 0 : Number(line.split(' ')[1]);
+  const prefixes = options.moduleObject === undefined
+    ? ['js-binding-scope: ']
+    : ['js-binding-scope: ', 'unattributed-js-native-modules: '];
+  return prefixes.reduce((sum, prefix) => {
+    const line = document.limitations.find((entry) => entry.startsWith(prefix));
+    return sum + (line === undefined ? 0 : Number(line.split(' ')[1]));
+  }, 0);
 }
 
 /**
@@ -448,7 +479,7 @@ function checkProgram(
   program: OracleProgram,
   options: OracleOptions = {},
 ): { readonly problems: string[]; readonly attributed: number; readonly counted: number } {
-  const registry = options.registry === true || options.alias === true;
+  const registry = options.registry === true || options.alias === true || options.moduleObject !== undefined;
   const text = programText(program.lines, options);
   const document = createJsFactsDocument([{ path: 'a.tsx', text }], '0', '2026-01-01T00:00:00.000Z', 'p');
   const problems: string[] = [];
@@ -487,11 +518,11 @@ function checkProgram(
   }
   // 기준이 모듈인 호출을 귀속하지 않았으면 그 호출 자체가 js-binding-scope로 세어져야 한다 — 그 줄을 지우면 계수가
   // 준다(조용히 사라지지 않는다).
-  const total = bindingScopeCount(text);
+  const total = bindingScopeCount(text, options);
   for (const [line, module] of program.calls) {
     if (module === null || invoked.get(line) === module) continue;
     const without = program.lines.map((entry, index) => (index + 2 === line ? entry.replace(/\S.*$/u, 'noop();') : entry));
-    if (bindingScopeCount(programText(without, options)) >= total) {
+    if (bindingScopeCount(programText(without, options), options) >= total) {
       problems.push(`call at line ${line} (expected ${module}) is neither attributed nor counted`);
     } else {
       counted++;
@@ -540,25 +571,31 @@ test('생성한 중첩 프로그램에서 거짓 사실이 없고 기준이 모�
 /**
  * 확장 생성기(템플릿 보간 안 재대입·호출, 속성 자리 이름 뒤 다음 줄 블록), 레지스트리 모드(추적 이름이 `NativeModules`이고
  * 선언이 레지스트리 출처이거나 대역, 레지스트리·대역 멤버로 만든 바인딩), 별칭 모드(추적 이름이 레지스트리 별칭 `NM`, 보간 안
- * 호출 포함), 별칭 충돌 모드(다른 함수의 레지스트리 별칭이 추적 이름과 같다)의 고정 시드다. 위 기본 생성기의 시드와 프로그램은
+ * 호출 포함), 별칭 충돌 모드(다른 함수의 레지스트리 별칭이 추적 이름과 같다), 모듈 객체 모드(추적 이름이 react-native 모듈 객체
+ * `RN`, 바깥이 네임스페이스 import이거나 선언 없는 전역)의 고정 시드다. 위 기본 생성기의 시드와 프로그램은
  * 바꾸지 않는다(난수 소비가 같다 — 지문 비교). PR #167 리뷰 반영 때 되돌림 변형마다 시드 1~40 × 1,500회를 돌려 골랐다: 확장 —
  * 보간 안 for-of 대상을 보지 않는 변형(37만), 보간 안 재대입을 반영하지 않는 변형(4·6·23·25·26·32·37), 보간 안 쓰임을 세지 않는
  * 변형(전부). 레지스트리 — 보간 안 재대입(2·29만), 이름으로 레지스트리를 판정한 변형·정하지 못한 관여를 세지 않는 변형·속성 자리
  * 이름을 함수 머리로 읽는 변형·동결 뒤 검증을 생략·확실 무효로만 거두는 변형·읽기를 수집 중에 판정한 변형·불확실 무효를 빠뜨린
  * 변형(2 포함 거의 전부). 별칭 — 보간 안 별칭을 세지 않는 변형, `require('react-native')` 별칭 출처를 빠뜨린 변형, 이름 판정,
- * 정하지 못한 관여(1·2 포함 거의 전부). 별칭 충돌 — 레지스트리 입구에서 일반 경로로 넘기지 않는 변형(전부). 오라클이 볼 수 없는
+ * 정하지 못한 관여(1·2 포함 거의 전부). 별칭 충돌 — 레지스트리 입구에서 일반 경로로 넘기지 않는 변형(전부). 모듈 객체 두 모드는
+ * 2026-11-28에 되돌림 변형마다 시드 1~4 × 1,500회를 돌려 골랐다 — 모듈 객체를 이름으로 판정한 변형·`require()` 모듈 객체를 이름으로
+ * 판정한 변형·재대입을 반영하지 않는 변형(두 모드 전부), 선언 없는 위치를 이름 판정으로 답한 변형(전역 모드 전부). 오라클이 볼 수 없는
  * 변형(다른 범위 별칭, 레지스트리 재대입의 계수, 뒤 import 재반영, 보간 재대입의 불확실 표시, 살아남지 못한 레지스트리 선언 계수,
  * 잠정 목록 대체 해석, export·구조 분해 사실을 거두지 않는 변형, 다른 모듈 구조 분해 계수, 별칭 후보 입구, 보간 재대입·계수의
- * 정밀도)은 `js-document.test.ts`·`lexer.test.ts`가 잡는다.
+ * 정밀도, 모듈 객체의 이름 판정 생략·수집 중 잠정 판정·기본 import 변환·구조 분해 계수·사실을 잃는 표 누락)은
+ * `js-document.test.ts`·`lexer.test.ts`가 잡는다.
  */
 const SEEDED_OPTIONS: ReadonlyArray<readonly [OracleOptions, readonly number[]]> = [
   [{ extended: true }, [4, 37]],
   [{ registry: true }, [2, 29]],
   [{ alias: true }, [1, 2]],
   [{ collision: true }, [1, 2]],
+  [{ moduleObject: 'imported' }, [1, 2]],
+  [{ moduleObject: 'global' }, [1, 2]],
 ];
 
-test('템플릿 보간·속성 자리 호출 뒤 블록·레지스트리 출처·별칭을 섞은 프로그램에서도 거짓 사실이 없고 놓친 호출은 센다', () => {
+test('템플릿 보간·속성 자리 호출 뒤 블록·레지스트리 출처·별칭·모듈 객체를 섞은 프로그램에서도 거짓 사실이 없고 놓친 호출은 센다', () => {
   for (const [options, seeds] of SEEDED_OPTIONS) {
     let checked = 0;
     let attributed = 0;

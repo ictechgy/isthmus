@@ -469,6 +469,14 @@ NativeModules.Camera`)은 사실을 내지 않고 그 쓰임마다 `js-binding-s
 이름은 API로 읽지 않고 그 접근 수(대입 대상 제외)를 같은 `unattributed-js-native-modules:` 한계로 센다. 이 판정은
 앞 체인 길이와 무관하다. 속성 자리의 이름은 파일 바인딩·별칭 import로도 읽지 않는다(`obj.Camera.take()`의 Camera는
 파일의 `const Camera = …`가 아니다).
+모듈 객체 출처도 이름만이 아니라 위치를 덮는 선언으로 판정한다. 이름 단위 판정(파일 어딘가의 같은 이름 import·`require()`·
+import 변환 선언)이 모듈 객체이고, 그 위치를 덮는 선언이 그 모듈 객체를 담았거나(모듈 바인딩과 같은 블록 범위·`var` 끌어올림·
+매개변수·재대입 규칙) 덮는 선언이 없고 그 이름이 그 import일 때만 모듈 객체로 읽는다(react-native 모듈 객체에서 구조 분해한
+`const { NativeModules } = RN`의 레지스트리 판정도 같다). 이름 단위 판정도 요구하므로 사실은 그 판정만 쓰던 때의 부분집합이다
+— 식 본문 화살표·`catch` 매개변수와 함수·클래스 선언 이름은 아래 가림 공백이라, 위치만 보면 그 자리를 안쪽 `require()` 선언으로
+새로 읽을 수 있다. 같은 이름의 대역·값 없는 `let`·재대입한 바인딩·for 머리 변수·선언 없는 전역과, 어느 선언인지 정하지 못한
+위치(블록 밖 `var`, 라벨 블록 등 분류하지 못한 블록의 `var`, 본문이 블록이 아닌 for 머리 선언 뒤)의 접근은 출처를 모르는 객체처럼
+`unattributed-js-native-modules:`로 세고, 그런 원천의 `const { NativeModules } = RN` 구조 분해도 하나씩 센다.
 비리터럴 이름·메서드는 원문 표현식을 실은 `dynamic: true` 사실로 보존하고,
 계약이 허용하지 않는 리터럴(빈 이름·제어 문자 포함)도 정적 이름이 아니라
 동적 사실로 내린다. Expo 전용 API 이름(`requireNativeModule`·

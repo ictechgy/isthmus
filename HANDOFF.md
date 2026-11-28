@@ -1,6 +1,6 @@
 # Handoff
 
-_Last updated: 2026-11-25_
+_Last updated: 2026-11-28_
 
 현재 재개 정보다. 규칙은 [AGENTS.md](AGENTS.md), 이전 발행·검증 원장은
 [HANDOFF-HISTORY.md](HANDOFF-HISTORY.md)에 보존한다(2026-09-20 인계 원문은 그 파일 끝 절). 과거 Next Steps는
@@ -37,89 +37,56 @@ _Last updated: 2026-11-25_
   PR #167로 main에 squash 머지됐다(`4a3e99d`, 2026-11-23, 미발행, CHANGELOG `[Unreleased]` `### Fixed`). 커밋·리뷰 회차별 근거(되돌림
   변형, 오라클 모드·시드, 12개 패키지 비교, 시간)는 [HANDOFF-HISTORY](HANDOFF-HISTORY.md)의 "완료 — extract-js 레지스트리 출처·템플릿
   보간·속성 자리 호출 (PR #167)" 절에 옮겼다.
-- 2026-11-25 브랜치 `ccr-37904670-hxdjsx`(main `4a3e99d`에서 다시 시작, 미푸시 — 푸시·PR은 조정자가 한다): 계열 5차 배치
-  "더 개선할 것을 찾아 개선하라"로 후속 후보의 "extract-js 보간 경계"(템플릿 보간 안 정규식 리터럴)를 고쳤다(CHANGELOG
-  `[Unreleased]` `### Fixed` 첫 항목, `src/extract/lexer.ts`).
-  - 결함: 보간 건너뛰기(`skipInterpolation`)와 보간 코드 추출(`templateInterpolationCode`)이 정규식 리터럴을 읽지 않아 그 안의
-    `"`·`'`·백틱·`{`·`}`·`//`(`/\//g`)를 문자열·중첩 템플릿·깊이·줄 주석으로 읽었다. 템플릿이 뒤 코드(흔히 파일 끝)까지 이어져 그
-    코드의 사실·계수가 사라졌고(그 코드가 브리지 API 이름을 언급할 때만 하한 입구 하나로 셌다), 삼킴이 안쪽 같은 이름 선언을 가리면
-    거짓 사실도 났다.
-  - 재현(main `4a3e99d`, `node src/cli/main.ts extract-js <file> --project .`): `const Cam = NativeModules.Camera;` 뒤 함수 안
-    `` return `${name.replace(/"/g, '')}`; ``(또는 `/\//g`·`/{/g`)와 그 뒤 `Cam.take();` → `module-import Camera@2`만 있고 한계는 빈
-    배열(참 `method-invoke Camera.take@6`이 조용히 사라짐). `` const q = `${s.replace(/"/g, '')}`; function f() { const M = makeFake();
-    log('"}`'); M.take(); } ``(줄 나눔) → 거짓 `method-invoke Camera.take@7`. 고친 뒤 앞은 참 사실, 뒤는 사실 없음이다.
-  - 고침(아래 PR #168 리뷰 반영 뒤의 규칙): 보간 본문의 코드 단위를 `readInterpolationCode` 하나로 읽는다(두 함수가 같은 경계를
-    찾는다). `/`는 앞 코드가 보간 시작·`(`·`[`·`{`·그 밖의 연산자·구두점(`=`·`=>`·`,`·`?`·접두 `!` 등)이거나 예약어 `case`·`delete`·
-    `do`·`else`·`in`·`instanceof`·`new`·`return`·`throw`·`typeof`·`void`(`.`·`#` 뒤는 아니다)이고, 바로 뒤가 `>`가 아니며(`/>`는 JSX
-    자기 닫음 태그), 같은 줄에서 닫힐 때만 정규식이다. 나머지는 전처럼 나눗셈이다 — 이름(문맥 키워드 `get`·`of`, `await`·`yield`,
-    `.`·`#` 뒤 예약어, 비ASCII 글자가 섞인 이름 포함)·숫자·리터럴·정규식·`)`·`]`·안쪽 블록 `}`·`++`/`--`·후위 `!`(TS non-null)·모든
-    `<`·`=>`가 아닌 `>`(타입 인수) 뒤. 닫히지 않는 후보는 나눗셈이고 바로 뒤 `/`도 나눗셈이다. 닫히지 않은 후보의 경로를 (위치, 문자
-    클래스 안 여부)로 기억해(`RegexFailureMemo`) 한 줄에 그런 후보가 많아도 선형이다 — 판정은 바꾸지 않는다.
-  - 근거: 새 테스트(lexer 2 — 정규식 14꼴·나눗셈 17꼴·줄 경계·선형 읽기 수, 문서 1 — 정규식 다섯 꼴의 참 사실과 가려진 선언의
-    거짓 사실)는 main 렉서에서 실패한다(선형 읽기 수 테스트는 main에도 정규식 판정이 없어 통과한다). 되돌림 변형 25종(기억 없음,
-    문맥 키워드를 식 앞 예약어로, `.` 판정 없음, non-null·`<`·증감·`)`·`]`·비ASCII 판정 없음, 두 함수 각각의 `}`·따옴표·중첩 템플릿
-    뒤 판정, 정규식 끝 뒤 연산자 자리, 정규식 이스케이프·문자 클래스·줄 끝 판정 없음, 공백이 연산자 자리, 두 함수 각각 정규식 읽기
-    없음, `typeof` 없음, 닫히지 않은 후보가 줄 끝까지 삼킴, 클래스 밖 상태만 기억, `.`을 연산자로)이 모두 테스트에 잡힌다.
-  - TypeScript 파서 오라클(스크래치 `fuzz-templates.mjs`: 보간에 정규식·나눗셈·문자열·주석·중첩 템플릿·여러 줄 사슬을 섞은 유효한
-    JS를 만들어 최상위 템플릿 범위와 보간 조각을 AST와 비교): 시드 1~7 × 5,000개(유효한 34,675개)에서 이 브랜치 문제 0, main은
-    시드 1·2의 유효한 4,954·4,961개 중 3,136·3,210개가 틀린다. 손으로 쓴 적대 입력 35개(TS·TSX 포함)를 AST와 비교: 이 브랜치는 유효한 34개 모두 맞고, main은
-    16개가 틀린다(유효하지 않은 1개는 둘 다 TS 복구 파스와 다르다). 실제 파일(12개 패키지, 저장소 `node_modules/typescript/lib`,
-    isthmus `src`·`scripts`, 자매 tsograph `src`·`node_modules`) 중 TS가 오류 없이 파싱하고 템플릿이 있는 948개에서 AST의 최상위
-    템플릿 범위를 모두 같게 읽는다 — main은 3개가 틀린다(react-native `scripts/spm` 둘, tsograph `src/graph/static-pnp.ts:108`의
-    `` `@types/${name.replace(/^@([^/]+)\//u, '$1__')}` ``).
-  - 기존 오라클 생성기 넓은 실행(이 브랜치, × 1,500회, 문제 0): 기본 1~60(68,470개), 확장 1~150(171,468), 레지스트리 1~120(133,749),
-    별칭 1~120(131,509), 충돌 1~120(136,888), 충돌+확장 1~60(68,757) — PR #167 기록과 같은 수다. 모드마다 시드 1~10은 판정·귀속·
-    계수 합이 main과 같다. 생성기는 보간에 정규식을 내지 않아 회귀 확인용이다(고친 꼴은 위 TS 파서 오라클이 본다).
-  - 공개 패키지 12개(PR #165 목록과 같은 판): 사실·`--events` 출력은 main과 같다. 한계 수는 react-native 0.88.1의 js-binding-scope 하한
-    입구 수만 2563 → 2562다 — 토큰이 달라진 파일은 4,857개 중 `scripts/spm/scaffold-package-swift.js`·`spm-pbxproj.js` 둘이고, 앞
-    파일에서 main은 604행 템플릿이 815행 JSDoc 주석 안까지 이어져 주석 속 `import` 낱말을 "import 문이 아닌 `import` 낱말"로 셌다
-    (거짓 입구). 첫 수(66)와 나머지 수는 같다.
-  - 시간(CPU 시간, 세 번의 최솟값, main/이 브랜치): typescript.js 토큰화 0.84~1.02/0.88~0.90초, 추출 2.29/2.25초. 적대 생성기(한 줄
-    템플릿마다 닫히지 않는 후보, 한 템플릿에 후보 다수, 닫히는 정규식 다수, 나눗셈 다수, 줄마다 템플릿, 이스케이프 홀짝) 3만 2천 →
-    25만 6천 배로 늘려도 선형이고 이 브랜치가 main보다 상수배(약 1.2~2배) 느리다.
-  - `npm run verify` 통과(커밋한 헤드, 부하 17~25; 타입 검사, 호환성, conformance 352, 제품 테스트 1,437개·커버리지 라인 99.21/분기
-    95.32/함수 98.42 — `lexer.ts` 99.19/98.54/100, `js-scan.ts` 99.53/93.27/99.51, Phase 0 조인 15, clean build, 스크립트 225, CLI
-    0/1/2/64·패키지 계약). 앞의 두 실행(부하 21~37)은 `js-scan.test.ts`의 선형 시간 테스트(재선언 상한 6초)만 9.5·8.3초로 실패했다 —
-    그 입력에는 템플릿이 없고 CPU 시간은 main/이 브랜치 0.63/0.67초이며, 같은 부하의 main 실행도 같은 테스트가 10.3초로 실패했다
-    (그 main 실행은 5분 시한에 걸려 끝나지 못했다). 그 두 실행에서 건너뛴 뒤 단계(조인·빌드·스크립트·계약)도 따로 통과했다. GLM
-    리뷰는 `packet-ask`가 없어 실행하지 못했다.
-- 2026-11-25 PR #168(헤드 `aaabd72`, 푸시됨) 독립 리뷰 반영(같은 브랜치, 그 위에 커밋, 미푸시). 차단 없음, 고칠 것 3·잔소리 2 — 모두
-  `aaabd72`가 새로 나눗셈을 정규식 시작으로 읽어 템플릿이 뒤 코드를 삼키고 참 사실이 한계 없이 사라지는 꼴이었다(main은 맞게
-  읽었다). 지적마다 main·`aaabd72`·이 커밋에서 TS 파서의 템플릿 범위와 비교했다(범위는 [시작, 끝)).
-  - S1 타입 인수 `>`: `` `${f<T> / 2}"/` ``는 TS·main 10~25, `aaabd72` 10~52, 이 커밋 10~25(`x as Array<T> / 2`·`new Foo<T> / 2`도
-    같다). `.ts`의 `` (n: number) => `${n as Fixed<2> / 100} / ${max}` `` 뒤 `Cam.take()`는 `aaabd72`에서 사라졌고(한계 없음) 이 커밋에서
-    `method-invoke Camera.take@4`다. `=` 바로 뒤가 아닌 `>`를 값 뒤로 본다(`=>`는 연산자 자리) — `<RegExp>/x/`와 `>` 뒤 JSX 글자의
-    `/`는 main처럼 나눗셈이다.
-  - S2 `<Fade in />`: 예약어 이름 속성 뒤 `/>`를 정규식으로 읽었다 — `` `<body>${renderToString(<Fade in />)}</body>` `` 뒤
-    `Camera.take@5`가 `aaabd72`에서 사라졌다. `/` 바로 뒤가 `>`면 정규식으로 읽지 않는다(`<Foo new />`도). `>`로 시작하는 정규식
-    (`/>"/`)은 main처럼 나눗셈이다.
-  - S3 문서 과장: `await`·`yield`를 이름으로 쓴 꼴은 `aaabd72`가 새로 틀린 것이었다(`var await` 뒤 `` `${await / 2}"/` ``: TS·main
-    36~52, `aaabd72` 36~86 — 재현 입력의 위치). 감싼 함수가 async·생성기인지 모르므로 둘을 식 앞 예약어에서 뺐다(이 커밋은 main과
-    같다). CHANGELOG에 정규식 자리를 정확히 적고(모든 `<`가 값 뒤다), main과 같이 나눗셈으로 남는 자리(`if (x) /re/`·`while (x)
-    /re/`·`for (;;) /re/`·`for (m of /re/)`·`[.../re/]`·`a < /re/`·`++/re/.lastIndex`·`<RegExp>/x/`, async 함수 안 `await /re/`)와,
-    main에서 정규식 둘의 오인이 서로 상쇄되던 보간(`` `${f(/"/g, />"/)}` ``)은 하나만 고쳐져 템플릿이 이어질 수 있음을 적었다.
-  - N1 private 이름·비ASCII 이름: `this.#new / 2`·`#in`·`#return`은 `#`을 연산자로, `Δin / 2`·`éreturn / 2`는 비ASCII 글자에서 낱말을
-    끊어 뒤 조각을 예약어로 읽었다. `#`을 `.`처럼(이름 자리) 보고 공백이 아닌 비ASCII 글자를 낱말에 넣는다.
-  - N2 깨진 코드: `` x = `${(/<CR>/}`;/ ``에서 닫히지 않은 후보 뒤 다음 줄의 `/`가 정규식으로 이어져 템플릿이 파일 끝까지 갔다(main 4~13,
-    `aaabd72` 4~15). 닫히지 않은 후보 뒤를 값 뒤로 둔다(이 커밋 4~13, `\n`도 같다).
-  - 근거: 리뷰 입력을 모두 테스트로 넣었다(lexer 나눗셈 꼴 12개 추가·N2 줄 끝 두 개, 문서 테스트 1개 — 다섯 파일의 참 Camera.take).
-    입력 19개가 하나씩 `aaabd72`에서 실패하고 이 커밋에서 통과한다. 되돌림 변형 31종(앞 25종을 새 코드에 맞추고 S1 `>`를 늘
-    연산자·`=>`의 `>`도 값·`/>` 판정 없음·`await`/`yield` 예약어·`#` 연산자·비ASCII 낱말 끊기·닫히지 않은 후보 뒤 연산자 자리를
-    더함)이 모두 잡힌다.
-  - TS 파서 오라클 확장(`fuzz-templates2.mjs`, TSX로 파싱, 타입 인수·JSX 속성(`<Fade in />`·`<Foo new />`·`<a>{x}</a>`)·비교 `<`·`>`·
-    시프트·private 이름·비ASCII·`await`/`yield` 이름·반환 타입 화살표·`/>/g`·`/</g` 추가, main과 비교): 시드 1~7 × 5,000개(유효한
-    34,724개)에서 이 커밋은 틀린 것 0·main 대비 퇴행 0이다(main은 16,544개가 틀리고, `aaabd72`는 시드 1에서 퇴행 624개다). `>`로 시작하고
-    따옴표를 담은 정규식(`/>"/`)까지 섞으면 이 커밋이 틀리는 프로그램은 모두 그 정규식을 담은 것(시드당 287~384개, main도 틀린다)이고,
-    main 대비 퇴행 20개는 모두 위 상쇄 꼴이다. 기존 생성기(`fuzz-templates.mjs`) 시드 1~3 × 5,000개도 문제 0이다.
-  - 실제 파일 948개(위와 같은 묶음)는 이 커밋·`aaabd72` 모두 TS와 같다. 12개 패키지·typescript lib·tsograph `src` 5,268개 파일의
-    토큰 열이 `aaabd72`와 같고, 12개 패키지 출력은 `aaabd72`·main 비교 결과와 같다(사실·`--events` 동일, react-native 2563 → 2562만).
-  - 시간(CPU 시간, main/`aaabd72`/이 커밋): typescript.js 토큰화 0.94/0.84/0.88초, 추출 main 2.06·이 커밋 2.07초. 적대 생성기는 3만 2천
-    → 25만 6천 배에서 선형이다.
-  - `npm run verify` 통과(`f93a11f`, 부하 10~16; 타입 검사, 호환성, conformance 352, 제품 테스트 1,438개·커버리지 라인 99.21/분기
-    95.31/함수 98.42 — `lexer.ts` 99.22/98.58/100, `js-scan.ts` 99.53/93.23/99.51, Phase 0 조인 15, clean build, 스크립트 225, CLI
-    0/1/2/64·패키지 계약). 앞의 세 실행(부하 15~27)은 템플릿이 없는 벽시계 선형 시간 테스트만 실패했다(`js-scan.test.ts` 재선언
-    9.1~10.7초 > 6초, 한 번은 `js-scopes.test.ts` 형제 범위 8.8초 — 렉서를 쓰지 않는다). 그 입력의 CPU 시간은 main/`aaabd72`/이 커밋
-    0.86/0.62/0.75초이고, 따로 돌리면 통과한다. 그 실행에서 건너뛴 뒤 단계도 따로 통과했다.
+- 2026-11-25 extract-js 템플릿 보간 안 정규식 리터럴 수정(후속 후보 "extract-js 보간 경계")과 그 독립 리뷰 반영은 PR #168로 main에
+  squash 머지됐다(`4dc8e33`, 2026-11-26, 미발행, CHANGELOG `[Unreleased]` `### Fixed`). 커밋·리뷰 회차별 근거(되돌림 변형, TS 파서
+  오라클, 실제 파일 948개, 12개 패키지 비교, 시간)는 [HANDOFF-HISTORY](HANDOFF-HISTORY.md)의 "완료 — extract-js 보간 안 정규식 리터럴
+  (PR #168)" 절에 옮겼다.
+- 2026-11-28 브랜치 `ccr-37904670-hxdjsx`(main `4dc8e33`에서 다시 시작, 미푸시 — 푸시·PR은 조정자가 한다): 계열 6차 배치
+  "더 개선할 것을 찾아 개선하라"로 후속 후보의 "extract-js 남은 파일 전역 지도"(기록된 결함 B2의 남은 부분 — react-native 모듈
+  객체 출처가 이름 단위)를 고쳤다(CHANGELOG `[Unreleased]` `### Fixed` 첫 항목, `src/extract/js-scan.ts`).
+  - 결함: 모듈 객체 판정(`isReactNativeNamespace`·`propertyBaseSpecifier`)이 이름별 지도(`requireSpecifiers`·`requireModules`·
+    `interopDefaultModules`·import)만 봐서, 한 범위의 `const RN = require('react-native')`나 import가 다른 범위의 같은 이름(대역,
+    값 없는 `let`, 재대입, for 머리 변수, 선언 없는 전역)을 모듈 객체로 만들었다.
+  - 재현(main `4dc8e33`, `node src/cli/main.ts extract-js <file> --project .`): `function f() { const RN = require('react-native'); }`
+    뒤 `function g() { const RN = mock; RN.NativeModules.B.b(); }` → 거짓 `module-import B@2`·`method-invoke B.b@2`, 한계는
+    js-binding-scope 입구 하나뿐이다. 같은 `g`의 `const { NativeModules } = RN` 뒤 접근, `import * as RN`·`import RN` 뒤 지역 대역·값
+    없는 `let RN`, `let RN = require(…); RN = mock;`, 다른 함수의 재대입, `_interopRequireDefault`·`_interopRequireWildcard` 대역,
+    `RN.TurboModuleRegistry.get`·`RN.requireNativeComponent`, Expo `Core.requireNativeModule`, for 머리 변수도 같다. 고친 뒤 모두 사실
+    없이 `unattributed-js-native-modules: 1`이다.
+  - 고침: 블록 범위 표와 같은 `ScopedBindingTable`을 하나 더 둔다(모듈 객체 출처 표). 수집 중에는 모든 이름의 선언·재대입을
+    기록만 하고(`bindingEvents` — 어느 이름이 모듈 객체 이름인지는 수집이 끝나야 안다), 동결 뒤 이름 판정이 모듈 객체로 아는 이름의
+    기록만 넣는다. 선언의 모듈 객체 출처(`require()`로 시작하는 초기값의 specifier, 모듈 객체 하나, 기본 import 변환)는 그 선언의
+    `literal`로 싣는다 — 같은 출처의 `var` 재선언만 값을 지킨다. 위치 판정과 이름 판정이 둘 다 모듈 객체일 때만 읽어, 결과는 이름
+    판정(main)의 부분집합이다(식 본문 화살표·`catch` 매개변수·함수/클래스 이름은 표에 없어 위치만 보면 새 거짓 사실이 날 수 있다).
+    이름 판정이 react-native인 이름은 위치가 아니라고 다른 모듈(`requireModules`)로 넘어가지 않는다. 읽지 않게 된 접근은
+    `unattributed-js-native-modules:`로 센다 — 속성 자리 접근은 기존 경로가, `{ NativeModules } = RN` 구조 분해는
+    `nameOnlyRegistrySource`가 하나씩 센다.
+  - 근거: 새 테스트(`js-document.test.ts` 1개 — 거짓 사실 18꼴, 유지 사실 21개, 부분집합 가드 3꼴; 오라클 `moduleObject` 두 모드
+    `imported`·`global`, 시드 1·2)는 main에서 실패한다. 되돌림 변형 16종이 모두 테스트에 잡힌다(모듈 객체를 이름으로만, `requireModules`를
+    이름으로만, 기본 import 변환을 이름으로만, 구조 분해 계수 없음, 이름 판정 생략, 재대입 미반영, 선언 없는 위치를 이름으로, 네임스페이스
+    변환 선언을 react-native로 보지 않음, 표에서 `require()` 이름·기본 import 이름 누락, 네임스페이스 변환·`require()` 모듈 출처 누락,
+    정하지 못한 위치를 바깥으로, 이름이 react-native인데 다른 모듈로 넘어감). 수집 중 잠정 답을 바꾼 변형은 관찰할 수 없다 — 그 답은
+    수집 중 레지스트리 출처 표에만 들어가고, 그 표는 읽히지 않은 채 동결 뒤 다시 만들어진다.
+  - 오라클 넓은 실행(이 브랜치, × 1,500회): 모듈 객체 `imported`·`global` 시드 1~60(각 65,345개)에서 문제 0이다. main은 시드 1~3
+    (3,242개)에서 679·1,423개가 틀린다. 기존 모드(기본·확장·레지스트리·별칭·충돌·충돌+확장) 시드 1~10은 판정·귀속·계수 합이 main과
+    같다. 생성 프로그램 105,000개(7모드 × 시드 1~10 × 1,500)에서 이 브랜치의 사실은 main 사실의 부분집합이다(새 사실 0). 모듈 객체
+    두 모드 시드 1~10에서 main의 거짓 method-invoke 3,197·6,956개를 모두 거두고, 오라클 기준이 참인 호출 488·235개(라벨 블록·분류하지
+    못한 블록의 `var`, 블록 밖 `var`, 넓게 잡힌 for 머리 뒤 — 오라클은 끌어올린 `var`를 선언 앞에서도 값으로 본다)는 사실 대신 센다.
+  - 손으로 쓴 적대 입력 54개(재현 꼴, 유지 꼴, 식 본문 화살표·`catch` 매개변수, import와 같은 이름의 안쪽 `require()`, 같은 이름의
+    마지막 선언이 다른 모듈, 형제 함수 각자의 선언, 같은 출처 `var` 재선언, 타입 주석, `__importDefault`, 대입 대상·`typeof`·인자·
+    계산 접근·중첩 패턴)를 main과 비교했다: 새 사실 0, 거둔 사실은 모두 거짓이거나 정하지 못한 위치이고 하나씩 센다. 거둔 접근에서
+    나온 값을 main이 `js-binding-scope:`(`const C = RN.NativeModules.Camera`)·`dynamic-module-names:`(`RN.NativeModules[name]`)로 세던
+    것은 `unattributed-js-native-modules:`로 옮는다(그 둘이 그만큼 줄 수 있다). 깊이 5,000·10,000으로 중첩한 함수(홀수 단계마다
+    대역)에서 main은 접근 5,000·10,000개를 모두 사실로 냈고, 이 브랜치는 참인 맨 바깥 하나만 사실로 내고 나머지를 센다.
+  - 공개 패키지 18개(PR #165 목록 12개와 react-native-permissions 5.7.0·react-native-image-picker 8.3.0·react-native-maps 1.29.11·
+    @react-native-community/datetimepicker 9.3.0·react-native-share 12.3.1·react-native-fs 2.20.0): 사실·한계·`--events` 출력이 main과
+    바이트 단위로 같다(생성 시각 제외). 그중 17개 파일이 `_reactNative.NativeModules` 같은 모듈 객체 속성 접근을 쓴다 — 모두 모듈 범위
+    바인딩이다.
+  - 시간(CPU 시간, 세 번의 최솟값, main/이 브랜치, 부하 13~17): typescript.js 추출 3.44/3.40초. 형제 함수 2만·4만 개(`const RN =
+    require('react-native')`와 대역을 번갈아) 1.62/1.60·2.74/2.74초, 재대입·구조 분해 2만·4만 개 2.14/2.17·3.44/3.03초, 모듈 객체가
+    아닌 선언 2만·4만 개 1.53/1.51·2.35/2.72초(노드 시작 약 0.5초 포함). 중첩 5,000·10,000단계 0.94/0.91·1.15/1.04초이고 호출 스택을
+    넘기지 않는다.
+  - 검증: VERIFY_PLACEHOLDER
 - 생산자 사본 드리프트는 `node scripts/conformance-drift.mjs <producer>=<checkout> ...`로 본다. 이 후속 직전에는
   cartograph·kartograph의 `http-limitation-scope.json`만 생산자 케이스 차이였고, 나머지는 consumer 전용 케이스 차이
   (`stale-consumer-only`, 드리프트로 셈)였다. tsograph는 그 consumer 전용 `dispatch.validate` 케이스를 실행한다.
@@ -131,11 +98,13 @@ _Last updated: 2026-11-25_
   필요하며 출력 계약 설계가 먼저다.
 - 새 공유 suite(열 인코딩, persistence 이름, limitation 접두사 목록): 생산자 8곳이 함께 바뀐다.
 - bridge 문서가 스캔한 target을 밝히는 선택 필드(`scannedTargets` 초안, GRAPH-EXCHANGE)의 생산자 합의.
-- extract-js 남은 파일 전역 지도(2026-11-22 확인, 기존 동작): `NativeModules` 레지스트리 출처는 PR #167에서 선언마다
-  판정하게 됐다(위 현재 상태). react-native **모듈 객체** 판정용 `requireSpecifiers`·`requireModules`·`interopDefaultModules`는
-  아직 이름 단위다 — `function f() { const RN = require('react-native'); } function g() { const RN = mock; RN.NativeModules.B.b(); }`의
-  `B.b`와, 같은 `g`에서 `const { NativeModules } = RN` 뒤 접근은 거짓 사실이다(재현: PR #167 머지 뒤 main `4a3e99d`에서도 그대로, 2026-11-25 확인). 모듈 객체
-  선언도 레지스트리 출처 표처럼 위치를 덮는 선언으로 판정하면 고칠 수 있다(`isReactNativeNamespace`·`propertyBaseSpecifier`).
+- extract-js 모듈 객체 출처: `NativeModules` 레지스트리 출처(PR #167)에 이어 react-native·Expo **모듈 객체** 출처도 2026-11-28
+  브랜치에서 위치를 덮는 선언으로 판정한다(위 현재 상태). 남은 것: 이름 판정을 함께 요구하므로 같은 이름의 마지막 선언이 다른
+  모듈이면(`function f() { const RN = require('react-native'); RN.NativeModules.A.a(); } function g() { const RN = require('other'); }`)
+  f의 참 호출도 전처럼 센다 — 위치만 보려면 먼저 가림 공백(아래)을 메워야 한다. 정하지 못한 위치(라벨 블록·분류하지 못한 블록의
+  `var`, 블록 밖 `var`, 넓게 잡힌 for 머리 뒤, 재대입)의 참 호출은 사실 대신 센다. 원천이 이름으로도 모듈 객체가 아닌 구조 분해
+  (`const { NativeModules } = mock`, 매개변수 원천 포함)는 전처럼 세지 않는다 — `mock.NativeModules.X` 속성 접근은 세는 것과
+  비대칭이다(기존 동작).
 - extract-js 가림 공백(기존 동작): 블록 범위 표에 넣지 않는 이름 — `catch (M)` 매개변수, 함수·클래스 선언 이름, 식 본문
   화살표 매개변수(`M => M.x()`, `(M) => M.x()`) — 은 같은 이름의 바깥 모듈 바인딩을 가리지 않아 그 안의 호출이 바깥 모듈로 귀속될 수
   있다. 레지스트리 이름도 같다(전역 `NativeModules`, import 별칭, `= RN` 별칭 — `(NativeModules) => NativeModules.Camera.take()`가 거짓
@@ -226,15 +195,21 @@ _Last updated: 2026-11-25_
   `unattributed-js-native-modules:`에 들고(react-native 0.88.1에 새 줄, 3), 다른 모듈에서 가져온 원천에서 꺼낸 바인딩의 쓰임이 첫 수에
   든다. `check --strict`·`impact --strict` 결과가 바뀔 수 있다.
 
-- (이 브랜치) 템플릿 보간 안 정규식 리터럴 뒤 코드를 읽는다 — 그 템플릿에 삼켜졌던 뒤 코드의 사실·계수가 나타나고(사실이 늘 수
+- (PR #168, 머지됨) 템플릿 보간 안 정규식 리터럴 뒤 코드를 읽는다 — 그 템플릿에 삼켜졌던 뒤 코드의 사실·계수가 나타나고(사실이 늘 수
   있다), 삼킨 구간이 가리던 안쪽 선언 때문에 생긴 거짓 사실은 사라진다. 삼킨 구간의 주석·문자열을 코드로 읽어 센 입구(`import` 낱말
   등)와 "브리지 API를 언급하는 템플릿" 입구가 줄 수 있다. main에서 정규식 둘의 오인이 상쇄되던 보간(`` `${f(/"/g, />"/)}` ``)만은
   템플릿이 뒤 코드로 이어질 수 있다. `check --strict`·`impact --strict` 결과가 바뀔 수 있다.
+
+- (이 브랜치) react-native·Expo 모듈 객체(`RN.NativeModules.X.m()`·`RN.TurboModuleRegistry.get()`·`RN.requireNativeComponent()`·
+  `Core.requireNativeModule()`, `const { NativeModules } = RN`)는 그 위치를 차지한 선언이 모듈 객체일 때만 읽는다. 같은 이름의 대역·
+  재대입·선언 없는 전역에서 나던 거짓 사실이 사라지고, 정하지 못한 위치의 참 호출도 사실 대신 센다. 거둔 접근은
+  `unattributed-js-native-modules:`(새 줄일 수 있다)로 세고, 그 접근에서 나온 값을 세던 `js-binding-scope:`·`dynamic-module-names:`는
+  그만큼 줄 수 있다. 사실은 늘지 않는다. `check --strict`·`impact --strict` 결과가 바뀔 수 있다.
 
 ## Resume Prompt
 
 HANDOFF.md와 적용 AGENTS.md를 읽고 branch/status를 확인해줘. isthmus-cli 0.14.0은 발행됐고, 2026-11-03 계열
 검토 후속(#162)과 js-binding-scope 측정·extract-js 후속(#164)은 main에 머지됐으나 미발행(`[Unreleased]`)이다.
-2026-11-22 extract-js 블록 범위 바인딩(#165)과 레지스트리 출처·템플릿 보간·속성 자리 호출 수정(#167)도 main에 머지됐다(미발행).
-템플릿 보간 안 정규식 리터럴 수정은 브랜치 `ccr-37904670-hxdjsx`(main `4a3e99d`에서 시작)에 있다 — 푸시·PR 여부는 `git status`와
-GitHub로 확인한다. 발행 여부는 npm registry로 확인하고, 위 후속 후보와 릴리스는 내가 고르기 전에 착수하지 마.
+2026-11-22 extract-js 블록 범위 바인딩(#165)과 레지스트리 출처·템플릿 보간·속성 자리 호출 수정(#167), 2026-11-25 템플릿 보간 안
+정규식 리터럴 수정(#168)도 main에 머지됐다(미발행). 모듈 객체 출처를 위치로 판정하는 수정은 브랜치 `ccr-37904670-hxdjsx`(main
+`4dc8e33`에서 시작)에 있다 — 푸시·PR 여부는 `git status`와 GitHub로 확인한다. 발행 여부는 npm registry로 확인하고, 위 후속 후보와 릴리스는 내가 고르기 전에 착수하지 마.
