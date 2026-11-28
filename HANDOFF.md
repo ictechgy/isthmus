@@ -41,7 +41,7 @@ _Last updated: 2026-11-28_
   squash 머지됐다(`4dc8e33`, 2026-11-26, 미발행, CHANGELOG `[Unreleased]` `### Fixed`). 커밋·리뷰 회차별 근거(되돌림 변형, TS 파서
   오라클, 실제 파일 948개, 12개 패키지 비교, 시간)는 [HANDOFF-HISTORY](HANDOFF-HISTORY.md)의 "완료 — extract-js 보간 안 정규식 리터럴
   (PR #168)" 절에 옮겼다.
-- 2026-11-28 브랜치 `ccr-37904670-hxdjsx`(main `4dc8e33`에서 다시 시작, 미푸시 — 푸시·PR은 조정자가 한다): 계열 6차 배치
+- 2026-11-28 브랜치 `ccr-37904670-hxdjsx`(main `4dc8e33`에서 다시 시작, 조정자가 PR #169로 열었다 — 헤드 `91a9298`까지 푸시됨): 계열 6차 배치
   "더 개선할 것을 찾아 개선하라"로 후속 후보에 있던 "extract-js 남은 파일 전역 지도"(기록된 결함 B2의 남은 부분 — react-native 모듈
   객체 출처가 이름 단위, 지금은 "extract-js 모듈 객체 출처" 항목)를 고쳤다(CHANGELOG `[Unreleased]` `### Fixed` 첫 항목, `src/extract/js-scan.ts`).
   - 결함: 모듈 객체 판정(`isReactNativeNamespace`·`propertyBaseSpecifier`)이 이름별 지도(`requireSpecifiers`·`requireModules`·
@@ -52,17 +52,19 @@ _Last updated: 2026-11-28_
     js-binding-scope 입구 하나뿐이다. 같은 `g`의 `const { NativeModules } = RN` 뒤 접근, `import * as RN`·`import RN` 뒤 지역 대역·값
     없는 `let RN`, `let RN = require(…); RN = mock;`, 다른 함수의 재대입, `_interopRequireDefault`·`_interopRequireWildcard` 대역,
     `RN.TurboModuleRegistry.get`·`RN.requireNativeComponent`, Expo `Core.requireNativeModule`, for 머리 변수도 같다. 고친 뒤 모두 사실
-    없이 `unattributed-js-native-modules: 1`이다.
+    없이 센다 — 속성 자리 접근은 `unattributed-js-native-modules:`에, 구조 분해한 `NativeModules`의 쓰임은 `js-binding-scope:`에 하나씩
+    (아래 PR #169 리뷰 반영).
   - 고침: 블록 범위 표와 같은 `ScopedBindingTable`을 하나 더 둔다(모듈 객체 출처 표). 수집 중에는 모든 이름의 선언·재대입을
     기록만 하고(`bindingEvents` — 어느 이름이 모듈 객체 이름인지는 수집이 끝나야 안다), 동결 뒤 이름 판정이 모듈 객체로 아는 이름의
     기록만 넣는다. 선언의 모듈 객체 출처(`require()`로 시작하는 초기값의 specifier, 모듈 객체 하나, 기본 import 변환)는 그 선언의
     `literal`로 싣는다 — 같은 출처의 `var` 재선언만 값을 지킨다. 위치 판정과 이름 판정이 둘 다 모듈 객체일 때만 읽어, 결과는 이름
     판정(main)의 부분집합이다(식 본문 화살표·`catch` 매개변수·함수/클래스 이름은 표에 없어 위치만 보면 새 거짓 사실이 날 수 있다).
-    이름 판정이 react-native인 이름은 위치가 아니라고 다른 모듈(`requireModules`)로 넘어가지 않는다. 읽지 않게 된 접근은
-    `unattributed-js-native-modules:`로 센다 — 속성 자리 접근은 기존 경로가, `{ NativeModules } = RN` 구조 분해는
-    `nameOnlyRegistrySource`가 하나씩 센다.
+    이름 판정이 react-native인 이름은 위치가 아니라고 다른 모듈(`requireModules`)로 넘어가지 않는다. 읽지 않게 된 속성 자리 접근은
+    기존 경로가 `unattributed-js-native-modules:`로 센다. `{ NativeModules } = RN` 구조 분해는 처음에 `nameOnlyRegistrySource`가 한 번만
+    셌다 — 리뷰 반영(아래)에서 쓰임마다 세게 바꿨다.
   - 근거: 새 테스트(`js-document.test.ts` 1개 — 거짓 사실 18꼴, 유지 사실 21개, 부분집합 가드 3꼴; 오라클 `moduleObject` 두 모드
-    `imported`·`global`, 시드 1·2)는 main에서 실패한다. 되돌림 변형 16종이 모두 테스트에 잡힌다(모듈 객체를 이름으로만, `requireModules`를
+    `imported`·`global`, 시드 1·2)는 main에서 실패한다. 되돌림 변형 14종이 모두 테스트에 잡힌다(처음 보고한 "16종"은
+    잘못 센 수다 — 모듈 객체를 이름으로만, `requireModules`를
     이름으로만, 기본 import 변환을 이름으로만, 구조 분해 계수 없음, 이름 판정 생략, 재대입 미반영, 선언 없는 위치를 이름으로, 네임스페이스
     변환 선언을 react-native로 보지 않음, 표에서 `require()` 이름·기본 import 이름 누락, 네임스페이스 변환·`require()` 모듈 출처 누락,
     정하지 못한 위치를 바깥으로, 이름이 react-native인데 다른 모듈로 넘어감). 수집 중 잠정 답을 바꾼 변형은 관찰할 수 없다 — 그 답은
@@ -74,9 +76,10 @@ _Last updated: 2026-11-28_
     못한 블록의 `var`, 블록 밖 `var`, 넓게 잡힌 for 머리 뒤 — 오라클은 끌어올린 `var`를 선언 앞에서도 값으로 본다)는 사실 대신 센다.
   - 손으로 쓴 적대 입력 54개(재현 꼴, 유지 꼴, 식 본문 화살표·`catch` 매개변수, import와 같은 이름의 안쪽 `require()`, 같은 이름의
     마지막 선언이 다른 모듈, 형제 함수 각자의 선언, 같은 출처 `var` 재선언, 타입 주석, `__importDefault`, 대입 대상·`typeof`·인자·
-    계산 접근·중첩 패턴)를 main과 비교했다: 새 사실 0, 거둔 사실은 모두 거짓이거나 정하지 못한 위치이고 하나씩 센다. 거둔 접근에서
-    나온 값을 main이 `js-binding-scope:`(`const C = RN.NativeModules.Camera`)·`dynamic-module-names:`(`RN.NativeModules[name]`)로 세던
-    것은 `unattributed-js-native-modules:`로 옮는다(그 둘이 그만큼 줄 수 있다). 깊이 5,000·10,000으로 중첩한 함수(홀수 단계마다
+    계산 접근·중첩 패턴)를 main과 비교했다: 새 사실 0, 거둔 사실은 모두 거짓이거나 정하지 못한 위치이고 센다. 거둔 접근에서
+    나온 값을 main이 `js-binding-scope:`(`const C = RN.NativeModules.Camera`)·`dynamic-module-names:`(`RN.NativeModules[name]`)·
+    `dynamic-component-names:`(`RN.requireNativeComponent(viewName)`)로 세던 것은 하나씩 `unattributed-js-native-modules:`로 옮는다(리뷰
+    SF2 — 그 셋이 그만큼 줄 수 있다). 깊이 5,000·10,000으로 중첩한 함수(홀수 단계마다
     대역)에서 main은 접근 5,000·10,000개를 모두 사실로 냈고, 이 브랜치는 참인 맨 바깥 하나만 사실로 내고 나머지를 센다.
   - 공개 패키지 18개(PR #165 목록 12개와 react-native-permissions 5.7.0·react-native-image-picker 8.3.0·react-native-maps 1.29.11·
     @react-native-community/datetimepicker 9.3.0·react-native-share 12.3.1·react-native-fs 2.20.0): 사실·한계·`--events` 출력이 main과
@@ -93,6 +96,30 @@ _Last updated: 2026-11-28_
     main/이 브랜치 0.56/0.55초로 같고, 이 브랜치에서 따로 돌리면 2.1초로 통과한다. 그 실패로 건너뛴 뒤 단계(Phase 0 조인 15, clean
     build, 스크립트 225, CLI 0/1/2/64·패키지 계약)는 따로 돌려 통과했다. 부하가 없는 CI에서 전체 게이트를 다시 확인해야 한다. GLM
     리뷰는 `packet-ask`가 없어 실행하지 못했다.
+  - 2026-11-28 PR #169(헤드 `91a9298`) 독립 리뷰 반영(같은 브랜치, 그 위에 커밋, 미푸시). 차단 없음, 고칠 것 2·잔소리 2 — 모두 계수
+    쪽이다. 리뷰는 부분집합 성질·표와 `scopes`의 일치·새 시드 61~160·선형성·벽시계 테스트 설명을 확인했다.
+    - SF1 구조 분해 계수 붕괴: 이름으로만 모듈 객체인 원천에서 구조 분해한 `NativeModules`를 `nameOnlyRegistrySource`가 한 번만
+      세고, 거기서 만든 읽기는 `validateRegistryReads`가 세지 않고 거뒀다. 그래서 `use(NativeModules.A)` 셋(main 사실 셋·js-binding-scope
+      3)이 unattributed 1로, `NativeModules[a]` 셋(dynamic-module-names 3)도 1로 줄었다. 고침: 그 선언에 `REGISTRY_AT_RISK_VALUE`를 줘
+      정하지 못한 레지스트리 선언 규칙(`registryUndecided`)으로 쓰임마다 js-binding-scope 첫 수로 센다 — 멤버·계산 접근, 값으로 넘긴
+      이름, 거기서 만든 바인딩의 쓰임이다. 재대입하면 값이 살아남지 못한 그 선언도 전처럼 하나 센다. 리뷰가 권한 배럴 import 경로
+      (멤버 접근만 셈)는 쓰지 않았다 — 값으로 넘긴 이름(main은 동적 사실)과 재대입 뒤 접근이 조용히 사라진다. 재현(main → 이
+      커밋): 위 셋 → js-binding-scope 3, 계산 접근 셋 → 3, `use(NativeModules); if (NativeModules) {}` → 2(main dynamic 2), `let` 재대입
+      → 3(main 3), 쓰임 없음 → 0(main 0).
+    - 넓은 오라클이 찾은 기존 조용한 누락: 모듈 객체 모드에 구조 분해 별칭 호출(`const { NativeModules: K1 } = RN; K1.Cam.go();`)을
+      더하자 시드 1~60에서 모드마다 31개가 "귀속도 계수도 아님"이었다(`91a9298`도 같다). 원천을 정하지 못한 매개변수 목록(`wrap(RN)`
+      뒤 다음 줄 블록)이나 이름 있는 함수식 이름이 가린다고 본 위치(안쪽 `const RN = require('react-native')`가 이긴다)다 — main도
+      사실도 계수도 없었다. 확실한 매개변수가 차지할 때만 세지 않고(`certainlyParameter`), 나머지는 같은 규칙으로 센다.
+    - SF2: `RN.requireNativeComponent(viewName)`의 `dynamic-component-names:`도 하나씩 unattributed로 옮는다(main 1 → 0·unattributed 1,
+      세 접근 섞은 꼴 dynamic 2+1 → unattributed 3). CHANGELOG·GRAPH-EXCHANGE·이 문서의 줄 수 있는 계수 목록에 더했다.
+    - 잔소리: 클래스 필드·JSX 속성을 재대입으로 읽는 꼴을 CHANGELOG에, 이름 단위 구조 분해 잔여와 `_rn.default` 구조 분해를 후속
+      후보에 적었다.
+    - 근거: 문서 테스트에 구조 분해 8꼴·매개변수 원천 3꼴·옮는 계수 3꼴(동적·컴포넌트·값 넘김)을 더했고, `91a9298`·main에서 실패한다.
+      되돌림 변형 17종이 잡힌다 — 앞 14종 중 "구조 분해 계수 없음"을 새 넷(원천을 AT_RISK로 두지 않음, 재대입 선언 미계수, 한
+      번만 셈, `isShadowed`로 매개변수 판정)으로 바꿨다. 수집 중 잠정 답 변형은 여전히 관찰할 수 없다. 오라클 모듈 객체 두 모드는 시드 1~60(각 65,664개)·새 시드 61~100(각 43,999개)에서 문제
+      0이고, 기존 모드 시드 1~10은 main과 같다. 구조 분해 꼴을 포함한 생성 프로그램 105,000개에서 새 사실 0이다. 손으로 쓴 입력 88개도
+      새 사실 0이고, 거둔 접근은 접근마다 센다(main이 사실과 값 탈출로 두 번 세던 접근은 한 번). 공개 패키지 18개 출력은 main과
+      같다.
 - 생산자 사본 드리프트는 `node scripts/conformance-drift.mjs <producer>=<checkout> ...`로 본다. 이 후속 직전에는
   cartograph·kartograph의 `http-limitation-scope.json`만 생산자 케이스 차이였고, 나머지는 consumer 전용 케이스 차이
   (`stale-consumer-only`, 드리프트로 셈)였다. tsograph는 그 consumer 전용 `dispatch.validate` 케이스를 실행한다.
@@ -109,8 +136,12 @@ _Last updated: 2026-11-28_
   모듈이면(`function f() { const RN = require('react-native'); RN.NativeModules.A.a(); } function g() { const RN = require('other'); }`)
   f의 참 호출도 전처럼 센다 — 위치만 보려면 먼저 가림 공백(아래)을 메워야 한다. 정하지 못한 위치(라벨 블록·분류하지 못한 블록의
   `var`, 블록 밖 `var`, 넓게 잡힌 for 머리 뒤, 재대입)의 참 호출은 사실 대신 센다. 원천이 이름으로도 모듈 객체가 아닌 구조 분해
-  (`const { NativeModules } = mock`, 매개변수 원천 포함)는 전처럼 세지 않는다 — `mock.NativeModules.X` 속성 접근은 세는 것과
-  비대칭이다(기존 동작).
+  (`const { NativeModules } = mock`, 확실한 매개변수 원천 포함)는 전처럼 세지 않는다 — `mock.NativeModules.X` 속성 접근은 세는 것과
+  비대칭이다(기존 동작). 같은 이름의 클래스 필드(`class K { RN = 1 }`)·JSX 속성(`<View RN={1} />`)을 재대입으로 읽어(`reassignsName`)
+  그 바인딩의 참 호출도 센다. 구조 분해 이름 판정의 이름 단위 잔여(PR #169 리뷰가 기록만 하라고 함, 기존 동작): 원천이 무엇이든
+  `const { TurboModuleRegistry } = mock`·`const { requireNativeComponent } = mock`·Expo `const { requireNativeModule } = Core`(대역 `Core`)
+  뒤 호출은 이름으로 API로 읽어 거짓 사실을 낸다. Babel 기본 import 변환의 `const { NativeModules } = _rn.default` 구조 분해는
+  레지스트리로 읽지 않고 따로 세지도 않는다(그 뒤 `NativeModules.A.a()`가 사실도 계수도 없다).
 - extract-js 가림 공백(기존 동작): 블록 범위 표에 넣지 않는 이름 — `catch (M)` 매개변수, 함수·클래스 선언 이름, 식 본문
   화살표 매개변수(`M => M.x()`, `(M) => M.x()`) — 은 같은 이름의 바깥 모듈 바인딩을 가리지 않아 그 안의 호출이 바깥 모듈로 귀속될 수
   있다. 레지스트리 이름도 같다(전역 `NativeModules`, import 별칭, `= RN` 별칭 — `(NativeModules) => NativeModules.Camera.take()`가 거짓
@@ -208,9 +239,10 @@ _Last updated: 2026-11-28_
 
 - (이 브랜치) react-native·Expo 모듈 객체(`RN.NativeModules.X.m()`·`RN.TurboModuleRegistry.get()`·`RN.requireNativeComponent()`·
   `Core.requireNativeModule()`, `const { NativeModules } = RN`)는 그 위치를 차지한 선언이 모듈 객체일 때만 읽는다. 같은 이름의 대역·
-  재대입·선언 없는 전역에서 나던 거짓 사실이 사라지고, 정하지 못한 위치의 참 호출도 사실 대신 센다. 거둔 접근은
-  `unattributed-js-native-modules:`(새 줄일 수 있다)로 세고, 그 접근에서 나온 값을 세던 `js-binding-scope:`·`dynamic-module-names:`는
-  그만큼 줄 수 있다. 사실은 늘지 않는다. `check --strict`·`impact --strict` 결과가 바뀔 수 있다.
+  재대입·선언 없는 전역에서 나던 거짓 사실이 사라지고, 정하지 못한 위치의 참 호출도 사실 대신 센다. 거둔 속성 자리 접근은
+  `unattributed-js-native-modules:`(새 줄일 수 있다)로, 그런 원천에서 구조 분해한 `NativeModules`의 쓰임은 `js-binding-scope:` 첫 수로
+  하나씩 센다. `dynamic-module-names:`·`dynamic-component-names:`는 줄 수 있고 `js-binding-scope:`는 줄거나 늘 수 있다. 사실은 늘지
+  않는다. `check --strict`·`impact --strict` 결과가 바뀔 수 있다.
 
 ## Resume Prompt
 

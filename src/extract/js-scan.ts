@@ -260,10 +260,11 @@ interface RegistryRead {
 const REGISTRY_VALUE: BoundName = { name: 'NativeModules' };
 
 /**
- * 레지스트리 출처 표에서 레지스트리를 담았지만 그 위치를 차지했다고 단정할 수 없는 선언의 값이다 — `require('react-native')`
- * 에서 별칭으로 구조 분해한 이름이 파일 어딘가에서 표가 가리지 않는 자리(식 본문 화살표·`catch` 매개변수, 함수·클래스 선언
- * 이름)에도 쓰인다. 그 자리는 바깥 선언을 가리지 않는 기존 한계라, 이 출처를 레지스트리로 확정하면 거짓 사실이 새로 생긴다.
- * 이 값에 닿는 위치는 사실 대신 센다(registryUndecided). 이름이 달라 REGISTRY_VALUE와 한 묶음으로 합쳐지지 않는다.
+ * 레지스트리 출처 표에서 레지스트리를 담았는지 단정할 수 없는 선언의 값이다. 두 경우다. 하나는 `require('react-native')`에서
+ * 별칭으로 구조 분해한 이름이 파일 어딘가에서 표가 가리지 않는 자리(식 본문 화살표·`catch` 매개변수, 함수·클래스 선언 이름)에도
+ * 쓰이는 경우다 — 그 자리는 바깥 선언을 가리지 않는 기존 한계라, 이 출처를 레지스트리로 확정하면 거짓 사실이 새로 생긴다. 다른
+ * 하나는 구조 분해 원천이 이름으로만 react-native 모듈 객체인 경우다(nameOnlyRegistrySource). 이 값에 닿는 위치는 쓰임마다 사실
+ * 대신 센다(registryUndecided). 이름이 달라 REGISTRY_VALUE와 한 묶음으로 합쳐지지 않는다.
  */
 const REGISTRY_AT_RISK_VALUE: BoundName = { name: 'NativeModules?' };
 
@@ -730,11 +731,12 @@ function replayRegistryEvents(context: ScanContext): ScopedBindingTable {
     }
     // 표의 추적 초기값 위치를 선언 번호로 써서 동결 뒤 값이 살아남은 레지스트리 선언을 가린다. 다른 모듈 require에서 온
     // 선언은 그 specifier를 문자열 값(`literal`) 자리에 둔다 — 이 표에는 문자열 상수가 없고, 모듈 값·`hidesModule` 판정에 닿지
-    // 않는다(importedFromOtherModule만 읽는다).
-    const value = registryValueFor(context, event.input.name, event.origin);
-    if (value === undefined && nameOnlyRegistrySource(context, event.origin)) context.counts.untracedApiAccesses++;
+    // 않는다(importedFromOtherModule만 읽는다). 원천이 이름으로만 모듈 객체인 구조 분해는 REGISTRY_AT_RISK_VALUE로 넣고, 이름으로
+    // 레지스트리를 읽던 때처럼 값이 살아남지 못하면(재대입·같은 범위의 다른 값 재선언) 그 선언도 하나 센다.
+    const nameOnly = nameOnlyRegistrySource(context, event.origin);
+    const value = registryValueFor(context, event.input.name, event.origin) ?? (nameOnly ? REGISTRY_AT_RISK_VALUE : undefined);
     const other = otherModuleRequire(event.input.name, event.origin);
-    table.declare(value === REGISTRY_VALUE
+    table.declare(value === REGISTRY_VALUE || (nameOnly && value === REGISTRY_AT_RISK_VALUE)
       ? { ...event.input, value, initializerStart: registryDeclarations++ }
       : value !== undefined ? { ...event.input, value } : other === undefined ? event.input : { ...event.input, literal: other });
   });
@@ -746,15 +748,29 @@ function replayRegistryEvents(context: ScanContext): ScopedBindingTable {
 /**
  * 레지스트리 구조 분해(`const { NativeModules } = RN`·`{ NativeModules: NM } = RN`)의 원천 식별자가 이름으로는 react-native
  * 모듈 객체지만 그 위치에서는 아닌지 본다 — 다른 함수의 `require('react-native')` 선언과 이름만 같은 대역·재대입한 바인딩·선언
- * 없는 전역이거나, 어느 선언인지 정하지 못한 위치다. 전에는 이름으로 레지스트리를 읽어 사실을 냈다. 이제 레지스트리로 읽지
- * 않지만 그 접근을 조용히 버리지 않고 `unattributed-js-native-modules:`로 센다(`RN.NativeModules` 속성 자리 접근과 같다).
- * 매개변수가 가린 원천은 전에도 레지스트리가 아니었다.
+ * 없는 전역이거나, 어느 선언인지 정하지 못한 위치다. 전에는 이름으로 레지스트리를 읽어 그 이름의 쓰임마다 사실을 냈다. 이제
+ * 그 선언에 REGISTRY_AT_RISK_VALUE를 줘 레지스트리로 읽지 않되, 쓰임(멤버 접근·계산 접근·값으로 넘긴 이름, 재대입 뒤 접근)과
+ * 거기서 만든 바인딩의 쓰임을 하나씩 `js-binding-scope:` 첫 수로 센다 — 한 번만 세면 여러 사실이 수 하나로 줄어든다. 확실한
+ * 매개변수가 차지한 원천은 인자라 세지 않는다(전에도 레지스트리가 아니었다). 정하지 못한 목록의 매개변수나 매개변수 구간 안의
+ * 더 안쪽 선언이 차지한 원천은 이름 판정의 매개변수 검사(isShadowed)가 레지스트리로 읽지 않았지만 모듈 객체일 수 있어 센다.
  */
 function nameOnlyRegistrySource(context: ScanContext, origin: RegistryOrigin | undefined): boolean {
   if (origin?.property !== 'NativeModules' || origin.source === undefined) return false;
   const { name, index } = origin.source;
-  return !isShadowed(context, name, index) && reactNativeNamespaceName(context, name) &&
+  return !certainlyParameter(context, name, index) && reactNativeNamespaceName(context, name) &&
     !isReactNativeNamespace(context, name, index);
+}
+
+/**
+ * 위치의 이름을 확실한 매개변수가 차지하는지 본다 — 함수 머리인지 정하지 못한 목록(`wrap(RN)` 뒤 다음 줄 블록)은 매개변수가
+ * 아닐 수 있고, 매개변수 구간 안의 더 안쪽 선언(이름 있는 함수식 본문의 `const RN = require('react-native')`)은 매개변수를
+ * 이긴다. 둘 다 아니고 확실한 매개변수가 차지하면 그 위치의 값은 인자다.
+ */
+function certainlyParameter(context: ScanContext, name: string, index: number): boolean {
+  const certainFloor = context.paramShadows.innermostCertainFrom(name, index);
+  if (certainFloor === undefined) return false;
+  const resolution = context.scopes.resolve(name, index, certainFloor);
+  return resolution.claimed && resolution.parameter === true;
 }
 
 /**

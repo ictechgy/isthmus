@@ -62,7 +62,9 @@ interface OracleProgram {
  *   `_interopRequireWildcard(require('react-native'))`를, 호출 자리에 `RN.NativeModules.Cam.go()`를 낸다. `'imported'`는 머리의
  *   `import * as RN from 'react-native'`가 바깥 모듈 객체이고, `'global'`은 머리에 그 import가 없어 어떤 선언도 차지하지 않은
  *   위치의 `RN`은 모듈 객체가 아니다 — 본문 뒤에 다른 함수의 `const RN = require('react-native')`를 붙여(본문 줄 번호 그대로)
- *   파일 어딘가에 같은 이름의 모듈 객체 선언이 있게 한다. 놓친 호출은 `unattributed-js-native-modules:`로 센다.
+ *   파일 어딘가에 같은 이름의 모듈 객체 선언이 있게 한다. 호출 자리에 모듈 객체에서 구조 분해한 별칭의 호출(`const {
+ *   NativeModules: K1 } = RN; K1.Cam.go();`)도 낸다. 놓친 호출은 `unattributed-js-native-modules:`(구조 분해 별칭의 쓰임은
+ *   `js-binding-scope:`)로 센다.
  */
 interface OracleOptions {
   readonly extended?: boolean;
@@ -311,6 +313,11 @@ function generateProgram(random: () => number, options: OracleOptions = {}): Ora
         const line = emit(`K${id}.go();`, depth);
         derived.set(line + 1, declaration + 1);
         calls.push({ line, scope: current });
+      } else if (moduleObject && random() < 0.25) {
+        // 모듈 객체에서 구조 분해한 레지스트리 별칭의 호출이다 — 새 이름이라 기준은 그 범위에서 M이 가리키는 값이다. 사실은
+        // module-import·method-invoke 모두 같은 줄에 나고, 놓치면 그 쓰임을 센다.
+        const id = functions++;
+        calls.push({ line: emit(`const { NativeModules: K${id} } = M; K${id}.Cam.go();`, depth), scope: current });
       } else {
         // 확장 모드는 템플릿 보간 안 호출도 낸다 — 귀속하지 않고 세어야 한다(레지스트리 이름 그대로는 하한으로 세므로 별칭
         // 모드에서만 낸다).
