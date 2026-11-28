@@ -41,7 +41,8 @@ _Last updated: 2026-11-28_
   squash 머지됐다(`4dc8e33`, 2026-11-26, 미발행, CHANGELOG `[Unreleased]` `### Fixed`). 커밋·리뷰 회차별 근거(되돌림 변형, TS 파서
   오라클, 실제 파일 948개, 12개 패키지 비교, 시간)는 [HANDOFF-HISTORY](HANDOFF-HISTORY.md)의 "완료 — extract-js 보간 안 정규식 리터럴
   (PR #168)" 절에 옮겼다.
-- 2026-11-28 브랜치 `ccr-37904670-hxdjsx`(main `4dc8e33`에서 다시 시작, 조정자가 PR #169로 열었다 — 헤드 `91a9298`까지 푸시됨): 계열 6차 배치
+- 2026-11-28 브랜치 `ccr-37904670-hxdjsx`(main `4dc8e33`에서 다시 시작, 조정자가 PR #169로 열었다 — 헤드 `91a9298`까지 푸시됨, 리뷰
+  반영 커밋은 미푸시): 계열 6차 배치
   "더 개선할 것을 찾아 개선하라"로 후속 후보에 있던 "extract-js 남은 파일 전역 지도"(기록된 결함 B2의 남은 부분 — react-native 모듈
   객체 출처가 이름 단위, 지금은 "extract-js 모듈 객체 출처" 항목)를 고쳤다(CHANGELOG `[Unreleased]` `### Fixed` 첫 항목, `src/extract/js-scan.ts`).
   - 결함: 모듈 객체 판정(`isReactNativeNamespace`·`propertyBaseSpecifier`)이 이름별 지도(`requireSpecifiers`·`requireModules`·
@@ -120,6 +121,9 @@ _Last updated: 2026-11-28_
       0이고, 기존 모드 시드 1~10은 main과 같다. 구조 분해 꼴을 포함한 생성 프로그램 105,000개에서 새 사실 0이다. 손으로 쓴 입력 88개도
       새 사실 0이고, 거둔 접근은 접근마다 센다(main이 사실과 값 탈출로 두 번 세던 접근은 한 번). 공개 패키지 18개 출력은 main과
       같다.
+    - 검증(`6a300d2`, 부하 6~12): `npm run verify` 전체 통과 — 타입 검사, 호환성, conformance 352, 제품 테스트 1,439개 모두 통과(커버리지
+      라인 99.22·분기 95.31·함수 98.43, `js-scan.ts` 99.55/93.60/99.53, 위 벽시계 선형 시간 테스트 3.1초), Phase 0 조인 15, clean build,
+      스크립트 225, CLI 0/1/2/64·패키지 계약. GLM 리뷰는 `packet-ask`가 없어 실행하지 못했다.
 - 생산자 사본 드리프트는 `node scripts/conformance-drift.mjs <producer>=<checkout> ...`로 본다. 이 후속 직전에는
   cartograph·kartograph의 `http-limitation-scope.json`만 생산자 케이스 차이였고, 나머지는 consumer 전용 케이스 차이
   (`stale-consumer-only`, 드리프트로 셈)였다. tsograph는 그 consumer 전용 `dispatch.validate` 케이스를 실행한다.
