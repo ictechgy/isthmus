@@ -11,7 +11,11 @@ export function createJsEventFactsDocument(
   skipped: SkippedJsSources = { directories: 0, links: 0 },
   limits?: FactLimits,
 ): BridgeMessageDocument {
-  const budget = new FactBudget(limits);
+  const document = {
+    format: 'bridge-facts' as const, version: 2 as const, transport: 'react-native-event' as const, platform: 'js' as const,
+    project, generatedAt, tool: { name: 'isthmus', version: toolVersion },
+  };
+  const budget = new FactBudget(document, limits);
   const facts: BridgeMessageFact[] = [];
   let unsupported = 0;
   for (const file of files) {
@@ -26,9 +30,7 @@ export function createJsEventFactsDocument(
   }
   const dynamic = facts.filter((fact) => fact.dynamic).length;
   return {
-    format: 'bridge-facts', version: 2, transport: 'react-native-event', platform: 'js',
-    target: facts.length ? 'react-native' : null, project, generatedAt,
-    tool: { name: 'isthmus', version: toolVersion }, facts,
+    ...document, target: facts.length ? 'react-native' : null, facts,
     limitations: [
       'rn-event-scan-scope: only stable core RN ESM/CommonJS namespace emitters and direct NativeEventEmitter instances are scanned; let/var instances require module scope; Expo, codegen, wrappers and cross-file emitter bindings are not resolved',
       ...(unsupported ? [`unresolved-js-event-emitters: ${unsupported} emitter bindings or subscriptions could not be resolved`] : []),

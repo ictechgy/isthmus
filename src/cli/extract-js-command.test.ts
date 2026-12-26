@@ -5,6 +5,7 @@ import { parseBridgeFactsDocument } from '../exchange/parse.ts';
 import { FactBudgetError } from '../extract/fact-budget.ts';
 import { createJsFactsDocument } from '../extract/js-document.ts';
 import { createJsEventFactsDocument } from '../extract/js-events.ts';
+import { encodeSortedJson } from '../report/sorted-json.ts';
 import { BoundedTextReadError } from './bounded-text-file.ts';
 import { MAX_INPUT_TEXT_LENGTH, MAX_TOTAL_INPUT_TEXT_LENGTH } from './command-support.ts';
 import { runCheckCommand } from './check-command.ts';
@@ -397,7 +398,7 @@ test('루트 아래의 빌드·숨김 디렉터리와 링크를 건너뛰면 v1�
   assert.deepEqual(skippedOf(events), skippedOf(v1));
 });
 
-test('대상을 확인하지 못한 링크도 소스일 수 있으면 v1·--events 문서 모두 신고한다', async () => {
+test('대상을 확인하지 못한 링크는 이름과 무관하게 v1·--events 문서 모두 신고한다', async () => {
   const run = async (links: Readonly<Record<string, 'missing'>>, ...flags: string[]) => {
     const { fileSystem, reader } = tree({ '/proj/src/main.ts': "requireNativeModule('Cam');" }, links);
     const { standardOutput } = await runExtractJsCommand(['extract-js', '/proj', ...flags], fileSystem, reader, fixedNow, '1.0.0');
@@ -406,7 +407,9 @@ test('대상을 확인하지 못한 링크도 소스일 수 있으면 v1·--even
   for (const flags of [[], ['--events']]) {
     assert.match((await run({ '/proj/src/shared.ts': 'missing' }, ...flags))[0]!, / and 1 symbolic links/);
     assert.match((await run({ '/proj/src/shared': 'missing' }, ...flags))[0]!, / and 1 symbolic links/);
-    assert.deepEqual(await run({ '/proj/src/notes.md': 'missing' }, ...flags), []);
+    assert.match((await run({ '/proj/src/shared.v2': 'missing', '/proj/src/notes.md': 'missing' }, ...flags))[0]!,
+      / and 2 symbolic links/);
+    assert.deepEqual(await run({ '/proj/src/node_modules': 'missing' }, ...flags), []);
   }
 });
 
@@ -431,6 +434,33 @@ test('문서 상한을 넘는 결과는 정렬·직렬화하기 전에 멈춘다
   assert.equal(buildEvents({ facts: 200, characters: Infinity }).facts.length, 200);
   assert.throws(() => buildEvents({ facts: 199, characters: Infinity }), FactBudgetError);
   assert.throws(() => buildEvents({ facts: 200, characters: 2_000 }), FactBudgetError);
+});
+
+test('들여쓰기와 머리를 더해야 상한을 넘는 결과도 모으는 중에 멈추고, 상한과 같은 문서는 받는다', () => {
+  const build = (calls: number, characters: number, channel = 'M'.repeat(2048)) => createJsFactsDocument(
+    [{ path: 'app.ts', text: `const C = NativeModules['${channel}'];${' C.run();'.repeat(calls)}` }],
+    '1', '2026-01-01T00:00:00Z', '/proj', undefined, { facts: Infinity, characters });
+  const limit = 16 * 1024 * 1024;
+  const document = build(7_600, Infinity);
+  assert.ok(encodeSortedJson(document, true).length < limit);
+  assert.ok(encodeSortedJson(document).length > limit);
+  assert.throws(() => build(7_600, limit), FactBudgetError);
+  for (const calls of [0, 1, 2, 30]) {
+    const small = build(calls, Infinity, '모듈"A');
+    assert.deepEqual(small.limitations, []);
+    assert.deepEqual(build(calls, encodeSortedJson(small).length, '모듈"A'), small);
+    // 수집 중에는 `target`을 null로 재므로 그만큼만 짧다.
+    const counted = encodeSortedJson({ ...small, target: null }).length;
+    assert.throws(() => build(calls, counted - 1, '모듈"A'), FactBudgetError);
+  }
+  const listens = (characters: number) => createJsEventFactsDocument(
+    [{ path: 'app.ts', text: `import { DeviceEventEmitter as E } from 'react-native';${" E.addListener('Sync', f);".repeat(50)}` }],
+    '1', '2026-01-01T00:00:00Z', '/proj', undefined, { facts: Infinity, characters });
+  const events = listens(Infinity);
+  assert.deepEqual(listens(encodeSortedJson(events).length), events);
+  const withoutText = encodeSortedJson({ ...events, target: null, limitations: [] }).length;
+  assert.deepEqual(listens(withoutText), events);
+  assert.throws(() => listens(withoutText - 1), FactBudgetError);
 });
 
 test('루트 바로 아래의 산출물과 종속성만 건너뛰면 한계를 내지 않고, 직접 넘긴 디렉터리는 읽는다', async () => {

@@ -311,11 +311,10 @@ async function walkDirectory(
         pending.push({ path: child, depth: depth + 1 });
       } else if (entry.isSymbolicLink === true) {
         // 링크는 따라가지 않는다 — 프로젝트 밖이거나 순환일 수 있다. 소스를 담을 수 있는 링크만 센다. 대상을
-        // 확인하지 못한 링크(끊긴 링크, 권한 없음)는 이름이 소스이거나 디렉터리일 수 있으면 센다.
+        // 확인하지 못한 링크(끊긴 링크, 권한 없음)는 `shared.v2`처럼 디렉터리였을 수 있어 이름과 무관하게 센다.
         if (EXCLUDED_DIRECTORIES.has(entry.name)) continue;
         const target = await fileSystem.statPath(child);
-        if (target === 'directory' || isJsSource(entry.name) ||
-          (target === 'missing' && !entry.name.includes('.'))) {
+        if (target !== 'file' || isJsSource(entry.name)) {
           state.skippedLinks.add(normalizeSeparators(child));
         }
       } else if (entry.isFile && isJsSource(entry.name)) {

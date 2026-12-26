@@ -29,7 +29,7 @@ export interface JsSourceFile {
 export interface SkippedJsSources {
   /** 프로젝트 루트보다 깊은 곳의 빌드 산출물 이름·점 디렉터리다. */
   readonly directories: number;
-  /** 디렉터리나 JS/TS 파일을 가리키거나, 대상을 확인하지 못했지만 그럴 수 있는 심볼릭 링크다. */
+  /** 디렉터리나 JS/TS 파일을 가리키거나 대상을 확인하지 못한 심볼릭 링크다. */
   readonly links: number;
 }
 
@@ -61,7 +61,16 @@ export function createJsFactsDocument(
   const scans = new Map<string, JsFileScan>();
   for (const file of files) scans.set(file.path, scanJsSource(file.text));
 
-  const facts = new FactCollector(limits);
+  const document = {
+    format: 'bridge-facts' as const,
+    version: 1 as const,
+    tool: { name: 'isthmus', version: toolVersion },
+    generatedAt,
+    platform: 'js' as const,
+    project,
+  };
+  const facts = new FactCollector(document, limits);
+  const overwrittenBy = new OverwriteIndex(scans);
   let unattributedRelativeCalls = 0;
   let unattributedPackageCalls = 0;
   let escapedModuleReferences = 0;
@@ -78,12 +87,15 @@ export function createJsFactsDocument(
     const untracedImports = new Set<string>();
     const importCalls = countImportCalls(scan);
     const overwrites = new ModuleOverwrites();
+    // 이 파일이 import와 다른 이름(`const L = NativeModules.C`)으로 바꾼 메서드도 import한 같은 모듈의 것이다.
+    overwrites.addFile(overwrittenBy.of(file.path));
     for (const entry of scan.imports) {
-      const bound = resolveImport(scans, file.path, entry, overwrites);
-      if (bound !== undefined) {
+      const resolved = resolveImport(scans, file.path, entry);
+      if (resolved !== undefined) {
+        const { bound } = resolved;
+        for (const path of resolved.files) overwrites.addFile(overwrittenBy.of(path));
         const replaced = scan.overwrittenImportMethods.get(entry.localName);
         if (replaced !== undefined && 'name' in bound) {
-          overwrites.addMethods(bound.name, replaced);
           // 바꾼 자리도 스캔이 따라가지 않는 값이다 — 바꾼 메서드를 부르지 않는 파일에서도 드러나게 센다.
           escapedModuleReferences += replaced.size;
         }
@@ -144,13 +156,8 @@ export function createJsFactsDocument(
   limitations.push(...skippedSourceLimitations(skipped));
 
   return {
-    format: 'bridge-facts',
-    version: 1,
-    tool: { name: 'isthmus', version: toolVersion },
-    generatedAt,
-    platform: 'js',
+    ...document,
     target: sorted.length === 0 ? null : 'react-native',
-    project,
     facts: sorted,
     limitations,
   };
@@ -176,32 +183,62 @@ function countImportCalls(scan: JsFileScan): Map<string, number> {
  * 심은 대역 하나가 앱 전체의 호출을 지우기 때문이다.
  */
 class ModuleOverwrites {
-  readonly #own = new Map<string, Set<string>>();
-  /** 사슬에 있는 파일의 표다. 여러 import가 같은 파일을 지나도 한 번만 본다. */
-  readonly #foreign = new Set<ReadonlyMap<string, ReadonlySet<string>>>();
+  /** 이 파일과 사슬에 있는 파일의 표다. 여러 import가 같은 파일을 지나도 한 번만 본다. */
+  readonly #tables = new Set<OverwrittenMethods>();
 
-  /** 모듈의 바꾼 메서드를 더한다. */
-  addMethods(module: string, methods: ReadonlySet<string>): void {
-    const known = this.#own.get(module) ?? new Set<string>();
-    for (const method of methods) known.add(method);
-    this.#own.set(module, known);
-  }
-
-  /** import 사슬에 있는 파일이 바꾼 메서드 표를 더한다. */
-  addFile(overwritten: ReadonlyMap<string, ReadonlySet<string>>): void {
-    if (overwritten.size > 0) this.#foreign.add(overwritten);
+  /** 이 파일이나 import 사슬에 있는 파일이 바꾼 메서드 표를 더한다. */
+  addFile(overwritten: OverwrittenMethods): void {
+    if (overwritten.size > 0) this.#tables.add(overwritten);
   }
 
   /** 그 모듈의 그 메서드가 네이티브 구현이 아닐 수 있는지 본다. */
   has(module: string, method: string): boolean {
-    if (overwritesMethod(this.#own, module, method)) return true;
-    for (const overwritten of this.#foreign) if (overwritesMethod(overwritten, module, method)) return true;
+    for (const overwritten of this.#tables) if (overwritesMethod(overwritten, module, method)) return true;
     return false;
   }
 }
 
+/** 네이티브 모듈 이름 → 제자리에서 바꾼 메서드 이름이다. */
+type OverwrittenMethods = ReadonlyMap<string, ReadonlySet<string>>;
+
 /**
- * `import X from 'spec'`을 스캔 집합 안에서 해석한다. 지나온 파일이 바꾼 메서드는 `overwrites`에 더한다.
+ * 파일마다 그 파일이 바꾼 메서드를 네이티브 모듈 이름으로 모은 표다. 스스로 선언한 바인딩을 거친 것과 import한 이름을 거친
+ * 것을 합친다. import한 이름은 해석한 모듈로 바꾸므로 어느 경로·별칭으로 가져왔는지와 무관하다.
+ */
+class OverwriteIndex {
+  readonly #tables = new Map<string, OverwrittenMethods>();
+  readonly #scans: ReadonlyMap<string, JsFileScan>;
+
+  constructor(scans: ReadonlyMap<string, JsFileScan>) {
+    this.#scans = scans;
+  }
+
+  /** 스캔한 파일 하나의 표다. */
+  of(path: string): OverwrittenMethods {
+    const known = this.#tables.get(path);
+    if (known !== undefined) return known;
+    const scan = this.#scans.get(path)!;
+    const table = new Map<string, Set<string>>();
+    const add = (module: string, methods: ReadonlySet<string>): void => {
+      const merged = table.get(module) ?? new Set<string>();
+      for (const method of methods) merged.add(method);
+      table.set(module, merged);
+    };
+    for (const [module, methods] of scan.overwrittenMethods) add(module, methods);
+    if (scan.overwrittenImportMethods.size > 0) {
+      for (const entry of scan.imports) {
+        const methods = scan.overwrittenImportMethods.get(entry.localName);
+        const bound = methods === undefined ? undefined : resolveImport(this.#scans, path, entry)?.bound;
+        if (methods !== undefined && bound !== undefined && 'name' in bound) add(bound.name, methods);
+      }
+    }
+    this.#tables.set(path, table);
+    return table;
+  }
+}
+
+/**
+ * `import X from 'spec'`을 스캔 집합 안에서 해석한다. `files`는 지나온 파일(배럴과 export한 파일)의 경로다.
  *
  * 상대 specifier만 해석한다 — 패키지 specifier는 스캔 집합(node_modules는
  * 제외됨) 밖이라 귀속 근거가 없다. 배럴 재수출은 순환을 피하기 위해 홉 상한
@@ -211,9 +248,8 @@ function resolveImport(
   scans: ReadonlyMap<string, JsFileScan>,
   fromPath: string,
   entry: ScannedImport,
-  overwrites: ModuleOverwrites,
-): BoundName | undefined {
-  const barrels: { readonly scan: JsFileScan; readonly specifier: string; readonly exportedName: string }[] = [];
+): { readonly bound: BoundName; readonly files: readonly string[] } | undefined {
+  const files: string[] = [];
   let specifier = entry.specifier;
   let exportedName: string | 'default' = entry.exportedName;
   let currentDir = dirnameOf(fromPath);
@@ -222,28 +258,15 @@ function resolveImport(
     const target = resolveSpecifier(scans, currentDir, specifier);
     if (target === undefined) return undefined;
     const scan = scans.get(target)!;
+    files.push(target);
     const bound = exportedName === 'default'
       ? scan.exports.defaultName
       : scan.exports.named.get(exportedName);
-    if (bound !== undefined) {
-      overwrites.addFile(scan.overwrittenMethods);
-      for (const barrel of barrels) {
-        overwrites.addFile(barrel.scan.overwrittenMethods);
-        if (!('name' in bound) || barrel.scan.overwrittenImportMethods.size === 0) continue;
-        // 배럴이 다시 내보내는 것과 같은 export를 직접 import해 바꿨을 수도 있다.
-        for (const { localName, specifier: from, exportedName: name } of barrel.scan.imports) {
-          const replaced = from === barrel.specifier && name === barrel.exportedName
-            ? barrel.scan.overwrittenImportMethods.get(localName) : undefined;
-          if (replaced !== undefined) overwrites.addMethods(bound.name, replaced);
-        }
-      }
-      return bound;
-    }
+    if (bound !== undefined) return { bound, files };
     const reexport = exportedName === 'default'
       ? scan.exports.reexported.get('default')
       : scan.exports.reexported.get(exportedName);
     if (reexport === undefined) return undefined;
-    barrels.push({ scan, specifier: reexport.specifier, exportedName: reexport.exportedName });
     specifier = reexport.specifier;
     exportedName = reexport.exportedName;
     currentDir = dirnameOf(target);
@@ -324,8 +347,8 @@ class FactCollector {
   readonly #facts = new Map<string, BridgeFact>();
   readonly #budget: FactBudget;
 
-  constructor(limits?: FactLimits) {
-    this.#budget = new FactBudget(limits);
+  constructor(header: object, limits?: FactLimits) {
+    this.#budget = new FactBudget(header, limits);
   }
 
   /** 사실 하나를 더한다. */

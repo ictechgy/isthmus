@@ -214,7 +214,13 @@ interface RegistryOrigin {
  * 어느 이름이 모듈 객체 이름인지는 수집이 끝나야 알므로 모든 이름의 기록을 남기고, 동결할 때 그 이름의 것만 다시 넣는다.
  */
 type BindingEvent =
-  | { readonly kind: 'declare'; readonly input: ScopedDeclarationInput; readonly requireAt?: number }
+  | {
+    readonly kind: 'declare';
+    readonly input: ScopedDeclarationInput;
+    readonly requireAt?: number;
+    /** 선언 값의 출처다(rejectedApiTable이 읽는다). */
+    readonly origin?: RegistryOrigin;
+  }
   | { readonly kind: 'invalidate'; readonly index: number; readonly floor: number; readonly certainFloor: number };
 
 /**
@@ -421,6 +427,15 @@ interface ScanContext {
    * 수집이 끝난 뒤에 만든다(수집 중에는 undefined다).
    */
   moduleObjectScopes?: ScopedBindingTable;
+  /**
+   * 모듈의 증거가 아닌 `require(…)`에서 꺼낸 브리지 API 이름의 표다. 그 값이 차지한 위치에만 문자열 값이 있다.
+   * 수집이 끝난 뒤에 만든다.
+   */
+  rejectedApiScopes?: ScopedBindingTable;
+  /** 그런 `require(…)`의 값을 선언 밖에서 대입받은 브리지 API 이름이다. 파일 전체에서 거부한다. */
+  readonly rejectedApiNames: Set<string>;
+  /** 수집 중 이름으로 읽은 브리지 API 호출이 만든 모듈 값과 그 API 이름의 위치다. 동결 뒤 다시 읽는다(validateApiReads). */
+  readonly apiReads: { readonly value: BoundName; readonly index: number }[];
   /** 선언·재대입 수집이 끝나 `scopes`가 동결됐는지다. */
   bindingsFrozen: boolean;
   /** 선언 없는 `require` 대입이 있는지의 판정 결과다(loaderReplaced). 동결 뒤에 한 번 계산한다. */
@@ -624,6 +639,8 @@ function createBoundContext(source: string): ScanContext {
     requireEvidence: new Map(),
     bindingsFrozen: false,
     constantNames: [],
+    apiReads: [],
+    rejectedApiNames: new Set(),
     overwritten: { registry: false, entries: new Set(), methods: new Map(), importMethods: new Map() },
     requireModules: new Map(),
     interopDefaultModules: new Map(),
@@ -642,11 +659,13 @@ function createBoundContext(source: string): ScanContext {
   context.bindingsFrozen = true;
   context.moduleObjectScopes = moduleObjectTable(context);
   context.registryScopes = replayRegistryEvents(context);
+  context.rejectedApiScopes = rejectedApiTable(context);
   const writes = propertyWrites(context);
   const bindingWrites = writes.filter((write) => !noteRegistryWrite(context, write));
   const withdrawn = new Map<BoundName, boolean>();
   validateConstantNames(context, withdrawn);
   validateRegistryReads(context, withdrawn);
+  validateApiReads(context, withdrawn);
   for (const write of bindingWrites) noteBindingWrite(context, write);
   withdrawExports(context, withdrawn);
   context.moduleBindings = context.scopes.moduleBindings();
@@ -940,6 +959,92 @@ function validateConstantNames(context: ScanContext, withdrawnValues: Map<BoundN
     if (resolution.claimed && resolution.literal === literal) continue;
     context.scopes.withdraw(value, true, withdrawnValues);
   }
+}
+
+/**
+ * 수집 중 이름으로 읽은 브리지 API 호출(`const M = requireNativeModule('A')`)의 모듈 값을 모든 선언을 본 판정으로 다시
+ * 확인한다. 그 API가 모듈의 증거가 아닌 `require(…)`에서 왔으면 값을 거두고 그 쓰임을 센다.
+ */
+function validateApiReads(context: ScanContext, withdrawnValues: Map<BoundName, boolean>): void {
+  for (const { value, index } of context.apiReads) {
+    if (apiFromRejectedRequire(context, index)) context.scopes.withdraw(value, true, withdrawnValues);
+  }
+}
+
+/** 이름만으로 읽는 브리지 API다. `NativeModules`는 레지스트리 출처 표가 따로 판정한다. */
+const namedApis = new Set(['TurboModuleRegistry', ...moduleImportCalls, ...componentRequireCalls]);
+
+/**
+ * 위치 `index`의 브리지 API 이름이 모듈의 증거가 아닌 `require(…)`에서 꺼낸 값인지 본다(수집이 끝난 뒤에만 부른다). 그
+ * 값은 테스트 대역일 수 있어 네이티브 모듈 조회로 읽지 않는다.
+ */
+function apiFromRejectedRequire(context: ScanContext, index: number): boolean {
+  const name = context.tokens[index]!.text;
+  if (context.rejectedApiNames.has(name)) return true;
+  const resolution = resolveIn(context, context.rejectedApiScopes!, name, index);
+  return resolution.claimed && resolution.literal !== undefined;
+}
+
+/**
+ * 모듈의 증거가 아닌 `require(…)`에서 온 브리지 API 이름의 표를 만든다. 다시 선언했거나 대입한 `require`, 초기값 전체가
+ * 아닌 `require('spec') && mock`이 그런 출처다. 그런 모듈 객체를 한 번 거쳐 꺼낸 이름(`const { TurboModuleRegistry } = RN`)도
+ * 넣는다.
+ */
+function rejectedApiTable(context: ScanContext): ScopedBindingTable {
+  const declarations = (names: Iterable<string>) => [...names].flatMap((name) => (context.bindingEvents.get(name) ?? [])
+    .flatMap((event) => (event.kind === 'declare' ? [event] : [])));
+  const rejectedAt = (requireAt: number): boolean =>
+    requireRedeclared(context, requireAt) || !readRequireInitializer(context.tokens, requireAt)!.proven;
+  const rejectedRequire = (origin: RegistryOrigin | undefined): boolean =>
+    origin?.requireAt !== undefined && rejectedAt(origin.requireAt);
+  for (const name of namedApis) {
+    for (const event of context.bindingEvents.get(name) ?? []) {
+      const requireAt = event.kind === 'invalidate' ? assignedRequire(context.tokens, event.index) : undefined;
+      if (requireAt !== undefined && rejectedAt(requireAt)) context.rejectedApiNames.add(name);
+    }
+  }
+  const apis = declarations(namedApis);
+  const sources = rejectedTable(
+    declarations(new Set(apis.flatMap(({ origin }) => (origin?.source === undefined ? [] : [origin.source.name])))),
+    ({ origin }) => rejectedRequire(origin));
+  return rejectedTable(apis, ({ origin }) => {
+    if (rejectedRequire(origin)) return true;
+    if (origin?.source === undefined) return false;
+    const source = resolveIn(context, sources, origin.source.name, origin.source.index);
+    return source.claimed && source.literal !== undefined;
+  });
+}
+
+/** 이름 위치 `index`가 `NAME = require('spec')…`나 `({ NAME } = require('spec'))`의 대입 대상이면 그 `require`의 위치다. */
+function assignedRequire(tokens: readonly JsToken[], index: number): number | undefined {
+  let end = index;
+  if (tokens[index + 1]?.text !== '=' || readRequireInitializer(tokens, index + 2) === undefined) {
+    const open = enclosingOpen(tokens, index);
+    const close = open === undefined || tokens[open]!.text !== '{' ? undefined : findMatching(tokens, open, '{', '}');
+    if (close === undefined) return undefined;
+    end = close;
+  }
+  return tokens[end + 1]?.text === '=' && readRequireInitializer(tokens, end + 2) !== undefined ? end + 2 : undefined;
+}
+
+/**
+ * 거부한 출처의 선언에만 문자열 값을 준 표다. 같은 가림 구간에 그런 선언이 하나라도 있으면 어느 값일 때 읽는지 몰라 구간
+ * 전체를 거부한다. 재대입해도 네이티브 모듈이 되지 않으므로 재대입은 넣지 않는다.
+ */
+function rejectedTable(
+  declarations: readonly Extract<BindingEvent, { kind: 'declare' }>[],
+  rejected: (declaration: Extract<BindingEvent, { kind: 'declare' }>) => boolean,
+): ScopedBindingTable {
+  const keyOf = ({ name, shadow }: ScopedDeclarationInput) => `${name}:${shadow.from}:${shadow.to}`;
+  const ranges = new Set(declarations.filter(rejected).map(({ input }) => keyOf(input)));
+  const table = new ScopedBindingTable();
+  for (const { input } of declarations) {
+    table.declare(ranges.has(keyOf(input))
+      ? { name: input.name, shadow: input.shadow, bind: input.shadow, literal: 'rejected' }
+      : { name: input.name, shadow: input.shadow, bind: input.shadow });
+  }
+  table.freeze();
+  return table;
 }
 
 /**
@@ -1655,8 +1760,9 @@ function collectImport(context: ScanContext, start: number): number {
     if (token.text === 'type' && inBraceClause(index)) {
       const after = tokens[index + 1];
       if ((after?.kind === 'identifier' || after?.kind === 'keyword') &&
-        after.text !== 'as') {
-        index += 2;
+        (after.text !== 'as' || tokens[index + 2]?.text === 'as' || [',', '}'].includes(tokens[index + 2]?.text ?? ''))) {
+        // `type Foo as Bar`의 별칭도 타입이다. 남기면 앞 값 import의 별칭으로 읽힌다.
+        index += tokens[index + 2]?.text === 'as' ? 4 : 2;
         continue;
       }
     }
@@ -1923,6 +2029,12 @@ function collectDeclaration(
         }
         const interop = recordInteropRequire(context, token.text, cursor + 1);
         if (interop !== undefined) origin = { ...origin, ...interop };
+        // `const TurboModuleRegistry = RN.TurboModuleRegistry`는 구조 분해와 같다.
+        const object = tokens[cursor + 1];
+        if (origin === undefined && namedApis.has(token.text) && object?.kind === 'identifier' &&
+          ['.', '?.'].includes(tokens[cursor + 2]?.text ?? '')) {
+          origin = { source: { name: object.text, index: cursor + 1 } };
+        }
         const bound = readModuleExpression(context, cursor + 1);
         if (bound !== undefined && endsExpression(tokens, bound.endIndex)) {
           declareName(context, token.text, scope, { value: bound.value, initializerStart: cursor + 1 }, origin);
@@ -2001,6 +2113,7 @@ function declareName(
     kind: 'declare',
     input: moduleObject === undefined ? input : { ...input, literal: moduleObject },
     ...(moduleObject === undefined || origin?.requireAt === undefined ? {} : { requireAt: origin.requireAt }),
+    ...(origin === undefined ? {} : { origin }),
   });
   // 레지스트리 출처 표에는 범위와 출처만 넣는다 — 수집 중에는 그때까지 본 import로 출처를 정한다(replayRegistryEvents).
   if (context.registryCandidates.has(name)) {
@@ -2395,10 +2508,11 @@ function recordInteropRequire(
   const shape = interopHelpers.get(tokens[start]?.text ?? '');
   const specifier = readRequireSpecifier(tokens, start + 2);
   if (shape === undefined || tokens[start]!.kind !== 'identifier' || tokens[start + 1]?.text !== '(' ||
-    specifier === undefined || tokens[start + 6]?.text !== ')' || !endsExpression(tokens, start + 6) ||
-    isShadowed(context, 'require', start + 2)) {
+    specifier === undefined || tokens[start + 6]?.text !== ')' || !endsExpression(tokens, start + 6)) {
     return undefined;
   }
+  // 매개변수가 가린 require의 결과는 모듈 객체가 아니지만, 거기서 꺼낸 API를 거부하도록 위치는 남긴다.
+  if (isShadowed(context, 'require', start + 2)) return { requireAt: start + 2 };
   (shape === 'namespace' ? context.requireModules : context.interopDefaultModules).set(name, specifier);
   return { ...(shape === 'namespace' ? { module: specifier } : { interopDefault: specifier }), requireAt: start + 2 };
 }
@@ -2918,7 +3032,7 @@ function readModuleExpression(
     const call = readNamedCall(context, start + 3);
     return call === undefined
       ? undefined
-      : { value: call.value, endIndex: call.endIndex };
+      : { value: apiValue(context, start, call.value), endIndex: call.endIndex };
   }
   const isExpoModuleAlias = token.kind === 'identifier' &&
     !isShadowed(context, token.text, start) &&
@@ -2931,7 +3045,7 @@ function readModuleExpression(
     const call = readNamedCall(context, start + 1);
     return call === undefined
       ? undefined
-      : { value: call.value, endIndex: call.endIndex };
+      : { value: isExpoModuleAlias ? call.value : apiValue(context, start, call.value), endIndex: call.endIndex };
   }
   // 바인딩된 식별자의 추적(`const N = M`)은 한 단계만 허용한다.
   // 같은 이름의 매개변수가 가리는 구간 안에서는 파일 바인딩을 적용하지 않는다.
@@ -2942,6 +3056,12 @@ function readModuleExpression(
       : { value: bound, endIndex: start };
   }
   return undefined;
+}
+
+/** 이름으로 읽은 브리지 API 호출(위치 `start`)의 모듈 값을 기록하고 돌려준다. */
+function apiValue(context: ScanContext, start: number, value: BoundName): BoundName {
+  context.apiReads.push({ value, index: start });
+  return value;
 }
 
 /**
@@ -3164,6 +3284,11 @@ function collectCalls(context: ScanContext, importPositions: ReadonlySet<number>
       }
       // 그 밖(레지스트리가 아닌 로컬 선언·매개변수·전역 이름)은 다른 이름과 같다 — 아래 멤버 호출 경로로 읽는다
       // (`const NativeModules = requireNativeModule('Cam')` 뒤의 `NativeModules.take()`는 Cam의 호출이다).
+    }
+    // 모듈의 증거가 아닌 `require(…)`에서 꺼낸 API는 대역일 수 있다. 호출도 이어진 메서드도 사실로 읽지 않고 센다.
+    if (!property && namedApis.has(token.text) && apiFromRejectedRequire(context, index)) {
+      if (!isNameOnlyPosition(context, index, importPositions)) context.counts.untracedApiAccesses++;
+      continue;
     }
     if (token.text === 'TurboModuleRegistry') {
       const next = collectRegistryCall(context, index);

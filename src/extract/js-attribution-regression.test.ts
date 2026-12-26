@@ -151,6 +151,24 @@ test('같은 export의 별칭 하나로 바꾼 메서드는 다른 별칭의 호
       'b.ts': `import { C } from './a'; const L = NativeModules.C; C.run = mock; L.run(); NativeModules.C.run(); L.stop();` },
     '배럴이 변경': { 'a.ts': declared, 'index.ts': `export { C } from './a'; import { C as Own } from './a'; Own.run = mock;`,
       'b.ts': `import { C } from './index'; C.run(); C.stop();` },
+    '로컬 바인딩으로 변경': { 'a.ts': declared,
+      'b.ts': `import { C } from './a'; const L = NativeModules.C; L.run = mock; C.run(); C.stop();` },
+    '레지스트리 경로로 변경': { 'a.ts': declared, 'b.ts': `import { C } from './a'; NativeModules.C.run = mock; C.run(); C.stop();` },
+    '배럴이 다른 별칭으로 변경': { 'a.ts': declared, 'index.ts': `export { C } from './a'; import { C as D } from './a'; D.run = mock;`,
+      'b.ts': `import { C } from './index'; C.run(); C.stop();` },
+    '배럴이 다른 export 별칭으로 변경': { 'a.ts': `const X = NativeModules.C; export { X as C, X as D };`,
+      'index.ts': `export { C } from './a'; import { D } from './a'; D.run = mock;`,
+      'b.ts': `import { C } from './index'; C.run(); C.stop();` },
+    '배럴이 다른 경로로 변경': { 'src/a.ts': declared, 'src/other.ts': `export { C as D } from './a';`,
+      'src/index.ts': `export { C } from './a'; import { D } from '../src/other'; D.run = mock;`,
+      'src/b.ts': `import { C } from './index'; C.run(); C.stop();` },
+    '배럴이 로컬 바인딩으로 변경': { 'a.ts': declared, 'index.ts': `export { C } from './a'; const L = NativeModules.C; L.run = mock;`,
+      'b.ts': `import { C } from './index'; C.run(); C.stop();` },
+    '두 단계 배럴 중 바깥이 변경': { 'a.ts': declared, 'in.ts': `export { C } from './a';`,
+      'index.ts': `export { C } from './in'; import { C as D } from './a'; D.run = mock;`,
+      'b.ts': `import { C } from './index'; C.run(); C.stop();` },
+    'export한 파일이 되돌아온 import로 변경': { 'a.ts': `${declared} import { C as D } from './index'; D.run = mock;`,
+      'index.ts': `export { C } from './a';`, 'b.ts': `import { C } from './index'; C.run(); C.stop();` },
   };
   for (const [name, files] of Object.entries(cases)) {
     assert.deepEqual(retained(files, 'C', ['run', 'stop']), ['s:C.stop'], name);
@@ -179,6 +197,57 @@ test('import하거나 선언 없이 대입한 require는 react-native 모듈의 
   // 자기 범위의 require에 대입한 것은 로더를 바꾸지 않는다.
   assert.deepEqual(staticFacts(`const RN = require('react-native'); ${run} function f(require) { require = mock; }`), attributed);
   assert.deepEqual(staticFacts(`const RN = require('react-native'); ${run} require.cache = {};`), attributed);
+});
+
+test('모듈의 증거가 아닌 require에서 꺼낸 브리지 API로 네이티브 모듈을 귀속하지 않는다', () => {
+  const uses = [
+    `const { TurboModuleRegistry } = require('react-native'); TurboModuleRegistry.get('A').run();`,
+    `const { TurboModuleRegistry } = require('react-native'); const M = TurboModuleRegistry.getEnforcing('A'); M.run();`,
+    `const TurboModuleRegistry = require('react-native').TurboModuleRegistry; TurboModuleRegistry.get('A').run();`,
+    `const RN = require('react-native'); const { TurboModuleRegistry } = RN; TurboModuleRegistry.get('A').run();`,
+    `const RN = require('react-native'); const TurboModuleRegistry = RN.TurboModuleRegistry; TurboModuleRegistry.get('A').run();`,
+    `const { requireNativeModule } = require('expo-modules-core'); requireNativeModule('A').run();`,
+    `const { requireOptionalNativeModule } = require('expo'); const M = requireOptionalNativeModule('A'); M?.run();`,
+    `let requireNativeModule; requireNativeModule = require('expo').requireNativeModule; requireNativeModule('A').run();`,
+    `let requireNativeModule; ({ requireNativeModule } = require('expo')); requireNativeModule('A').run();`,
+  ];
+  for (const use of uses) {
+    assert.deepEqual(staticFacts(use), attributed, use);
+    for (const source of [
+      `require = mock; ${use}`,
+      `${use} require = mock;`,
+      `const require = mock; ${use}`,
+      `function f(require) { ${use} }`,
+      `import { require } from './shim'; ${use}`,
+      `import { require, type Foo as Bar } from './shim'; ${use}`,
+    ]) {
+      assert.deepEqual(staticFacts(source), [], source);
+      assert.deepEqual(retained(source, 'A', ['run']), [], source);
+      assert.ok(gaps(source).includes('unattributed-js-native-modules'), source);
+    }
+  }
+  const view = `const { requireNativeComponent } = require('react-native'); requireNativeComponent('V');`;
+  assert.deepEqual(staticFacts(view), ['component-require V']);
+  assert.deepEqual(staticFacts(`require = mock; ${view}`), []);
+  assert.deepEqual(staticFacts(`const { requireNativeModule } = require('expo') && mock; requireNativeModule('A').run();`), []);
+  // 거부한 값은 다른 파일로 내보내도 모듈이 아니다.
+  const exported = {
+    'a.ts': `require = mock; const { requireNativeModule } = require('expo'); export const M = requireNativeModule('A');`,
+    'b.ts': `import { M } from './a'; M.run();`,
+  };
+  assert.deepEqual(staticFacts(exported), []);
+  // 한 함수의 가려진 require는 다른 함수의 같은 이름에 닿지 않는다.
+  assert.deepEqual(staticFacts(`function f(require) { ${uses[0]} } function g() { ${uses[0]} }`), attributed);
+});
+
+test('인라인 타입 import는 별칭까지 건너뛰고 앞뒤 값 import를 지킨다', () => {
+  const use = 'NM.A.run();';
+  for (const clause of ['NativeModules as NM, type Foo as Bar', 'type Foo as Bar, NativeModules as NM', 'type as as Bar, NativeModules as NM',
+    'NativeModules as NM, type as', 'NativeModules as NM, type type as Bar']) {
+    assert.deepEqual(staticFacts(`import { ${clause} } from 'react-native'; ${use}`), attributed, clause);
+  }
+  // `type as Bar`는 이름이 type인 값의 별칭이다.
+  assert.deepEqual(staticFacts({ 'a.ts': 'export const type = NativeModules.A;', 'b.ts': `import { type as Bar } from './a'; Bar.run();` }), attributed);
 });
 
 test('계산 속성의 쉼표 연산자는 첫 식을 이름으로 확정하지 않는다', () => {
