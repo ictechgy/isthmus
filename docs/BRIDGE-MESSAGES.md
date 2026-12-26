@@ -42,9 +42,10 @@ v2 문서를 출력한다. 공개 호환 버전(cartograph 0.18.0·kartograph 0.
   `-unverified` warning), 대응 send 없는 `message-handle`은
   `message-handler-without-send` warning이다. dynamic prefix 후보는 항상
   `dynamic-message-address` 소비자 한계로 실리고, 상대가 없으면
-  `unmatched-message-boundary`가 더해진다. prefix 없는 미해석 주소는
-  `unresolved-message-addresses` 한계로 남긴다. 이 한계들은 조인이 만들어 `check`·`query`·`graph`·
-  `retentions`가 같은 것을 싣는다. literal 경계도 **반대 방향에서 관찰한** 같은 transport의 prefix
+  `check`만 `unmatched-message-boundary`를 더한다. prefix 없는 미해석 주소는
+  `unresolved-message-addresses` 한계로 남긴다. `dynamic-message-address`와 `unresolved-message-addresses`는 조인이
+  만들어 `check`·`query`·`graph`·`retentions`가 같은 것을 싣는다. v2 문서가 신고한 한계는 `transport`와 함께 싣고, `diff`는
+  같은 문장이 다른 transport로 옮겨 가면 추가·삭제로 낸다. literal 경계도 **반대 방향에서 관찰한** 같은 transport의 prefix
   후보가 덮으면 error 대신 후보 한계로 내린다 — 발신 측 prefix는 다른 literal 발신의 근거가 아니다.
   수신 공백도 신고한 transport에만 적용하고, 소스 전체를 가리는 `objective-c-sources:`만 공유한다. `--format sarif`·`codequality`와
   `--baseline`도 이 코드를 그대로 싣는다.

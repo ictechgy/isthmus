@@ -38,7 +38,8 @@ _기록: 2026-09-30 · 상태: 개발 중([HTTP-DIFF](HTTP-DIFF.md)·[TRACE](TRA
 - **같은 checkout 경로**: 문서의 `project`가 checkout 경로라 worktree 두 개로 나누면 diff가 project 불일치(2)로
   거부한다. Action은 한 checkout에서 base → head 순서로 바꾸고 끝나면 원래 commit으로 되돌린다. 추적 파일이
   바뀐 checkout은 거부한다. base 수집이 새로 만든 파일은 지우고 바뀐 추적 파일과 git 설정은 되돌린 뒤 head를
-  수집한다. 수집 전부터 있던 추적하지 않는 파일(설치한 의존성 등)을 base 수집이 바꿨으면 되돌릴 수 없으므로 실패로
+  수집한다. 무엇이 새 파일인지는 수집 전 index로 판단하므로 생산자가 `git add`한 기존 미추적 파일은 남고, 끝나면(실패해도)
+  index도 원래 내용으로 되돌린다. 수집 전부터 있던 추적하지 않는 파일(설치한 의존성 등)을 base 수집이 바꿨으면 되돌릴 수 없으므로 실패로
   끝낸다. 부분 clone(`--filter`)은 빠진 객체를 내려받지 않으므로 지원하지 않는다.
 
 ## 빠른 시작 — 단일 저장소(서버·클라이언트가 한 모노레포)
@@ -297,8 +298,10 @@ artifact에는 `diff.json`(`isthmus-http-diff` v1), `trace.json`(`isthmus-trace`
 - **토큰 분리**: `github-token`은 댓글 단계에만 환경 변수로 넘긴다. 생산자·isthmus 자식 프로세스 환경에서는
   `GITHUB_ENV`·`GITHUB_OUTPUT`·`GITHUB_PATH`·`GITHUB_STEP_SUMMARY`·`GITHUB_TOKEN`·`ACTIONS_*` 토큰 변수를 뺀다(PR
   코드가 뒤 단계를 조작하기 어렵게 하는 심층 방어 — 같은 job 안에서 완전한 격리는 아니다. 그래서 두 job 구성을 권한다).
-- **git 격리**: 모든 git 호출은 hook·filter·fsmonitor·lazy fetch를 끄고 저장소를 바꾸는 부모의 `GIT_*`와 위 `GITHUB_*`·토큰 변수를
-  받지 않는다. PR 코드가 심은 hook이나 설정이 뒤의 checkout에서 돌지 않게 하기 위해서다. base commit을 가져오는 fetch는
+- **git 격리**: 모든 git 호출은 hook·fsmonitor·lazy fetch를 끄고 시스템·전역 설정의 filter를 읽지 않으며(base commit을 가져오는
+  fetch만 인증·프록시 때문에 전역 설정을 읽는다), 저장소를 바꾸는 부모의 `GIT_*`와 위 `GITHUB_*`·토큰 변수를
+  받지 않는다. PR 코드가 심은 hook이나 설정이 뒤의 checkout에서 돌지 않게 하기 위해서다. 저장소의 로컬 설정에 원래 있던 filter(Git LFS 등)는
+  checkout에 필요하므로 남기고, 생산자가 바꾼 로컬 설정은 수집 전 내용으로 되돌린 뒤 쓴다. base commit을 가져오는 fetch는
   `https`·`ssh` 전송만 쓴다.
 - **시간 제한**: 제한 시간을 넘긴 자식은 SIGTERM을 받고 5초 뒤 프로세스 그룹째 SIGKILL로 끝난다. 댓글 요청은 30초다.
 - **식 주입 방지**: `action.yml`은 입력·이벤트 값을 `run` 스크립트에 `${{ }}`로 끼워 넣지 않고 환경 변수로만 넘긴다.
