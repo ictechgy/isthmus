@@ -329,7 +329,7 @@ function joinWorkspacePair(link: TraceLink, before: HttpWorkspaceSnapshot, after
     ...optional('before', beforeJoin.joined.routes?.scopes[0]),
     ...optional('after', afterJoin.joined.routes?.scopes[0]),
     contractAuthoritative: link.contract?.authoritative === true,
-    ...optional('afterExcluded', afterJoin.joinExcluded?.().routes?.scopes[0]),
+    ...optional('afterExcluded', afterJoin.joinExcluded?.().flatMap(({ routes }) => routes?.scopes[0] ?? [])),
     serviceIssues: { ...optional('before', beforeJoin.serviceIssue), ...optional('after', afterJoin.serviceIssue) },
   });
   joined.before.push(...beforeJoin.joined.limitations.map((limitation) => ({ ...limitation, link: link.name })));

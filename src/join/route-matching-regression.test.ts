@@ -328,6 +328,35 @@ test('workspace link: 테스트 decl의 service는 이름 없는 운영 decl을 
   }
 });
 
+test('workspace link: 뺀 서비스마다 따로 비교해 한 서비스의 경로가 다른 서비스의 불확실성을 없애지 않는다', () => {
+  const host = { authority: 'api.example.com' };
+  const workspace = parseWorkspaceManifest({ format: 'isthmus-workspace', version: 1,
+    members: [{ name: 'api', project: '/work/example', revision: 'r1', documents: ['server.json'] },
+      { name: 'app', project: '/work/example', revision: 'r1', documents: ['client.json'] }],
+    links: [{ name: 'app-api', client: 'app', server: 'api', match: { hosts: ['api.example.com'] } }] });
+  const snapshot = (facts: Array<ReturnType<typeof decl>>) => ({ workspace,
+    documents: new Map([['server.json', server(facts, { dispatch: 'specificity' })], ['client.json', client(call('GET', '/x', host))]]) });
+  const api = (method: string, channel: string) => decl(method, channel, { service: 'api' });
+  const billing = (method: string, channel: string) => decl(method, channel, { service: 'billing' });
+  for (const [after, proven] of [
+    [[api('GET', '/x/'), billing('POST', '/x')], 0],
+    [[api('GET', '/X'), billing('POST', '/x')], 0],
+    [[billing('POST', '/x'), api('GET', '/x/')], 0],
+    [[api('GET', '/x/'), decl('POST', '/x')], 0],
+    [[api('POST', '/x'), decl('GET', '/X')], 0],
+    [[api('GET', '/ping'), billing('GET', '/x')], 0],
+    [[api('GET', '/ping'), billing('POST', '/x')], 1],
+    [[api('POST', '/x'), billing('GET', '/health')], 1],
+  ] as const) {
+    const { summary, findings } = createHttpWorkspaceDiff(snapshot([api('GET', '/x')]), snapshot([...after]));
+    const name = JSON.stringify(after.map(({ method, channel, service }) => [method, channel, service]));
+    assert.equal(summary.provenBrokenCalls, proven, name);
+    const broken = findings.filter(({ code }) => code.startsWith('removed-bound-route') || code.startsWith('changed-bound-route'));
+    assert.deepEqual(broken.flatMap(({ calls }) => calls ?? []).map(({ reasons }) => reasons ?? []), [proven === 1 ? [] : ['after-service-ambiguous']], name);
+    assert.ok(findings.some(({ code }) => code === 'link-service-ambiguous'), name);
+  }
+});
+
 test('suffix 결합도 이긴 decl보다 구체적인 정규식 decl을 대상에 남긴다', () => {
   const base = client(call('GET', '/orders/{}', { pathAnchor: 'base' }));
   const fallback = [decl('GET', '/orders/{}', regex(1)), decl('GET', '/orders/{**}')];

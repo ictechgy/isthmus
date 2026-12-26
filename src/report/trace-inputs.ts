@@ -298,10 +298,11 @@ export interface WorkspaceLinkJoin {
   readonly joined: BridgeJoinResult;
   readonly serviceIssue?: string;
   /**
-   * 서비스를 정하지 못해 뺀 선언만 같은 호출과 조인한다. 빠진 선언이 없으면 없다. 뺀 선언이 호출을 받을 수 있었는지
-   * 호출마다 판정할 때 쓴다. 다른 서비스로 확정된 선언은 여기에도 들지 않는다.
+   * 서비스를 정하지 못해 뺀 선언을 서비스마다 따로 같은 호출과 조인한다. 빠진 선언이 없으면 없다. 뺀 선언이 호출을 받을
+   * 수 있었는지 호출마다 판정할 때 쓴다. 한 번에 조인하면 한 서비스의 정확한 경로가 다른 서비스의 끝 슬래시·대소문자
+   * 후보를 가린다. 다른 서비스로 확정된 선언은 여기에도 들지 않는다.
    */
-  readonly joinExcluded?: () => BridgeJoinResult;
+  readonly joinExcluded?: () => BridgeJoinResult[];
 }
 
 /**
@@ -328,12 +329,13 @@ export function joinWorkspaceLink(link: TraceLink, servers: readonly BridgeFacts
     includesDeclaration: (document, fact) => joins(fact) && scope.includes(document, fact),
   };
   const documents = [...new Set([...servers, ...contracts, ...clients])];
-  const { excludes } = scope;
+  const { excluded } = scope;
   return {
     joined: joinTrace(documents, rule),
     ...(scope.issue === undefined ? {} : { serviceIssue: scope.issue }),
-    ...(excludes === undefined ? {} : {
-      joinExcluded: () => joinTrace(documents, { ...rule, includesDeclaration: (document, fact) => joins(fact) && excludes(document, fact) }),
+    ...(excluded === undefined ? {} : {
+      joinExcluded: () => excluded.map((service) => joinTrace(documents, { ...rule,
+        includesDeclaration: (document, fact) => joins(fact) && (fact.service ?? document.service) === service })),
     }),
   };
 }
@@ -366,8 +368,9 @@ function linkServiceScope(link: TraceLink, servers: readonly BridgeFactsDocument
   }
   if (narrowed !== undefined) return narrowedScope(narrowed, named, unnamed);
   if (named.size + (unnamed > 0 ? 1 : 0) < 2) return { includes: () => true, admitsCall: () => true };
-  const identities = [...named].sort(compareStrings).concat(unnamed > 0 ? ['(no service)'] : []);
-  return { includes: () => false, excludes: () => true, admitsCall: () => true,
+  const services = [...named].sort(compareStrings);
+  const identities = services.concat(unnamed > 0 ? ['(no service)'] : []);
+  return { includes: () => false, excluded: [...services, ...(unnamed > 0 ? [undefined] : [])], admitsCall: () => true,
     issue: `The server side of this link declares several services (${identities.join(', ')}) and the link match does `
       + 'not narrow them, so no declaration was joined; add match.services to select the service this client calls.' };
 }
@@ -375,8 +378,8 @@ function linkServiceScope(link: TraceLink, servers: readonly BridgeFactsDocument
 /** link의 서비스 범위: 잇는 선언, 받는 호출 service, 범위를 정하지 못한 곳의 설명이다. */
 interface LinkServiceScope {
   readonly includes: (document: BridgeFactsDocument, fact: BridgeFact) => boolean;
-  /** 어느 서비스인지 정하지 못해 뺀 선언인지다. 그런 선언이 없으면 없다. */
-  readonly excludes?: (document: BridgeFactsDocument, fact: BridgeFact) => boolean;
+  /** 호출이 닿는지 정하지 못해 선언을 뺀 서비스다(이름 없는 선언은 undefined). 그런 선언이 없으면 없다. */
+  readonly excluded?: readonly (string | undefined)[];
   /** 호출의 유효 service(없으면 undefined)가 이 link 호출일 수 있는지다. */
   readonly admitsCall: (service: string | undefined) => boolean;
   readonly issue?: string;
@@ -396,7 +399,6 @@ function narrowedScope(narrowed: ReadonlySet<string>, named: ReadonlySet<string>
   };
   const admitsCall = (service: string | undefined) => service === undefined ? outside.length === 0 : narrowed.has(service);
   const mixed = named.size > 0 && unnamed > 0;
-  const excludes = (document: BridgeFactsDocument, fact: BridgeFact) => (fact.service ?? document.service) === undefined;
   const issues = [
     ...(mixed ? [`${unnamed} server-side declaration(s) or contract(s) without a service were `
       + 'excluded because other declarations of this link name services; set service on every route-decl and '
@@ -404,7 +406,7 @@ function narrowedScope(narrowed: ReadonlySet<string>, named: ReadonlySet<string>
     ...(outside.length > 0 ? [`The server side also declares services outside match.services (${outside.join(', ')}), so `
       + 'route calls without a service were not attributed to this link; set service on those calls or narrow by host.'] : []),
   ];
-  return { includes, admitsCall, ...(mixed ? { excludes } : {}), ...(issues.length === 0 ? {} : { issue: issues.join(' ') }) };
+  return { includes, admitsCall, ...(mixed ? { excluded: [undefined] } : {}), ...(issues.length === 0 ? {} : { issue: issues.join(' ') }) };
 }
 
 /**
