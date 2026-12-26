@@ -15,6 +15,7 @@ import {
   createJsFactsDocument,
   JS_SOURCE_EXTENSIONS,
 } from '../extract/js-document.ts';
+import { FactBudgetError } from '../extract/fact-budget.ts';
 import { encodeSortedJson } from '../report/sorted-json.ts';
 import {
   inputFailure,
@@ -223,17 +224,17 @@ export async function runExtractJsCommand(
       exitCode: 2,
     };
   }
+  const outputFailure = inputFailure(
+    `extract-js result exceeds ${MAX_FACTS_PER_DOCUMENT} facts or the document size limit; `
+    + 'narrow the scanned directories.\n',
+  );
   try {
     const events = options.booleanFlags.has('--events');
     const document = (events ? createJsEventFactsDocument : createJsFactsDocument)(
       ordered, version, now().toISOString(), projectRoot,
       { directories: walk.skippedDirectories.size, links: walk.skippedLinks.size },
+      { facts: MAX_FACTS_PER_DOCUMENT, characters: MAX_INPUT_TEXT_LENGTH },
     );
-    const outputFailure = inputFailure(
-      `extract-js result exceeds ${MAX_FACTS_PER_DOCUMENT} facts or the document size limit; `
-      + 'narrow the scanned directories.\n',
-    );
-    if (document.facts.length > MAX_FACTS_PER_DOCUMENT) return outputFailure;
     // 소비자의 파서로 먼저 읽어, 다음 명령이 거부할 문서를 성공으로 내지 않는다.
     if (events) parseMessageBridgeDocument(document);
     else parseBridgeFactsDocument(document);
@@ -241,6 +242,7 @@ export async function runExtractJsCommand(
     if (encoded.length > MAX_INPUT_TEXT_LENGTH) return outputFailure;
     return { standardOutput: encoded, standardError: '', exitCode: 0 };
   } catch (error) {
+    if (error instanceof FactBudgetError) return outputFailure;
     if (error instanceof BridgeFactsValidationError) {
       return inputFailure(
         'extract-js cannot describe these inputs as valid bridge facts; '
@@ -308,10 +310,12 @@ async function walkDirectory(
         }
         pending.push({ path: child, depth: depth + 1 });
       } else if (entry.isSymbolicLink === true) {
-        // 링크는 따라가지 않는다 — 프로젝트 밖이거나 순환일 수 있다. 소스를 담을 수 있는 링크만 센다.
+        // 링크는 따라가지 않는다 — 프로젝트 밖이거나 순환일 수 있다. 소스를 담을 수 있는 링크만 센다. 대상을
+        // 확인하지 못한 링크(끊긴 링크, 권한 없음)는 이름이 소스이거나 디렉터리일 수 있으면 센다.
         if (EXCLUDED_DIRECTORIES.has(entry.name)) continue;
         const target = await fileSystem.statPath(child);
-        if (target === 'directory' || (target === 'file' && isJsSource(entry.name))) {
+        if (target === 'directory' || isJsSource(entry.name) ||
+          (target === 'missing' && !entry.name.includes('.'))) {
           state.skippedLinks.add(normalizeSeparators(child));
         }
       } else if (entry.isFile && isJsSource(entry.name)) {

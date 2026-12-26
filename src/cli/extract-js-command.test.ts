@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseMessageBridgeDocument } from '../exchange/messages.ts';
 import { parseBridgeFactsDocument } from '../exchange/parse.ts';
+import { FactBudgetError } from '../extract/fact-budget.ts';
+import { createJsFactsDocument } from '../extract/js-document.ts';
+import { createJsEventFactsDocument } from '../extract/js-events.ts';
 import { BoundedTextReadError } from './bounded-text-file.ts';
 import { MAX_INPUT_TEXT_LENGTH, MAX_TOTAL_INPUT_TEXT_LENGTH } from './command-support.ts';
 import { runCheckCommand } from './check-command.ts';
@@ -347,7 +350,7 @@ test('POSIX 파일명의 백슬래시를 경로 구분자로 바꾸지 않는다
 });
 
 /** 한 파일을 담은 디렉터리 트리를 경로 목록만으로 만든다. `links`는 가리키는 종류를 함께 준다. */
-function tree(sources: Readonly<Record<string, string>>, links: Readonly<Record<string, 'file' | 'directory'>> = {}) {
+function tree(sources: Readonly<Record<string, string>>, links: Readonly<Record<string, 'file' | 'directory' | 'missing'>> = {}) {
   const files = new Map(Object.entries(sources));
   const directories = new Map<string, string[]>();
   for (const path of [...files.keys(), ...Object.keys(links)]) {
@@ -392,6 +395,42 @@ test('루트 아래의 빌드·숨김 디렉터리와 링크를 건너뛰면 v1�
 
   const events = parseMessageBridgeDocument(JSON.parse((await run('--events')).standardOutput));
   assert.deepEqual(skippedOf(events), skippedOf(v1));
+});
+
+test('대상을 확인하지 못한 링크도 소스일 수 있으면 v1·--events 문서 모두 신고한다', async () => {
+  const run = async (links: Readonly<Record<string, 'missing'>>, ...flags: string[]) => {
+    const { fileSystem, reader } = tree({ '/proj/src/main.ts': "requireNativeModule('Cam');" }, links);
+    const { standardOutput } = await runExtractJsCommand(['extract-js', '/proj', ...flags], fileSystem, reader, fixedNow, '1.0.0');
+    return skippedOf(JSON.parse(standardOutput));
+  };
+  for (const flags of [[], ['--events']]) {
+    assert.match((await run({ '/proj/src/shared.ts': 'missing' }, ...flags))[0]!, / and 1 symbolic links/);
+    assert.match((await run({ '/proj/src/shared': 'missing' }, ...flags))[0]!, / and 1 symbolic links/);
+    assert.deepEqual(await run({ '/proj/src/notes.md': 'missing' }, ...flags), []);
+  }
+});
+
+test('문서 상한을 넘는 결과는 정렬·직렬화하기 전에 멈춘다', async () => {
+  const name = 'M'.repeat(2048);
+  const calls = `import { NativeModules } from 'react-native'; const C = NativeModules['${name}'];${' C.run();'.repeat(10_000)}`;
+  const listens = `import { DeviceEventEmitter as E } from 'react-native';${" E.addListener('Sync', f);".repeat(200)}`;
+  const { fileSystem, reader } = tree({ '/proj/app.ts': calls });
+  const result = await runExtractJsCommand(['extract-js', '/proj'], fileSystem, reader, fixedNow, '1.0.0');
+  assert.equal(result.exitCode, 2);
+  assert.equal(result.standardOutput, '');
+  assert.match(result.standardError, /^extract-js result exceeds /);
+  const files = [{ path: 'app.ts', text: calls }];
+  const build = (limits: { facts: number; characters: number }) =>
+    createJsFactsDocument(files, '1', '2026-01-01T00:00:00Z', '/proj', undefined, limits);
+  assert.throws(() => build({ facts: 9_999, characters: Infinity }), FactBudgetError);
+  assert.throws(() => build({ facts: Infinity, characters: 20_000_000 }), FactBudgetError);
+  const document = build({ facts: 10_001, characters: 30_000_000 });
+  assert.equal(document.facts.filter(({ kind }) => kind === 'method-invoke').length, 10_000);
+  const buildEvents = (limits: { facts: number; characters: number }) =>
+    createJsEventFactsDocument([{ path: 'app.ts', text: listens }], '1', '2026-01-01T00:00:00Z', '/proj', undefined, limits);
+  assert.equal(buildEvents({ facts: 200, characters: Infinity }).facts.length, 200);
+  assert.throws(() => buildEvents({ facts: 199, characters: Infinity }), FactBudgetError);
+  assert.throws(() => buildEvents({ facts: 200, characters: 2_000 }), FactBudgetError);
 });
 
 test('루트 바로 아래의 산출물과 종속성만 건너뛰면 한계를 내지 않고, 직접 넘긴 디렉터리는 읽는다', async () => {

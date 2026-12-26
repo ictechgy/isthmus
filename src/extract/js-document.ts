@@ -8,6 +8,8 @@
 
 import { compareStrings } from '../compare.ts';
 import type { BridgeFact, BridgeFactsDocument, BridgeLocation } from '../exchange/parse.ts';
+import { FactBudget } from './fact-budget.ts';
+import type { FactLimits } from './fact-budget.ts';
 import type { BoundName, ScannedImport } from './js-scan.ts';
 import { isScannedApiImport, overwritesMethod, scanJsSource } from './js-scan.ts';
 import type { JsFileScan } from './js-scan.ts';
@@ -27,7 +29,7 @@ export interface JsSourceFile {
 export interface SkippedJsSources {
   /** 프로젝트 루트보다 깊은 곳의 빌드 산출물 이름·점 디렉터리다. */
   readonly directories: number;
-  /** 디렉터리나 JS/TS 파일을 가리키는 심볼릭 링크다. */
+  /** 디렉터리나 JS/TS 파일을 가리키거나, 대상을 확인하지 못했지만 그럴 수 있는 심볼릭 링크다. */
   readonly links: number;
 }
 
@@ -46,6 +48,7 @@ export function skippedSourceLimitations({ directories, links }: SkippedJsSource
  *
  * 사실이 하나도 없으면 계약상 target은 null이다 — 관찰했으나 없음과 관찰
  * 자체가 불가를 구분해 빈 사실이 "청정"으로 읽히지 않게 한다.
+ * `limits`를 넘으면 사실을 모으는 도중에 FactBudgetError를 던진다.
  */
 export function createJsFactsDocument(
   files: readonly JsSourceFile[],
@@ -53,11 +56,12 @@ export function createJsFactsDocument(
   generatedAt: string,
   project: string,
   skipped: SkippedJsSources = { directories: 0, links: 0 },
+  limits?: FactLimits,
 ): BridgeFactsDocument {
   const scans = new Map<string, JsFileScan>();
   for (const file of files) scans.set(file.path, scanJsSource(file.text));
 
-  const facts: BridgeFact[] = [];
+  const facts = new FactCollector(limits);
   let unattributedRelativeCalls = 0;
   let unattributedPackageCalls = 0;
   let escapedModuleReferences = 0;
@@ -105,7 +109,7 @@ export function createJsFactsDocument(
         escapedModuleReferences++;
         continue;
       }
-      facts.push(toFact(file.path, fact));
+      facts.add(toFact(file.path, fact));
     }
     for (const call of scan.memberCalls) {
       // 베이스가 import인지 정하지 못한 호출은 import가 모듈로 해석되면 귀속하지 않고 범위 밖 참조로 센다.
@@ -120,7 +124,7 @@ export function createJsFactsDocument(
         escapedModuleReferences++;
         continue;
       }
-      facts.push({
+      facts.add({
         kind: 'method-invoke',
         channel: name,
         method: call.method,
@@ -130,7 +134,7 @@ export function createJsFactsDocument(
     }
   }
 
-  const sorted = dedupeFacts(facts);
+  const sorted = facts.sorted();
   const limitations = buildLimitations(files.length, scans, {
     unattributedRelativeCalls,
     unattributedPackageCalls,
@@ -292,7 +296,7 @@ function toFact(path: string, fact: {
   optional?: BridgeFact['optional'];
   dynamic: boolean;
   token: { line: number; column: number };
-}): BridgeFact {
+}): LocatedFact {
   return {
     kind: fact.kind,
     channel: fact.channel,
@@ -312,18 +316,20 @@ function locationOf(
   return { path, line: token.line, column: token.column };
 }
 
-/**
- * 같은 위치·같은 키의 중복 사실을 한 번만 남기고 결정적으로 정렬한다.
- *
- * 경로·채널은 UTF-16 코드 단위로 비교한다 — 로캘 정렬은 실행 환경마다 대소문자·
- * 비ASCII 경로 순서가 달라 같은 소스에서 다른 문서를 낸다.
- */
-function dedupeFacts(facts: readonly BridgeFact[]): BridgeFact[] {
-  const seen = new Map<string, BridgeFact>();
-  for (const fact of facts) {
-    // 이 추출기가 만드는 사실은 항상 위치를 가진다 — 위치 없는 사실은
-    // dedup 키를 만들 수 없으므로 여기서 제외한다.
-    if (fact.location === undefined) continue;
+/** 이 추출기가 만드는 위치 있는 사실이다. */
+type LocatedFact = BridgeFact & { readonly location: BridgeLocation };
+
+/** 같은 위치·같은 키의 중복 사실을 한 번만 남기고, 남긴 사실만 문서 상한에 더한다. */
+class FactCollector {
+  readonly #facts = new Map<string, BridgeFact>();
+  readonly #budget: FactBudget;
+
+  constructor(limits?: FactLimits) {
+    this.#budget = new FactBudget(limits);
+  }
+
+  /** 사실 하나를 더한다. */
+  add(fact: LocatedFact): void {
     const key = JSON.stringify([
       fact.kind,
       fact.channel,
@@ -333,21 +339,27 @@ function dedupeFacts(facts: readonly BridgeFact[]): BridgeFact[] {
       fact.location.column,
       fact.dynamic,
     ]);
-    if (!seen.has(key)) seen.set(key, fact);
+    if (this.#facts.has(key)) return;
+    this.#budget.charge(fact);
+    this.#facts.set(key, fact);
   }
-  return [...seen.values()].sort((left, right) => {
-    const leftLocation = left.location!;
-    const rightLocation = right.location!;
-    const byPath = compareStrings(leftLocation.path, rightLocation.path);
-    if (byPath !== 0) return byPath;
-    if (leftLocation.line !== rightLocation.line) {
-      return leftLocation.line - rightLocation.line;
-    }
-    if (leftLocation.column !== rightLocation.column) {
-      return leftLocation.column - rightLocation.column;
-    }
-    return compareStrings(left.channel ?? '', right.channel ?? '');
-  });
+
+  /**
+   * 모은 사실을 결정적으로 정렬한다.
+   *
+   * 경로·채널은 UTF-16 코드 단위로 비교한다 — 로캘 정렬은 실행 환경마다 대소문자·
+   * 비ASCII 경로 순서가 달라 같은 소스에서 다른 문서를 낸다.
+   */
+  sorted(): BridgeFact[] {
+    return [...this.#facts.values()].sort((left, right) => {
+      const leftLocation = left.location!;
+      const rightLocation = right.location!;
+      return compareStrings(leftLocation.path, rightLocation.path) ||
+        leftLocation.line - rightLocation.line ||
+        leftLocation.column - rightLocation.column ||
+        compareStrings(left.channel ?? '', right.channel ?? '');
+    });
+  }
 }
 
 /** 집계 계수를 생산자 limitation 문자열로 바꾼다. 계수가 0인 한계는 싣지 않는다. */
