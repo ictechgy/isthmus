@@ -211,6 +211,93 @@ test('capture 모드: 수집 전부터 있던 추적하지 않는 파일을 base
   assert.equal(git(demo.path, ['rev-parse', 'HEAD']), demo.head, '실패해도 원래 commit으로 되돌린다');
 }));
 
+for (const [start, failing] of [['base', 'head'], ['base', undefined], ['head', 'head'], ['head', undefined], ['head', 'base'], ['base', 'base']]) {
+  test(`capture 모드: 두 시점이 바꾸고 stage한 추적 파일을 모두 되돌린다(${start}에서 시작, ${failing ?? '없음'} 실패)`, () =>
+    withTemporaryDirectory((directory) => {
+      const demo = makeDemoRepository(join(directory, 'repo'));
+      git(demo.path, ['checkout', '--quiet', '-b', 'start', demo[start]]);
+      const served = join(demo.path, 'facts/server.http.json');
+      const original = readFileSync(served, 'utf8');
+      const indexPath = join(demo.path, '.git/index');
+      const originalIndex = readFileSync(indexPath);
+      const run = () => captureWith(directory, demo, (side) => {
+        writeFileSync(served, `{"side":"${side}"}\n`);
+        rmSync(join(demo.path, 'facts/android.http.json'));
+        git(demo.path, ['add', '--all', 'facts']);
+        writeFileSync(served, `{"side":"${side}","again":true}\n`);
+        return side === failing ? 1 : 0;
+      });
+      if (failing === undefined) run();
+      else {
+        assert.throws(run, (error) => error.step === `capture:${failing}` && !/Restoring|Cleaning|cannot be restored/u.test(error.message));
+      }
+      assert.equal(git(demo.path, ['symbolic-ref', '--short', 'HEAD']), 'start');
+      assert.equal(git(demo.path, ['rev-parse', 'HEAD']), demo[start]);
+      assert.equal(readFileSync(served, 'utf8'), original);
+      assert.deepEqual(readFileSync(indexPath), originalIndex);
+      assert.equal(git(demo.path, ['status', '--porcelain']), '');
+    }));
+}
+
+test('capture 모드: head 수집의 새 파일은 남기되 원래 checkout을 막는 것은 지운다', () => withTemporaryDirectory((directory) => {
+  const demo = makeDemoRepository(join(directory, 'repo'));
+  for (const path of ['only/base.json', 'file.json']) {
+    mkdirSync(dirname(join(demo.path, path)), { recursive: true });
+    writeFileSync(join(demo.path, path), 'tracked');
+  }
+  git(demo.path, ['add', 'only', 'file.json']);
+  git(demo.path, ['commit', '--quiet', '-m', 'add files']);
+  const base = git(demo.path, ['rev-parse', 'HEAD']);
+  git(demo.path, ['checkout', '--quiet', '-b', 'next']);
+  git(demo.path, ['rm', '--quiet', '-r', 'only', 'file.json']);
+  git(demo.path, ['commit', '--quiet', '-m', 'remove files']);
+  const head = git(demo.path, ['rev-parse', 'HEAD']);
+  git(demo.path, ['checkout', '--quiet', 'main']);
+  captureWith(directory, { ...demo, base, head }, (side) => {
+    if (side !== 'head') return;
+    writeFileSync(join(demo.path, 'only'), 'blocks a directory');
+    mkdirSync(join(demo.path, 'file.json'));
+    writeFileSync(join(demo.path, 'file.json/x'), 'blocks a file');
+    writeFileSync(join(demo.path, 'head-output.json'), 'kept');
+  });
+  assert.equal(readFileSync(join(demo.path, 'only/base.json'), 'utf8'), 'tracked');
+  assert.equal(readFileSync(join(demo.path, 'file.json'), 'utf8'), 'tracked');
+  assert.equal(git(demo.path, ['status', '--porcelain']), '?? head-output.json');
+}));
+
+for (const failing of ['base', 'head']) {
+  test(`capture 모드: 실패한 ${failing} 수집이 되돌릴 수 없는 파일을 바꿨으면 원래 오류에 덧붙인다`, () => withTemporaryDirectory((directory) => {
+    const demo = makeDemoRepository(join(directory, 'repo'));
+    writeFileSync(join(demo.path, 'notes.txt'), 'user');
+    // skip-worktree 파일도 git이 다시 쓰지 않는다. 지우지 않고 경고에 센다.
+    const hidden = join(demo.path, 'facts/db.sql.json');
+    git(demo.path, ['update-index', '--skip-worktree', 'facts/db.sql.json']);
+    assert.throws(() => captureWith(directory, demo, (side) => {
+      if (side !== failing) return 0;
+      writeFileSync(join(demo.path, 'notes.txt'), 'producer output');
+      writeFileSync(hidden, 'producer output');
+      return 1;
+    }), (error) => error.step === `capture:${failing}` && error.message
+      === `producer failed. The ${failing} capture changed 2 untracked or ignored file(s) that existed before it and cannot be restored.`);
+    assert.equal(existsSync(hidden), true);
+    assert.equal(git(demo.path, ['rev-parse', 'HEAD']), demo.head);
+  }));
+}
+
+test('capture 모드: 실패한 수집 뒤 정리도 실패하면 원래 오류에 덧붙인다', () => withTemporaryDirectory((directory) => {
+  const demo = makeDemoRepository(join(directory, 'repo'));
+  const outputDir = join(directory, 'out');
+  mkdirSync(outputDir);
+  const execute = (command, args, options) => {
+    if (command !== 'git') return { status: 1, stdout: '', stderr: 'producer failed\n' };
+    return args.includes('--force') ? { status: 1, stdout: '', stderr: '' } : runChild(command, args, options);
+  };
+  assert.throws(() => captureBothSides({ repositoryPath: demo.path, headSha: demo.head, baseSha: demo.base, outputDir,
+    captureConfig: '.isthmus/capture.json' }, { capture: '/unused' }, { execute }),
+  (error) => error.step === 'capture:base'
+    && error.message === 'producer failed. Cleaning up after the base capture also failed: Could not reset the base checkout.');
+}));
+
 test('capture 모드: 없는 commit은 격리한 채 https·ssh만 허용해 origin에서 가져온다', () => withTemporaryDirectory((directory) => {
   const calls = [];
   const execute = (command, args, options) => {

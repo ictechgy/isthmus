@@ -388,6 +388,11 @@ function originalCheckout(execute, repositoryPath) {
   return { sha, branch: name.length > 0 ? name : undefined };
 }
 
+/** 이미 난 오류의 문구 뒤에 정리 과정의 경고를 붙인다. 원래 원인이 앞에 남는다. */
+function appendWarning(error, warning) {
+  error.message = `${error.message}${/[.!?]$/u.test(error.message) ? '' : '.'} ${warning}`;
+}
+
 /**
  * 원래 checkout으로 되돌린다. 브랜치였으면 브랜치로(detached HEAD로 남기지 않는다), 아니면 그 commit으로.
  * 앞선 단계가 이미 실패했으면 복원 실패가 원래 원인을 가리지 않게 원래 오류 문구에 덧붙인다.
@@ -402,7 +407,7 @@ function restoreCheckout(execute, repositoryPath, original, index, failure) {
     restoreGitMetadata(index);
   } catch (error) {
     if (failure === undefined) throw error;
-    failure.message = `${failure.message} Restoring the original checkout also failed.`;
+    appendWarning(failure, 'Restoring the original checkout also failed.');
   }
 }
 
@@ -422,10 +427,20 @@ function gitDirectories(execute, repositoryPath) {
   return { gitDirectory: directory('--absolute-git-dir'), commonDirectory: directory('--git-common-dir') };
 }
 
-/** 한 시점을 수집하기 직전의 상태다. 생산자가 index를 바꿔도 무엇이 사용자 파일인지 이 기록으로 판단한다. */
+/** `revision`이 추적하는 경로다. */
+function treePaths(execute, repositoryPath, revision) {
+  return git(execute, repositoryPath, ['ls-tree', '-r', '-z', '--name-only', '--full-tree', revision], 'checkout', 'git ls-tree failed.')
+    .split('\0').filter(Boolean);
+}
+
+/**
+ * 한 시점을 수집하기 직전의 상태다. 생산자가 index를 바꿔도 무엇이 사용자 파일인지 이 기록으로 판단한다. skip-worktree·
+ * assume-unchanged로 표시한 파일은 git이 다시 쓰지 않으므로 추적 파일로 치지 않는다(표식이 `H`인 것만 되돌릴 수 있다).
+ */
 function recordSide(execute, repositoryPath, gitDirectory, excluded) {
   return { index: readGitIndex(gitDirectory),
-    tracked: git(execute, repositoryPath, ['ls-files', '-z'], 'checkout', 'git ls-files failed.').split('\0').filter(Boolean),
+    tracked: git(execute, repositoryPath, ['ls-files', '-v', '-z'], 'checkout', 'git ls-files failed.').split('\0')
+      .flatMap((entry) => (entry.startsWith('H ') ? [entry.slice(2)] : [])),
     tree: withSnapshotErrors(() => snapshotTree(repositoryPath, excluded)) };
 }
 
@@ -439,20 +454,19 @@ function withSnapshotErrors(body) {
 }
 
 /**
- * base 수집이 남긴 변화를 head checkout 전에 없앤다: 새 파일(무시 파일 포함)은 지우고 추적 파일은 base commit으로 되돌린다.
- * 수집 전부터 있던 추적하지 않는 파일이 바뀌었으면 되돌릴 수 없으므로 두 시점을 섞지 않고 실패한다.
+ * 한 시점의 수집이 남긴 변화를 없앤다: 추적 파일은 그 commit으로 되돌리고 새 파일(무시 파일 포함)은 지운다. `blocking`을
+ * 주면 그 경로들의 checkout을 막는 새 파일만 지운다. 되돌릴 수 없는 변경(수집 전부터 있던 추적하지 않는 파일)의 경고를
+ * 돌려준다(없으면 undefined).
  *
  * index는 호출 전에 수집 전 내용으로 되돌아와 있어야 한다. 강제 checkout은 index가 추적하고 대상 commit에 없는 파일을
  * 지우므로, 생산자가 `git add`한 사용자 파일이 index에 남아 있으면 사라진다.
  */
-function resetAfterBase(execute, repositoryPath, baseSha, before, excluded) {
-  const { unrecoverable } = withSnapshotErrors(() => discardChanges(repositoryPath, before.tree, before.tracked, excluded));
-  git(execute, repositoryPath, ['checkout', '--quiet', '--force', '--detach', baseSha], 'checkout', 'Could not reset the base checkout.');
+function resetSide(execute, repositoryPath, side, sha, before, excluded, blocking) {
+  const { unrecoverable } = withSnapshotErrors(() => discardChanges(repositoryPath, before.tree, before.tracked, excluded, blocking));
+  git(execute, repositoryPath, ['checkout', '--quiet', '--force', '--detach', sha], 'checkout', `Could not reset the ${side} checkout.`);
   requireCleanTree(execute, repositoryPath);
-  if (unrecoverable > 0) {
-    throw new CiStepError('checkout', `The base capture changed ${unrecoverable} untracked or ignored file(s) that existed before it, `
-      + 'so the head capture would read base outputs; remove those build outputs before the action or write them outside the checkout.');
-  }
+  return unrecoverable === 0 ? undefined
+    : `The ${side} capture changed ${unrecoverable} untracked or ignored file(s) that existed before it and cannot be restored.`;
 }
 
 /** head commit에서 capture 설정을 읽는다. 두 시점이 같은 설정을 쓰게 한다(설정 차이는 인벤토리 차이를 만든다). */
@@ -474,8 +488,11 @@ function runCapture(execute, isthmus, configPath, side, env, log) {
 
 /**
  * base와 head를 **같은 checkout 경로**에서 차례로 수집한다(`project`가 checkout 경로라 worktree를 둘 쓰면 diff가
- * project 불일치로 거부한다 — HTTP-DIFF base..head CI 절차). base 수집이 남긴 변화는 head checkout 전에 없앤다. 끝나면
- * 원래 commit과 index로 되돌린다. 수집 전부터 있던 추적하지 않는 파일은 생산자가 `git add`해도, 수집이 실패해도 지우지 않는다.
+ * project 불일치로 거부한다 — HTTP-DIFF base..head CI 절차). 어느 시점이든 수집이 끝나거나 실패하면 추적 파일과 index를
+ * 수집 전으로 되돌린다. base 수집이 새로 만든 파일은 head checkout 전에 모두 지우고, head 수집이 새로 만든 파일은 원래
+ * checkout을 막는 것만 지운다. 끝나면 원래 commit과 index로 되돌린다. 수집 전부터 있던 추적하지 않는 파일은 생산자가
+ * `git add`해도, 수집이 실패해도 지우지 않는다. 생산자가 그런 파일을 바꿨으면 base 성공 뒤에는 두 시점을 섞지 않도록
+ * 실패하고, 실패한 수집에서는 원래 오류에 덧붙이고, head 성공 뒤에는 로그로 알린다.
  */
 export function captureBothSides(options, isthmus, { execute = defaultExecute, env = process.env, log = () => {} } = {}) {
   const { repositoryPath, headSha } = options;
@@ -492,6 +509,7 @@ export function captureBothSides(options, isthmus, { execute = defaultExecute, e
   const metadata = readGitMetadata(directories);
   const originalIndex = readGitIndex(directories.gitDirectory);
   const excluded = [options.outputDir];
+  const blocking = { base: undefined, head: original.sha === headSha ? [] : treePaths(execute, repositoryPath, original.sha) };
   let failure;
   try {
     for (const [side, sha] of [['base', baseSha], ['head', headSha]]) {
@@ -505,12 +523,20 @@ export function captureBothSides(options, isthmus, { execute = defaultExecute, e
       try { runCapture(execute, isthmus, configPath, side, env, log); }
       catch (error) {
         restoreGitMetadata([...metadata, ...before.index]);
-        // 실패한 base 수집이 바꾼 추적 파일도 되돌려야 원래 checkout으로 돌아갈 수 있다. 원인은 수집 실패로 남긴다.
-        if (side === 'base') try { resetAfterBase(execute, repositoryPath, sha, before, excluded); } catch { /* 아래 복원이 알린다. */ }
+        // 실패한 수집이 바꾼 추적 파일도 되돌려야 원래 checkout으로 돌아갈 수 있다. 원인은 수집 실패로 남긴다.
+        let warning;
+        try { warning = resetSide(execute, repositoryPath, side, sha, before, excluded, blocking[side]); }
+        catch (cleanup) { warning = `Cleaning up after the ${side} capture also failed: ${cleanup.message}`; }
+        if (warning !== undefined) appendWarning(error, warning);
         throw error;
       }
       restoreGitMetadata([...metadata, ...before.index]);
-      if (side === 'base') resetAfterBase(execute, repositoryPath, sha, before, excluded);
+      const warning = resetSide(execute, repositoryPath, side, sha, before, excluded, blocking[side]);
+      if (warning !== undefined && side === 'base') {
+        throw new CiStepError('checkout', `${warning} The head capture would read base outputs; remove those build outputs `
+          + 'before the action or write them outside the checkout.');
+      }
+      if (warning !== undefined) log(warning);
     }
   } catch (error) {
     failure = error;

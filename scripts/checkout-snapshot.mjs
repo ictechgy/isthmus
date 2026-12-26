@@ -63,12 +63,14 @@ export function snapshotTree(root, excluded = []) {
  * @param {Map<string, string>} before 수집 전 {@link snapshotTree}
  * @param {string[]} tracked 수집 **전** index가 추적하던 경로다. 수집 뒤 index를 쓰면 생산자가 `git add`한 사용자 파일을 추적 파일로 보고 지운다
  * @param {string[]} excluded 비교하지 않을 경로
+ * @param {string[] | undefined} blocking 주면 이 추적 경로들의 checkout을 막는 새 항목만 지우고 나머지는 남긴다
  * @returns {{removed: number, unrecoverable: number}} 지운 새 항목 수와, 되돌릴 수 없는(추적하지 않던) 변경 수
  */
-export function discardChanges(root, before, tracked, excluded = []) {
+export function discardChanges(root, before, tracked, excluded = [], blocking = undefined) {
+  const blocks = blocking === undefined ? () => true : blockingEntries(blocking.map(encodePath));
   const trackedPaths = new Set(tracked.map(encodePath));
   const after = snapshotTree(root, excluded);
-  const added = [...after.keys()].filter((path) => !before.has(path)).sort();
+  const added = [...after.keys()].filter((path) => !before.has(path) && blocks(path, after.get(path))).sort();
   let removed = 0;
   let last;
   for (const path of added) {
@@ -87,6 +89,20 @@ export function discardChanges(root, before, tracked, excluded = []) {
     else if (state !== 'directory' || current !== undefined) unrecoverable += 1;
   }
   return { removed, unrecoverable };
+}
+
+/** 새 항목이 추적 경로의 checkout을 막는지 보는 판정이다: 추적 파일 자리에 있거나, 그 상위 디렉터리 자리에 있는 파일이다. */
+function blockingEntries(tracked) {
+  const files = new Set(tracked);
+  const directories = new Set();
+  for (const path of files) {
+    for (let at = path.lastIndexOf('/'); at > 0; at = path.lastIndexOf('/', at - 1)) {
+      const directory = path.slice(0, at);
+      if (directories.has(directory)) break;
+      directories.add(directory);
+    }
+  }
+  return (path, state) => files.has(path) || (state !== 'directory' && directories.has(path));
 }
 
 /**
