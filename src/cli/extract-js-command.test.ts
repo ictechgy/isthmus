@@ -4,6 +4,7 @@ import { parseMessageBridgeDocument } from '../exchange/messages.ts';
 import { parseBridgeFactsDocument } from '../exchange/parse.ts';
 import { BoundedTextReadError } from './bounded-text-file.ts';
 import { MAX_INPUT_TEXT_LENGTH, MAX_TOTAL_INPUT_TEXT_LENGTH } from './command-support.ts';
+import { runCheckCommand } from './check-command.ts';
 import {
   type ExtractJsFileSystem,
   runExtractJsCommand,
@@ -343,4 +344,133 @@ test('POSIX 파일명의 백슬래시를 경로 구분자로 바꾸지 않는다
   assert.equal(result.exitCode, 0);
   const document = parseBridgeFactsDocument(JSON.parse(result.standardOutput));
   assert.equal(document.facts[0]?.location?.path, 'a\\b.ts');
+});
+
+/** 한 파일을 담은 디렉터리 트리를 경로 목록만으로 만든다. `links`는 가리키는 종류를 함께 준다. */
+function tree(sources: Readonly<Record<string, string>>, links: Readonly<Record<string, 'file' | 'directory'>> = {}) {
+  const files = new Map(Object.entries(sources));
+  const directories = new Map<string, string[]>();
+  for (const path of [...files.keys(), ...Object.keys(links)]) {
+    const parts = path.split('/').slice(1);
+    for (let depth = 1; depth < parts.length; depth += 1) {
+      const directory = `/${parts.slice(0, depth).join('/')}`;
+      const children = directories.get(directory) ?? [];
+      if (!children.includes(parts[depth]!)) children.push(parts[depth]!);
+      directories.set(directory, children);
+    }
+  }
+  const base = fakeFs(files, directories);
+  const fileSystem: ExtractJsFileSystem = {
+    ...base,
+    statPath: async (path) => links[path] ?? base.statPath(path),
+    listDirectory: async (path) => (await base.listDirectory(path))
+      .map((entry) => ({ ...entry, isSymbolicLink: `${path}/${entry.name}` in links })),
+  };
+  return { fileSystem, reader: readerFor(files) };
+}
+
+const skippedOf = (document: { readonly limitations: readonly string[] }) =>
+  document.limitations.filter((message) => message.startsWith('skipped-js-sources:'));
+
+test('루트 아래의 빌드·숨김 디렉터리와 링크를 건너뛰면 v1·--events 문서 모두 그 수를 신고한다', async () => {
+  const { fileSystem, reader } = tree({
+    '/proj/src/app.ts': "requireNativeModule('Cam');",
+    '/proj/src/build/tool.ts': "requireNativeModule('Nested');",
+    '/proj/src/.hidden/x.ts': "requireNativeModule('Hidden');",
+    '/proj/dist/app.js': "requireNativeModule('Bundled');",
+    '/proj/src/node_modules/dep/index.js': "requireNativeModule('Dep');",
+  }, {
+    '/proj/src/linked': 'directory', '/proj/src/linked.ts': 'file', '/proj/src/notes.md': 'file',
+  });
+  const run = (...flags: string[]) => runExtractJsCommand(
+    ['extract-js', '/proj', ...flags], fileSystem, reader, fixedNow, '1.0.0');
+
+  const v1 = parseBridgeFactsDocument(JSON.parse((await run()).standardOutput));
+  assert.deepEqual(v1.facts.map(({ channel }) => channel), ['Cam']);
+  assert.equal(skippedOf(v1).length, 1);
+  assert.match(skippedOf(v1)[0]!, /^skipped-js-sources: 2 nested .* and 2 symbolic links/);
+
+  const events = parseMessageBridgeDocument(JSON.parse((await run('--events')).standardOutput));
+  assert.deepEqual(skippedOf(events), skippedOf(v1));
+});
+
+test('루트 바로 아래의 산출물과 종속성만 건너뛰면 한계를 내지 않고, 직접 넘긴 디렉터리는 읽는다', async () => {
+  const { fileSystem, reader } = tree({
+    '/proj/src/app.ts': "requireNativeModule('Cam');",
+    '/proj/src/build/tool.ts': "requireNativeModule('Nested');",
+    '/proj/dist/app.js': "requireNativeModule('Bundled');",
+    '/proj/node_modules/dep/index.js': "requireNativeModule('Dep');",
+  });
+  const run = async (...inputs: string[]) => parseBridgeFactsDocument(JSON.parse((await runExtractJsCommand(
+    ['extract-js', ...inputs, '--project', '/proj'], fileSystem, reader, fixedNow, '1.0.0')).standardOutput));
+  assert.equal(skippedOf(await run('/proj')).length, 1);
+  const explicit = await run('/proj', '/proj/src/build');
+  assert.deepEqual(skippedOf(explicit), []);
+  assert.deepEqual(explicit.facts.map(({ channel }) => channel).sort(), ['Cam', 'Nested']);
+});
+
+test('읽지 않은 JS 소스가 있으면 수신 측 미사용 진단은 -unverified다', async () => {
+  const swift = JSON.stringify({
+    format: 'bridge-facts', version: 1, tool: { name: 'swift', version: '1' }, platform: 'swift',
+    target: 'react-native', generatedAt: '2026-01-01T00:00:00.000Z', project: '/proj', limitations: [],
+    facts: [{ kind: 'module-export', target: 'react-native', channel: 'Lonely', dynamic: false,
+      location: { path: 'ios/L.swift', line: 1, column: 1 } }],
+  });
+  const codes = async (sources: Record<string, string>) => {
+    const { fileSystem, reader } = tree(sources);
+    const js = (await runExtractJsCommand(
+      ['extract-js', '/proj'], fileSystem, reader, fixedNow, '1.0.0')).standardOutput;
+    const result = await runCheckCommand(['check', 'js.json', 'swift.json'],
+      async (path) => path === 'js.json' ? js : swift);
+    assert.equal(result.standardError, '');
+    return JSON.parse(result.standardOutput).issues.map((issue: { code: string }) => issue.code);
+  };
+  assert.deepEqual(await codes({ '/proj/src/app.ts': 'export {};' }), ['module-export-without-import']);
+  assert.deepEqual(await codes({ '/proj/src/app.ts': 'export {};', '/proj/src/build/x.ts': '' }),
+    ['module-export-without-import-unverified']);
+});
+
+test('디렉터리 항목 수와 깊이 상한을 넘으면 문서 없이 코드 2다', async () => {
+  const endless: ExtractJsFileSystem = {
+    statPath: async () => 'directory',
+    listDirectory: async () => [{ name: 'd', isFile: false, isDirectory: true }],
+    realPath: async (path) => path,
+  };
+  const wide: ExtractJsFileSystem = {
+    ...endless,
+    listDirectory: async () => Array.from({ length: 200_001 }, (_, index) =>
+      ({ name: `${index}.png`, isFile: true, isDirectory: false })),
+  };
+  for (const fileSystem of [endless, wide]) {
+    const result = await runExtractJsCommand(
+      ['extract-js', '/proj'], fileSystem, async () => '', fixedNow, '1.0.0');
+    assert.equal(result.exitCode, 2);
+    assert.equal(result.standardOutput, '');
+    assert.match(result.standardError, /200000 directory entries or 64 levels/);
+  }
+});
+
+test('계약이 거부하는 파일 경로는 문서를 내기 전에 코드 2로 알린다', async () => {
+  for (const name of ['A:photo.js', 'line\nbreak.js']) {
+    const { fileSystem, reader } = tree({ [`/proj/${name}`]: "requireNativeModule('Cam');" });
+    for (const flags of [[], ['--events']]) {
+      const result = await runExtractJsCommand(
+        ['extract-js', '/proj', ...flags], fileSystem, reader, fixedNow, '1.0.0');
+      assert.equal(result.exitCode, 2, name);
+      assert.equal(result.standardOutput, '');
+      assert.match(result.standardError, /cannot be recorded in bridge facts/);
+      assert.equal(result.standardError.includes(name), false);
+    }
+  }
+});
+
+test('소비자가 받을 수 없는 수의 사실은 성공으로 내지 않는다', async () => {
+  const { fileSystem, reader } = tree({
+    '/proj/a.js': "requireNativeModule('Cam');\n".repeat(100_001),
+  });
+  const result = await runExtractJsCommand(
+    ['extract-js', '/proj'], fileSystem, reader, fixedNow, '1.0.0');
+  assert.equal(result.exitCode, 2);
+  assert.equal(result.standardOutput, '');
+  assert.match(result.standardError, /facts or the document size limit/);
 });

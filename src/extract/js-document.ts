@@ -23,6 +23,24 @@ export interface JsSourceFile {
   readonly text: string;
 }
 
+/** 발견 단계가 읽지 않고 지나친 입력의 수다. */
+export interface SkippedJsSources {
+  /** 프로젝트 루트보다 깊은 곳의 빌드 산출물 이름·점 디렉터리다. */
+  readonly directories: number;
+  /** 디렉터리나 JS/TS 파일을 가리키는 심볼릭 링크다. */
+  readonly links: number;
+}
+
+/**
+ * 읽지 않고 지나친 입력을 생산자 한계로 만든다. 그 안의 호출을 못 봤으므로 이 한계가 있으면 소비자는 "호출 없음"을
+ * 확정하지 않는다.
+ */
+export function skippedSourceLimitations({ directories, links }: SkippedJsSources): string[] {
+  if (directories === 0 && links === 0) return [];
+  return [`skipped-js-sources: ${directories} nested build-output or hidden directories and ${links} symbolic links were `
+    + 'not scanned; calls inside them are not observed. Pass a directory explicitly to scan it'];
+}
+
 /**
  * 스캔한 JS/TS 파일들을 bridge-facts v1 문서로 조립한다.
  *
@@ -34,6 +52,7 @@ export function createJsFactsDocument(
   toolVersion: string,
   generatedAt: string,
   project: string,
+  skipped: SkippedJsSources = { directories: 0, links: 0 },
 ): BridgeFactsDocument {
   const scans = new Map<string, JsFileScan>();
   for (const file of files) scans.set(file.path, scanJsSource(file.text));
@@ -53,6 +72,7 @@ export function createJsFactsDocument(
     const moduleNames = new Set<string>(scan.bindings.keys());
     // 모듈 바인딩으로 해석되지 않은 import 이름이다. 스캔이 이름으로 읽는 API가 아니면 값의 출처를 모른다.
     const untracedImports = new Set<string>();
+    const importCalls = countImportCalls(scan);
     for (const entry of scan.imports) {
       const bound = resolveImport(scans, file.path, entry);
       if (bound !== undefined) {
@@ -62,9 +82,9 @@ export function createJsFactsDocument(
       }
       if (!isScannedApiImport(entry)) untracedImports.add(entry.localName);
       if (entry.specifier.startsWith('.')) {
-        unattributedRelativeCalls += countMemberCalls(scan, entry.localName);
+        unattributedRelativeCalls += importCalls.get(entry.localName) ?? 0;
       } else {
-        unattributedPackageCalls += countMemberCalls(scan, entry.localName);
+        unattributedPackageCalls += importCalls.get(entry.localName) ?? 0;
       }
     }
     untracedBindings += untracedImports.size + scan.counts.untracedBindings;
@@ -102,6 +122,7 @@ export function createJsFactsDocument(
     escapedModuleReferences,
     untracedBindings,
   });
+  limitations.push(...skippedSourceLimitations(skipped));
 
   return {
     format: 'bridge-facts',
@@ -116,9 +137,16 @@ export function createJsFactsDocument(
   };
 }
 
-/** 한 import 이름에 대한 멤버 호출 수를 센다(미귀속 한계 계수용). 로컬 선언이 묶은 호출은 import 호출이 아니다. */
-function countMemberCalls(scan: JsFileScan, ident: string): number {
-  return scan.memberCalls.filter((call) => call.ident === ident && call.binding === undefined).length;
+/**
+ * 파일의 멤버 호출을 import 이름별로 한 번만 센다(미귀속 한계 계수용). import마다 호출 전체를 훑으면 둘의 곱만큼 든다.
+ * 로컬 선언이 묶은 호출은 import 호출이 아니다.
+ */
+function countImportCalls(scan: JsFileScan): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const { ident, binding } of scan.memberCalls) {
+    if (binding === undefined) counts.set(ident, (counts.get(ident) ?? 0) + 1);
+  }
+  return counts;
 }
 
 /**
@@ -287,7 +315,7 @@ function buildLimitations(
     limitations.push(
       `js-binding-scope: ${extra.escapedModuleReferences} native module references leave the bindings `
       + 'the scan follows (passed to a function, returned, stored in instance state or another value, '
-      + 'reassigned, redeclared or destructured, used outside the block a declaration is scoped to or where the scan '
+      + 'reassigned, redeclared, overwritten in place or destructured, used outside the block a declaration is scoped to or where the scan '
       + 'cannot tell which declaration or parameter applies, a member read without a call, or used inside a template '
       + 'interpolation), so member calls through '
       + 'them are not attributed to a module name'

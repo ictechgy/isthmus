@@ -19,7 +19,7 @@ export type JsTokenKind =
 /** 소스 텍스트의 한 어휘다. line·column은 1부터 센다. */
 export interface JsToken {
   readonly kind: JsTokenKind;
-  /** 소스에 있던 원문이다. */
+  /** 소스에 있던 원문이다. 유니코드 이스케이프를 쓴 식별자(`\u004d`)만 해석한 이름이다. */
   readonly text: string;
   /**
    * 리터럴로 확정된 문자열 값이다. string과 보간 없는 template에만 있다 —
@@ -28,6 +28,8 @@ export interface JsToken {
   readonly value?: string;
   /** 소스 시작점부터의 문자 오프셋이다. */
   readonly offset: number;
+  /** 원문 끝(배타적) 오프셋이다. `text`가 원문과 길이가 다른 이스케이프 식별자에만 있다(tokenEnd). */
+  readonly end?: number;
   readonly line: number;
   readonly column: number;
 }
@@ -76,6 +78,11 @@ function isRegexPosition(previous: JsToken | undefined): boolean {
   return true;
 }
 
+/** 토큰 원문의 끝(배타적) 오프셋이다. */
+export function tokenEnd(token: JsToken): number {
+  return token.end ?? token.offset + token.text.length;
+}
+
 /** 소스를 토큰 열로 바꾼다. 해석 불가 구간도 위치를 보존한 채 other로 남긴다. */
 export function tokenizeJsSource(source: string): JsToken[] {
   const tokens: JsToken[] = [];
@@ -96,9 +103,7 @@ export function tokenizeJsSource(source: string): JsToken[] {
   };
   const advance = (end: number): void => {
     while (index < end) {
-      if (source[index] === '\n') {
-        line++;
-      }
+      if (breaksLine(source, index)) line++;
       index++;
     }
   };
@@ -106,19 +111,19 @@ export function tokenizeJsSource(source: string): JsToken[] {
     // 어휘 분기가 index를 한 번에 옮겨도, 위치 계산은 원문을 한 번만 훑는다.
     while (columnOffset < index) {
       const point = source.codePointAt(columnOffset)!;
-      byteColumn = point === 10 ? 1 : byteColumn + (point > 0xffff ? 4 : point >= 0x800 ? 3 : point >= 0x80 ? 2 : 1);
+      byteColumn = breaksLine(source, columnOffset) ? 1 : byteColumn + (point > 0xffff ? 4 : point >= 0x800 ? 3 : point >= 0x80 ? 2 : 1);
       columnOffset += point > 0xffff ? 2 : 1;
     }
     const start = index;
     const startLine = line;
     const startColumn = byteColumn;
     const char = source[index]!;
-    if (char === ' ' || char === '\t' || char === '\r' || char === '\n') {
+    if (isWhitespace(char)) {
       advance(index + 1);
       continue;
     }
     if (char === '/' && source[index + 1] === '/') {
-      while (index < source.length && source[index] !== '\n') index++;
+      while (index < source.length && !isLineTerminator(source[index])) index++;
       continue;
     }
     if (char === '/' && source[index + 1] === '*') {
@@ -136,7 +141,7 @@ export function tokenizeJsSource(source: string): JsToken[] {
         else if (c === '[') { inClass = true; cursor++; }
         else if (c === ']') { inClass = false; cursor++; }
         else if (c === '/' && !inClass) { cursor++; break; }
-        else if (c === '\n') break;
+        else if (isLineTerminator(c)) break;
         else cursor++;
       }
       advance(cursor);
@@ -157,11 +162,18 @@ export function tokenizeJsSource(source: string): JsToken[] {
       push('template', start, startLine, startColumn, template.value);
       continue;
     }
-    if (isIdentifierStart(char)) {
-      while (index < source.length && isIdentifierPart(source[index]!)) index++;
-      const text = source.slice(start, index);
-      push(keywords.has(text) ? 'keyword' : 'identifier',
-        start, startLine, startColumn);
+    const word = readIdentifier(source, index);
+    if (word !== undefined) {
+      index = word.end;
+      if (!word.escaped) {
+        push(keywords.has(word.name) ? 'keyword' : 'identifier', start, startLine, startColumn);
+      } else if (word.valid) {
+        // 이스케이프로 쓴 예약어는 키워드로 동작하지 않는다 — 이름으로만 읽는다.
+        tokens.push({ kind: 'identifier', text: word.name, offset: start, end: index, line: startLine, column: startColumn });
+      } else {
+        // 해석하지 못하는 이스케이프가 든 이름은 통째로 보류한다 — 앞뒤 조각을 다른 이름으로 읽지 않는다.
+        push('other', start, startLine, startColumn);
+      }
       continue;
     }
     if (char >= '0' && char <= '9') {
@@ -187,12 +199,66 @@ export function tokenizeJsSource(source: string): JsToken[] {
   return tokens;
 }
 
-/** 식별자 시작 문자다. */
-function isIdentifierStart(char: string): boolean {
-  return /[A-Za-z_$]/.test(char);
+/**
+ * 위치 `start`의 식별자를 코드 포인트 단위로 읽는다. 식별자가 아니면 undefined다.
+ *
+ * ECMAScript의 ID_Start·ID_Continue와 `$`·`_`·ZWNJ·ZWJ, 유니코드 이스케이프를 받는다. ASCII만 이름으로 읽으면
+ * `가NativeModules`나 `Camera한글`이 다른 이름의 조각으로 갈라져 없는 접근을 만든다. `valid`는 이스케이프가 모두 이름에
+ * 올 수 있는 글자로 해석됐는지다.
+ */
+function readIdentifier(source: string, start: number):
+  { readonly end: number; readonly name: string; readonly escaped: boolean; readonly valid: boolean } | undefined {
+  let cursor = start;
+  let pieces = '';
+  let copied = start;
+  let escaped = false;
+  let valid = true;
+  while (cursor < source.length) {
+    const char = source[cursor]!;
+    if (isIdentifierPart(char)) {
+      if (cursor === start && char >= '0' && char <= '9') return undefined;
+      cursor++;
+      continue;
+    }
+    if (char === '\\') {
+      if (source[cursor + 1] !== 'u') break;
+      const cooked = cookEscape(source, cursor);
+      // 해석하지 못한 이스케이프(`\u{`·`\u00`)는 cookEscape가 `u` 한 글자로 돌려주고 두 글자만 지난다.
+      const recognized = cooked.end > cursor + 2;
+      valid &&= recognized && (cursor === start ? identifierStart : identifierPart).test(cooked.text);
+      pieces += source.slice(copied, cursor) + cooked.text;
+      escaped = true;
+      cursor = cooked.end;
+      copied = cursor;
+      continue;
+    }
+    if (char.charCodeAt(0) < 0x80) break;
+    const point = String.fromCodePoint(source.codePointAt(cursor)!);
+    if (!(cursor === start ? identifierStart : identifierPart).test(point)) break;
+    cursor += point.length;
+  }
+  return cursor === start ? undefined
+    : { end: cursor, name: escaped ? pieces + source.slice(copied, cursor) : source.slice(start, cursor), escaped, valid };
 }
 
-/** 식별자 후속 문자다. */
+/** 식별자를 시작할 수 있는 코드 포인트 하나다. */
+const identifierStart = /^[$_\p{ID_Start}]$/u;
+
+/** 식별자를 이을 수 있는 코드 포인트 하나다. */
+const identifierPart = /^[$_\u200c\u200d\p{ID_Continue}]$/u;
+
+/** ECMAScript 공백과 줄 끝 글자다(BOM 포함). */
+function isWhitespace(char: string): boolean {
+  return char === ' ' || char === '\n' || char === '\t' || char === '\r' || char === '\v' || char === '\f' ||
+    (char.charCodeAt(0) >= 0x80 && /\s/u.test(char));
+}
+
+/** 그 글자 뒤에서 새 줄이 시작되는지 본다. CRLF는 `\n`에서 한 번만 센다. */
+function breaksLine(source: string, index: number): boolean {
+  return isLineTerminator(source[index]) && !(source[index] === '\r' && source[index + 1] === '\n');
+}
+
+/** ASCII 식별자 후속 문자다. */
 function isIdentifierPart(char: string): boolean {
   return /[A-Za-z0-9_$]/.test(char);
 }
@@ -220,7 +286,8 @@ function readQuoted(
       continue;
     }
     if (char === quote) return { end: cursor + 1, closed: true, text };
-    if (char === '\n') return { end: cursor, closed: false, text };
+    // U+2028·U+2029는 문자열 리터럴 안에 그대로 올 수 있다(ES2019).
+    if (char === '\n' || char === '\r') return { end: cursor, closed: false, text };
     text += char;
     cursor++;
   }
@@ -309,7 +376,7 @@ class RegexFailureMemo {
   }
 }
 
-/** 정규식 리터럴이 넘지 못하는 줄 끝 글자다. */
+/** ECMAScript의 줄 끝 글자다. 줄 주석·정규식 리터럴이 넘지 못한다. */
 function isLineTerminator(char: string | undefined): boolean {
   return char === '\n' || char === '\r' || char === '\u2028' || char === '\u2029';
 }
@@ -472,7 +539,7 @@ function skipInterpolation(source: string, start: number, memo: RegexFailureMemo
     }
     // 보간 안의 주석도 중괄호 깊이에 섞이면 안 된다.
     else if (char === '/' && source[cursor + 1] === '/') {
-      while (cursor < source.length && source[cursor] !== '\n') cursor++;
+      while (cursor < source.length && !isLineTerminator(source[cursor])) cursor++;
       continue;
     }
     else if (char === '/' && source[cursor + 1] === '*') {
@@ -565,8 +632,14 @@ export function templateInterpolationCode(text: string): string[] {
       cursor++;
       continue;
     } else if (char === '/' && (text[cursor + 1] === '/' || text[cursor + 1] === '*')) {
-      const close = text[cursor + 1] === '/' ? text.indexOf('\n', cursor) : text.indexOf('*/', cursor + 2);
-      const end = close === -1 ? text.length : text[cursor + 1] === '/' ? close : close + 2;
+      let end: number;
+      if (text[cursor + 1] === '/') {
+        end = cursor;
+        while (end < text.length && !isLineTerminator(text[end])) end++;
+      } else {
+        const close = text.indexOf('*/', cursor + 2);
+        end = close === -1 ? text.length : close + 2;
+      }
       segment.push(text.slice(cursor, end));
       cursor = end;
       continue;
@@ -590,6 +663,8 @@ function cookEscape(
 ): { readonly end: number; readonly text: string } {
   const char = source[start + 1];
   if (char === undefined) return { end: start + 1, text: '' };
+  // 줄 이음(`\` 뒤 줄 끝)은 값에 글자를 남기지 않는다.
+  if (isLineTerminator(char)) return { end: start + (char === '\r' && source[start + 2] === '\n' ? 3 : 2), text: '' };
   const simple: Record<string, string> = {
     n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', '0': '\0',
   };

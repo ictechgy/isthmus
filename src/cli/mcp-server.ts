@@ -78,7 +78,7 @@ const TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         documents: DOCUMENTS_PROPERTY,
         strict: {
           type: 'boolean',
-          description: 'Exit nonzero when any finding exists.',
+          description: 'Exit 1 when the current documents have any error-severity finding. Warnings and limitations do not change the exit code.',
         },
       },
       required: ['documents'],
@@ -146,11 +146,12 @@ const TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: 'impact',
     description:
       'Inspect which bridge dependencies a changed file or symbol reaches. '
-      + 'Exactly one of file, symbol, or changes selects the subject.',
+      + 'Exactly one of file, symbol, or changes selects the subject. '
+      + 'Accepts bridge-facts v1 documents only; use preflight for v2 message and event documents.',
     inputSchema: {
       type: 'object',
       properties: {
-        documents: DOCUMENTS_PROPERTY,
+        documents: { ...DOCUMENTS_PROPERTY, description: 'Bridge fact document paths to join (GRAPH-EXCHANGE v1 JSON only).' },
         file: { type: 'string', description: 'Changed relative file path.' },
         symbol: { type: 'string', description: 'Changed symbol name or USR.' },
         changes: {
@@ -418,7 +419,7 @@ async function toolsCallResult(
   params: unknown,
 ): Promise<JsonRpcResponse> {
   if (!isToolsCallParams(params)) {
-    return errorResponse(id, INVALID_PARAMS, 'tools/call requires name and arguments');
+    return errorResponse(id, INVALID_PARAMS, 'tools/call requires a name and an arguments object');
   }
   const tool = TOOL_NAMES.get(params.name);
   if (tool === undefined) {
@@ -441,7 +442,9 @@ function isToolsCallParams(
 ): value is { readonly name: string; readonly arguments?: Record<string, unknown> } {
   if (typeof value !== 'object' || value === null) return false;
   const candidate = value as Record<string, unknown>;
-  return typeof candidate.name === 'string';
+  // 배열·문자열·null을 빈 인자로 넘겨 읽으면 "필수 인자 없음" 같은 엉뚱한 이유나 성공이 된다.
+  return typeof candidate.name === 'string' && (candidate.arguments === undefined ||
+    (typeof candidate.arguments === 'object' && candidate.arguments !== null && !Array.isArray(candidate.arguments)));
 }
 
 /**
@@ -455,15 +458,16 @@ function validateToolArguments(
 ): string | undefined {
   const { properties, required = [] } = tool.inputSchema;
   for (const key of Object.keys(args)) {
-    if (!(key in properties)) return `Unknown argument: ${key}`;
+    // `in`은 `toString`·`constructor` 같은 상속 이름도 스키마에 있다고 답한다.
+    if (!Object.hasOwn(properties, key)) return `Unknown argument: ${key}`;
   }
   for (const key of required) {
-    if (args[key] === undefined) return `Missing required argument: ${key}`;
+    if (!Object.hasOwn(args, key) || args[key] === undefined) return `Missing required argument: ${key}`;
   }
   for (const [key, value] of Object.entries(args)) {
     const property = properties[key] as {
       type?: string; enum?: readonly unknown[]; items?: { type?: string };
-      minimum?: number; maximum?: number; minLength?: number;
+      minimum?: number; maximum?: number; minLength?: number; minItems?: number;
     };
     switch (property.type) {
       case 'boolean':
@@ -490,6 +494,9 @@ function validateToolArguments(
         if (!Array.isArray(value) || (property.items?.type === 'string'
             && !value.every((item) => typeof item === 'string'))) {
           return `Argument ${key} must be an array of strings`;
+        }
+        if (property.minItems !== undefined && value.length < property.minItems) {
+          return `Argument ${key} needs at least ${property.minItems} items`;
         }
         break;
       default:

@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { parseBridgeFactsDocument } from '../exchange/parse.ts';
+import { joinBridgeDocuments } from '../join/join.ts';
+import { createRetentionsDocument } from '../report/retentions.ts';
+import { createJsFactsDocument } from './js-document.ts';
+import { tokenizeJsSource } from './lexer.ts';
+
+/** 소스 하나(또는 경로별 여러 개)를 문서로 만든다. */
+function extract(source: string | Record<string, string>) {
+  const files = typeof source === 'string' ? { 'app.ts': source } : source;
+  return createJsFactsDocument(Object.entries(files).map(([path, text]) => ({ path, text })), '1', '2026-12-26T00:00:00Z', '/app');
+}
+
+/** 정적으로 확정한 사실을 `종류 채널.메서드`로 적는다. */
+function staticFacts(source: string | Record<string, string>): string[] {
+  return extract(source).facts.filter(({ dynamic }) => !dynamic)
+    .map(({ kind, channel, method }) => `${kind} ${channel}${method === undefined ? '' : `.${method}`}`);
+}
+
+/** 한계 접두사만 모은다. */
+function gaps(source: string | Record<string, string>): string[] {
+  return extract(source).limitations.map((limitation) => limitation.split(':')[0]!);
+}
+
+const run = 'RN.NativeModules.A.run();';
+const attributed = ['module-import A', 'method-invoke A.run'];
+
+test('가려진 require와 복합 초기값은 react-native 모듈의 증거가 아니다', () => {
+  for (const source of [
+    `function f(require) { const RN = require('react-native'); ${run} }`,
+    `const require = fake; const RN = require('react-native'); ${run}`,
+    `const RN = require('react-native'); ${run} function require(name) { return mocks[name]; }`,
+    `const RN = require('react-native') && mock; ${run}`,
+    `const RN = require('react-native') || mock; ${run}`,
+    `const RN = require('react-native') ? mock : other; ${run}`,
+    `const RN = require('react-native') as Native && mock; ${run}`,
+    `const RN = require('react-native')\n  && mock; ${run}`,
+    `const RN = require('react-native').Platform; ${run}`,
+    `const { NativeModules } = require('react-native') && mock; NativeModules.A.run();`,
+    `const { NativeModules: NM } = require('react-native') || mock; NM.A.run();`,
+    `const NativeModules = require('react-native').NativeModules || mock; NativeModules.A.run();`,
+    `function f(require) { const { NativeModules } = require('react-native'); NativeModules.A.run(); }`,
+    `function f(require) { const RN = _interopRequireWildcard(require('react-native')); ${run} }`,
+  ]) {
+    assert.deepEqual(staticFacts(source), [], source);
+    assert.ok(gaps(source).length > 0, source);
+  }
+});
+
+test('값을 바꾸지 않는 단언과 ambient require 선언은 모듈 판정을 지키고 다른 범위의 가림은 닿지 않는다', () => {
+  for (const source of [
+    `const RN = require('react-native'); ${run}`,
+    `const RN = require('react-native') as typeof import('react-native'); ${run}`,
+    `const RN = require('react-native')!; ${run}`,
+    `declare const require: any;\nconst RN = require('react-native'); ${run}`,
+    `declare function require(name: string): any;\nconst RN = require('react-native'); ${run}`,
+    `const NativeModules = require('react-native').NativeModules; NativeModules.A.run();`,
+    `const { NativeModules } = require('react-native') as any; NativeModules.A.run();`,
+    `function other(require) { return require('x'); } const RN = require('react-native'); ${run}`,
+  ]) assert.deepEqual(staticFacts(source), attributed, source);
+});
+
+test('나중에 재대입되는 상수로 만든 계산 이름은 별칭·export까지 귀속하지 않는다', () => {
+  for (const source of [
+    `let M = 'A'; function f() { const C = NativeModules[M]; C.run(); } M = 'B'; f();`,
+    `let M = 'A'; function f() { const C = NativeModules[M]; const D = C; D.run(); } M = 'B'; f();`,
+    `let M = 'A'; const f = () => { const C = TurboModuleRegistry.get(M); C.run(); }; if (x) M = 'B'; f();`,
+    `let M = 'A'; const C = requireNativeModule(M); const f = () => C.run(); function g() { M = 'B'; }`,
+  ]) {
+    assert.deepEqual(staticFacts(source), [], source);
+    assert.ok(gaps(source).includes('js-binding-scope'), source);
+  }
+  assert.deepEqual(staticFacts({ 'a.ts': `let M = 'A'; export const C = NativeModules[M]; M = 'B';`,
+    'b.ts': `import { C } from './a'; C.run();` }), []);
+  assert.deepEqual(staticFacts(`const M = 'A'; const C = NativeModules[M]; C.run();`), attributed);
+});
+
+test('재대입된 이름의 호출은 네이티브 보존 근거로 전파되지 않는다', () => {
+  const js = parseBridgeFactsDocument(extract(`let M = 'A'; function f() { const C = NativeModules[M]; C.run(); } M = 'B'; f();`));
+  const swift = parseBridgeFactsDocument({ format: 'bridge-facts', version: 1, project: '/app', platform: 'swift', target: 'react-native',
+    generatedAt: '2026-12-26T00:00:00Z', tool: { name: 'cartograph', version: '1' }, limitations: [],
+    facts: ['A', 'B'].map((channel, index) => ({ kind: 'method-handle', channel, method: 'run', dynamic: false,
+      location: { path: 'ios/M.swift', line: index + 1, column: 1 }, symbol: { qualifiedName: `${channel}.run`, usr: `s:${channel}` } })) });
+  const document = createRetentionsDocument(joinBridgeDocuments([js, swift]), '2026-12-26T00:00:00Z', '1');
+  assert.deepEqual(document.retentions, []);
+  assert.ok(document.provenance!.limitations.some(({ message }) => message.startsWith('js-binding-scope:')));
+});
+
+test('제자리에서 바꾼 메서드만 귀속하지 않고 같은 모듈의 다른 이름에도 적용한다', () => {
+  for (const write of ['C.run = mock', "C['run'] = mock", 'C!.run = mock', '(C as any).run = mock', 'delete C.run', '[C.run] = mocks',
+    '({ run: C.run } = mocks)', 'NativeModules.C.run = mock', 'RN.NativeModules.C.run = mock', 'C[key] = mock']) {
+    const source = `import * as RN from 'react-native'; const C = NativeModules.C; const D = NativeModules.C; ${write}; C.run(); D.run();`;
+    assert.equal(staticFacts(source).includes('method-invoke C.run'), false, write);
+    assert.ok(gaps(source).includes('js-binding-scope'), write);
+  }
+  assert.deepEqual(staticFacts('const C = NativeModules.C; C.listener = fn; C.run.calls = 0; C.run(); if (C.run === x) {}'),
+    ['module-import C', 'method-invoke C.run']);
+  assert.deepEqual(staticFacts('const C = NativeModules.C; C.run = mock; C.stop();'), ['module-import C', 'method-invoke C.stop']);
+});
+
+test('레지스트리나 그 항목을 바꾸면 거기서 꺼낸 모듈을 네이티브 모듈로 읽지 않는다', () => {
+  const head = "import * as RN from 'react-native'; ";
+  for (const source of [
+    `${head}RN.NativeModules = mock; RN.NativeModules.C.run();`,
+    `${head}RN.NativeModules = mock; const { C } = NativeModules; C.run();`,
+    `require('react-native').NativeModules = mock; NativeModules.C.run();`,
+    `${head}NativeModules.C = mock; const C = NativeModules.C; C.run(); NativeModules.C.run(); NativeModules['C'].run();`,
+    `NativeModules[key] = mock; NativeModules.C.run();`,
+    `NativeModules.C = mock; const { C } = NativeModules; C.run();`,
+  ]) {
+    assert.deepEqual(staticFacts(source), [], source);
+    assert.ok(gaps(source).includes('js-binding-scope'), source);
+  }
+  assert.deepEqual(staticFacts('NativeModules.C = mock; NativeModules.D.run();'), ['module-import D', 'method-invoke D.run']);
+  assert.deepEqual(staticFacts('const NativeModules = {}; NativeModules.C = mock; TurboModuleRegistry.get("C").run();'),
+    ['module-import C', 'method-invoke C.run']);
+});
+
+test('다른 파일의 모듈 바인딩도 어느 쪽 파일이 바꾸든 바꾼 메서드를 귀속하지 않는다', () => {
+  const declared = 'export const C = NativeModules.C;';
+  const importer = { 'a.ts': declared, 'b.ts': `import { C } from './a'; C.run = mock; C.run(); C.stop();` };
+  assert.deepEqual(staticFacts(importer), ['module-import C', 'method-invoke C.stop']);
+  assert.ok(gaps(importer).includes('js-binding-scope'));
+  const exporter = { 'a.ts': `${declared} C.run = mock;`, 'b.ts': `import { C } from './a'; C.run();` };
+  assert.deepEqual(staticFacts(exporter), ['module-import C']);
+  assert.ok(gaps(exporter).includes('unattributed-js-relative-calls'));
+});
+
+test('계산 속성의 쉼표 연산자는 첫 식을 이름으로 확정하지 않는다', () => {
+  const source = `NativeModules['A', 'B'].run(); const C = NativeModules.A; C['x', 'y']();`;
+  assert.deepEqual(staticFacts(source), ['module-import A']);
+  assert.deepEqual(extract(source).facts.filter(({ dynamic }) => dynamic).map(({ channel, method }) => [channel, method]), [
+    ["'A', 'B'", undefined], ["'A', 'B'", 'run'], ['A', "'x', 'y'"]]);
+  assert.deepEqual(staticFacts(`requireNativeModule('A', options).run();`), attributed);
+});
+
+test('비ASCII 식별자를 한 이름으로 읽는다', () => {
+  assert.deepEqual(staticFacts('가NativeModules.Camera.open(); NativeModules가.Camera.open(); 𠮷NativeModules.Camera.open();'), []);
+  assert.deepEqual(staticFacts('NativeModules.Camera한글.open();'), ['module-import Camera한글', 'method-invoke Camera한글.open']);
+  assert.deepEqual(staticFacts('const 카메라 = NativeModules.A; 카메라.run();'), attributed);
+  assert.deepEqual(staticFacts('Native\\u004dodules.A.run();'), attributed);
+  assert.deepEqual(staticFacts('const C = NativeModules.A; \\u0043 = mock; C.run();'), ['module-import A']);
+  const [held, dot] = tokenizeJsSource('Native\\u{zz}Modules.A');
+  assert.equal(held?.kind, 'other');
+  assert.equal(dot?.kind, 'punct');
+  assert.deepEqual(tokenizeJsSource('a\\u0020b').map(({ kind }) => kind), ['other']);
+});
+
+test('모든 ECMAScript 줄 끝이 줄 주석과 위치를 나눈다', () => {
+  for (const [name, terminator] of [['LF', '\n'], ['CR', '\r'], ['CRLF', '\r\n'], ['LS', '\u2028'], ['PS', '\u2029']] as const) {
+    const [fact] = extract(`// note${terminator}  NativeModules.Camera.open();`).facts;
+    assert.deepEqual([fact?.channel, fact?.location?.line, fact?.location?.column], ['Camera', 2, 17], name);
+  }
+  assert.deepEqual(staticFacts('\ufeffNativeModules\u00a0.A.run();'), attributed);
+  assert.deepEqual(staticFacts("NativeModules['Cam\\\r\nera'].open();"), ['module-import Camera', 'method-invoke Camera.open']);
+  assert.deepEqual(staticFacts('const s = `${x // } `\u2028}`; NativeModules.A.run();'), attributed);
+});
+
+test('미해석 import의 호출 수는 import 수와 호출 수의 곱으로 늘지 않는다', () => {
+  const count = 20_000;
+  const names = Array.from({ length: count }, (_, index) => `n${index}`);
+  const document = extract(`import { ${names.join(', ')} } from 'pkg';\n${names.map((name) => `${name}.go();`).join('\n')}`);
+  assert.ok(document.limitations.some((limitation) => limitation.startsWith(`unattributed-js-package-calls: ${count} `)));
+});

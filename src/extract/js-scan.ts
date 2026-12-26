@@ -12,7 +12,7 @@
 import type { BridgeFact, BridgeMechanism } from '../exchange/parse.ts';
 import { isSafeNonEmptyString } from '../exchange/parse.ts';
 import type { JsToken } from './lexer.ts';
-import { templateInterpolationCode, tokenizeJsSource } from './lexer.ts';
+import { templateInterpolationCode, tokenEnd, tokenizeJsSource } from './lexer.ts';
 import type { ScopedDeclarationInput, ScopedResolution, TokenRange } from './js-scopes.ts';
 import { sameBoundName, ScopedBindingTable } from './js-scopes.ts';
 
@@ -186,8 +186,14 @@ interface SuspendedDeclaration {
 interface RegistryOrigin {
   /** 구조 분해한 최상위 속성 이름이다(`{ NativeModules: NM }`의 NativeModules). */
   readonly property?: string;
-  /** 초기값이나 구조 분해 원천이 `require('spec')`이면 그 specifier다. */
+  /** 초기값이나 구조 분해 원천이 `require('spec')`로 시작하면 그 specifier다. 가져온 곳의 후보일 뿐 값의 증명이 아니다. */
   readonly specifier?: string;
+  /** 초기값이 `require('spec').NAME`이면 마지막 속성 이름이다. */
+  readonly member?: string;
+  /** 초기값 전체가 그 `require` 식 하나인지 증명하지 못했다는 표시다(`require('spec') && mock`). */
+  readonly unproven?: true;
+  /** `require` 토큰 위치다. 그 이름을 이 파일이 다시 선언했는지는 수집이 끝나야 안다(requireRedeclared). */
+  readonly requireAt?: number;
   /** 구조 분해 원천이 식별자 하나면 그 이름과 토큰 위치다(`= RN`). */
   readonly source?: { readonly name: string; readonly index: number };
   /**
@@ -204,7 +210,7 @@ interface RegistryOrigin {
  * 어느 이름이 모듈 객체 이름인지는 수집이 끝나야 알므로 모든 이름의 기록을 남기고, 동결할 때 그 이름의 것만 다시 넣는다.
  */
 type BindingEvent =
-  | { readonly kind: 'declare'; readonly input: ScopedDeclarationInput }
+  | { readonly kind: 'declare'; readonly input: ScopedDeclarationInput; readonly requireAt?: number }
   | { readonly kind: 'invalidate'; readonly index: number; readonly floor: number; readonly certainFloor: number };
 
 /**
@@ -216,8 +222,6 @@ type ModuleObjectResolution = ModuleObjectOrigin | typeof OUTER_BINDING | undefi
 
 /** 모듈 객체를 담은 선언 하나의 출처다(RegistryOrigin 중 모듈 객체 판정에 쓰는 부분). */
 interface ModuleObjectOrigin {
-  /** 초기값이 `require('spec')`로 시작하거나 구조 분해 원천이 `require('spec')`이다(`requireSpecifiers`와 같은 조건). */
-  readonly specifier?: string;
   /** 초기값이 모듈 객체 하나다(RegistryOrigin.module, `requireModules`와 같은 조건). */
   readonly module?: string;
   /** 초기값이 기본 import 변환이다(RegistryOrigin.interopDefault, `interopDefaultModules`와 같은 조건). */
@@ -267,6 +271,32 @@ const REGISTRY_VALUE: BoundName = { name: 'NativeModules' };
  * 대신 센다(registryUndecided). 이름이 달라 REGISTRY_VALUE와 한 묶음으로 합쳐지지 않는다.
  */
 const REGISTRY_AT_RISK_VALUE: BoundName = { name: 'NativeModules?' };
+
+/** 계산 이름(`NativeModules[M]`)을 수집 중에 읽은 상수로 확정한 모듈 값이다. */
+interface ConstantName {
+  readonly value: BoundName;
+  /** 상수 이름 토큰의 위치다. */
+  readonly index: number;
+  readonly literal: string;
+}
+
+/**
+ * 파일이 제자리에서 바꾼 모듈 속성이다. 재대입은 이름의 값을 바꾸지만 이 쓰기는 그 이름이 가리키는 객체를 바꾸므로, 같은
+ * 모듈을 담은 모든 이름에 적용한다. 쓰기와 호출의 실행 순서는 알 수 없어 위치를 가리지 않는다.
+ */
+interface OverwrittenModules {
+  /** 레지스트리 자체를 다른 값으로 바꿨다(`RN.NativeModules = mock`, 이름을 모르는 `NativeModules[k] = mock`). */
+  registry: boolean;
+  /** 레지스트리 항목을 바꾼 모듈 이름이다(`NativeModules.C = mock`). */
+  readonly entries: Set<string>;
+  /** 모듈 이름 → 바꾼 메서드 이름이다. 이름을 모르는 모듈·메서드는 ANY_NAME이다. */
+  readonly methods: Map<string, Set<string>>;
+  /** import한 이름 → 바꾼 메서드 이름이다. 그 import가 모듈인지는 문서 단계가 안다. */
+  readonly importMethods: Map<string, Set<string>>;
+}
+
+/** 이름을 모르는 모듈·메서드의 표지다. 빈 이름은 사실이 될 수 없어 실제 이름과 겹치지 않는다. */
+const ANY_NAME = '';
 
 interface ScanContext {
   readonly source: string;
@@ -362,6 +392,11 @@ interface ScanContext {
    * 판정한다.
    */
   readonly requireSpecifiers: Map<string, string>;
+  /** `requireSpecifiers` 중 초기값 전체가 그 `require` 식 하나인지 증명하지 못한 이름이다. */
+  readonly unprovenRequireNames: Set<string>;
+  /** 수집 중 상수로 확정한 계산 이름이다. 동결 뒤 다시 읽는다(validateConstantNames). */
+  readonly constantNames: ConstantName[];
+  readonly overwritten: OverwrittenModules;
   /** `const X = require('spec')`처럼 초기값이 require 호출 하나인 이름의 specifier다(모듈 객체 판정용). */
   readonly requireModules: Map<string, string>;
   /**
@@ -578,6 +613,9 @@ function createBoundContext(source: string): ScanContext {
     localNames: new Set(),
     functionOrClassNames: new Set(),
     requireSpecifiers: new Map(),
+    unprovenRequireNames: new Set(),
+    constantNames: [],
+    overwritten: { registry: false, entries: new Set(), methods: new Map(), importMethods: new Map() },
     requireModules: new Map(),
     interopDefaultModules: new Map(),
     namespaceImports,
@@ -594,7 +632,13 @@ function createBoundContext(source: string): ScanContext {
   context.scopes.freeze();
   context.moduleObjectScopes = moduleObjectTable(context);
   context.registryScopes = replayRegistryEvents(context);
-  validateRegistryReads(context);
+  const writes = propertyWrites(context);
+  const bindingWrites = writes.filter((write) => !noteRegistryWrite(context, write));
+  const withdrawn = new Map<BoundName, boolean>();
+  validateConstantNames(context, withdrawn);
+  validateRegistryReads(context, withdrawn);
+  for (const write of bindingWrites) noteBindingWrite(context, write);
+  withdrawExports(context, withdrawn);
   context.moduleBindings = context.scopes.moduleBindings();
   for (const start of context.scopes.trackedInitializerStarts()) context.trackedValueStarts.add(start);
   return context;
@@ -640,8 +684,22 @@ function isRegistryOrigin(context: ScanContext, name: string, origin: RegistryOr
     isReactNativeNamespace(context, origin.source.name, origin.source.index)) {
     return true;
   }
-  if (origin.property === 'NativeModules' && origin.specifier === 'react-native') return true;
-  return name === 'NativeModules' && origin.specifier === 'react-native';
+  if (origin.specifier !== 'react-native' || !requireProven(context, origin)) return false;
+  if (origin.property !== undefined) return origin.property === 'NativeModules';
+  return name === 'NativeModules' && (origin.member === undefined || origin.member === 'NativeModules');
+}
+
+/** 출처의 `require` 식이 초기값 전체이고, 그 `require`가 이 파일이 다시 선언한 이름이 아닌지 본다. */
+function requireProven(context: ScanContext, origin: RegistryOrigin): boolean {
+  return origin.unproven !== true && (origin.requireAt === undefined || !requireRedeclared(context, origin.requireAt));
+}
+
+/**
+ * 위치의 `require`가 매개변수나 이 파일의 선언인지 본다 — 테스트 대역을 돌려주는 함수일 수 있어 모듈의 증거가 아니다.
+ * 뒤에 오는 선언은 수집이 끝나야 보이므로 최종 판정은 동결 뒤에 다시 한다.
+ */
+function requireRedeclared(context: ScanContext, index: number): boolean {
+  return isShadowed(context, 'require', index) || declaredLocallyAt(context, 'require', index);
 }
 
 /**
@@ -706,10 +764,11 @@ function insideUnshadowedList(tokens: readonly JsToken[], index: number): boolea
 /**
  * 레지스트리 후보 선언이 react-native가 아닌 모듈의 require에서 왔으면 그 specifier다(`const NativeModules =
  * require('../BatchedBridge/NativeModules').default`, `const { NativeModules } = require('other-lib')`). 같은 것을 ES import로
- * 가져온 꼴처럼 다른 모듈에서 가져온 것이라 레지스트리인지 모른다(importedFromOtherModule).
+ * 가져온 꼴처럼 다른 모듈에서 가져온 것이라 레지스트리인지 모른다(importedFromOtherModule). react-native의 require라도 초기값
+ * 전체를 증명하지 못했으면(`require('react-native').NativeModules || mock`, 다시 선언한 `require`) 같은 처지다.
  */
-function otherModuleRequire(name: string, origin: RegistryOrigin | undefined): string | undefined {
-  if (origin?.specifier === undefined || origin.specifier === 'react-native') return undefined;
+function otherModuleRequire(context: ScanContext, name: string, origin: RegistryOrigin | undefined): string | undefined {
+  if (origin?.specifier === undefined || isRegistryOrigin(context, name, origin)) return undefined;
   return name === 'NativeModules' || origin.property === 'NativeModules' ? origin.specifier : undefined;
 }
 
@@ -735,7 +794,7 @@ function replayRegistryEvents(context: ScanContext): ScopedBindingTable {
     // 레지스트리를 읽던 때처럼 값이 살아남지 못하면(재대입·같은 범위의 다른 값 재선언) 그 선언도 하나 센다.
     const nameOnly = nameOnlyRegistrySource(context, event.origin);
     const value = registryValueFor(context, event.input.name, event.origin) ?? (nameOnly ? REGISTRY_AT_RISK_VALUE : undefined);
-    const other = otherModuleRequire(event.input.name, event.origin);
+    const other = otherModuleRequire(context, event.input.name, event.origin);
     table.declare(value === REGISTRY_VALUE || (nameOnly && value === REGISTRY_AT_RISK_VALUE)
       ? { ...event.input, value, initializerStart: registryDeclarations++ }
       : value !== undefined ? { ...event.input, value } : other === undefined ? event.input : { ...event.input, literal: other });
@@ -809,11 +868,22 @@ function recordRegistryValue(read: RegistryRead, value: BoundName): BoundName {
  * react-native import나 `function NativeModules`. 그 자리가 레지스트리가 아니면 그 자리에서 만든 바인딩(별칭 포함)·export·
  * 사실을 거둔다. 레지스트리일 수도 있으면(정하지 못한 관여) 거둔 바인딩의 쓰임을 센다 — 자리 자체는 두 번째 순회가 센다.
  */
-function validateRegistryReads(context: ScanContext): void {
+function validateRegistryReads(context: ScanContext, withdrawnValues: Map<BoundName, boolean>): void {
   const withdrawnFacts = new Set<ScannedFact>();
-  const withdrawnValues = new Map<BoundName, boolean>();
   for (const [start, read] of context.registryReads) {
-    if (isNativeModulesRegistry(context, 'NativeModules', start)) continue;
+    if (isNativeModulesRegistry(context, 'NativeModules', start)) {
+      // 레지스트리는 맞지만 파일이 항목을 대역으로 바꿨으면 거기서 꺼낸 값은 네이티브 모듈이 아닐 수 있다.
+      for (const value of read.values) {
+        if (registryEntryOverwritten(context, value)) context.scopes.withdraw(value, true, withdrawnValues);
+      }
+      for (const fact of read.facts) {
+        if (!context.overwritten.registry && (fact.dynamic || !context.overwritten.entries.has(fact.channel))) continue;
+        withdrawnFacts.add(fact);
+        if (fact.dynamic) context.counts.dynamicModuleNames--;
+        context.counts.escapedModuleReferences++;
+      }
+      continue;
+    }
     // 다른 모듈(ES import·require)에서 가져온 NativeModules는 대역일 수도 레지스트리를 다시 내보낸 것일 수도 있다
     // (react-native 내부의 `require('../BatchedBridge/NativeModules')`) — 정하지 못한 것으로 보고 그 바인딩의 쓰임을 센다.
     const otherModule = importedFromOtherModule(context, 'NativeModules', start);
@@ -828,14 +898,184 @@ function validateRegistryReads(context: ScanContext): void {
     // 다른 모듈에서 가져온 원천의 구조 분해는 꺼낸 이름마다 출처 모름으로 센다(멤버 접근은 두 번째 순회가 센다).
     if (read.patternEntries > 0 && otherModule) context.counts.untracedApiAccesses += read.patternEntries;
   }
-  if (withdrawnValues.size > 0) {
-    for (const [name, value] of context.namedExports) if (withdrawnValues.has(value)) context.namedExports.delete(name);
-    if (context.defaultExport !== undefined && withdrawnValues.has(context.defaultExport)) delete context.defaultExport;
-  }
   if (withdrawnFacts.size > 0) {
     const kept = context.facts.filter((fact) => !withdrawnFacts.has(fact));
-    context.facts.splice(0, context.facts.length, ...kept);
+    context.facts.length = 0;
+    for (const fact of kept) context.facts.push(fact);
   }
+}
+
+/**
+ * 수집 중 상수로 확정한 계산 이름을 모든 선언·재대입을 본 해석으로 다시 읽는다. 그 상수가 뒤에서 재대입됐거나(클로저가
+ * 나중에 불리면 다른 모듈이다) 다른 선언이 차지했으면 그 이름으로 만든 모듈 값과 별칭을 거두고, 그 쓰임을 센다. 마지막
+ * 대입 값으로 바꾸지 않는다 — 어느 값일 때 읽는지는 실행 순서에 달렸다.
+ */
+function validateConstantNames(context: ScanContext, withdrawnValues: Map<BoundName, boolean>): void {
+  for (const { value, index, literal } of context.constantNames) {
+    const resolution = resolveLocal(context, context.tokens[index]!.text, index);
+    if (resolution.claimed && resolution.literal === literal) continue;
+    context.scopes.withdraw(value, true, withdrawnValues);
+  }
+}
+
+/** 거둔 값과 파일이 속성을 바꾼 모듈의 export를 지운다 — 다른 파일은 그 import를 출처 모름으로 센다. */
+function withdrawExports(context: ScanContext, withdrawnValues: ReadonlyMap<BoundName, boolean>): void {
+  const { methods } = context.overwritten;
+  const withdrawn = (value: BoundName) => withdrawnValues.has(value) ||
+    ('name' in value && (methods.has(value.name) || methods.has(ANY_NAME)));
+  for (const [name, value] of context.namedExports) if (withdrawn(value)) context.namedExports.delete(name);
+  if (context.defaultExport !== undefined && withdrawn(context.defaultExport)) delete context.defaultExport;
+}
+
+/** 멤버 경로에 값을 쓰는 자리 하나다(`C.run = mock`·`delete NativeModules.C`·`[RN.NativeModules] = mocks`). */
+interface PropertyWrite {
+  /** 경로의 첫 식별자(또는 인라인 `require`) 위치다. */
+  readonly base: number;
+  /** 속성 이름이다. 정해지지 않은 계산 이름은 ANY_NAME이다. */
+  readonly path: readonly string[];
+}
+
+/** 파일의 멤버 경로 쓰기를 모은다. 경로마다 첫 식별자에서 한 번만 걷는다. */
+function propertyWrites(context: ScanContext): PropertyWrite[] {
+  const { tokens } = context;
+  const writes: PropertyWrite[] = [];
+  tokens.forEach((token, base) => {
+    if (token.kind !== 'identifier' || ['.', '?.'].includes(tokens[base - 1]?.text ?? '')) return;
+    const { start, end, path } = readMemberPath(context, base);
+    if (path.length > 0 && isWriteTarget(context, start, end)) writes.push({ base, path });
+  });
+  return writes;
+}
+
+/**
+ * 식별자에서 시작하는 멤버 경로를 읽는다. 값을 바꾸지 않는 표기(TS non-null `!`, 괄호와 `as`·`satisfies` 단언)는 지나고
+ * `start`·`end`에 그 괄호까지 담는다.
+ */
+function readMemberPath(context: ScanContext, base: number): { start: number; end: number; path: string[] } {
+  const { tokens } = context;
+  const path: string[] = [];
+  let start = base;
+  let end = readRequireSpecifier(tokens, base) === undefined ? base : base + 3;
+  for (;;) {
+    const next = tokens[end + 1]?.text;
+    const member = tokens[end + 2];
+    if ((next === '.' || next === '?.') && (member?.kind === 'identifier' || member?.kind === 'keyword')) {
+      path.push(member.text);
+      end += 2;
+    } else if (next === '[' || (next === '?.' && member?.text === '[')) {
+      const open = next === '[' ? end + 1 : end + 2;
+      const close = findMatching(tokens, open, '[', ']');
+      if (close === undefined) break;
+      path.push(elementName(context, open, close));
+      end = close;
+    } else if (next === '!' && (['.', '[', ')', '='].includes(member?.text ?? ''))) {
+      end++;
+    } else if (tokens[start - 1]?.text === '(' && [')', 'as', 'satisfies'].includes(next ?? '') &&
+      !isCallParen(tokens, start - 1)) {
+      const close = findMatching(tokens, start - 1, '(', ')');
+      if (close === undefined) break;
+      start--;
+      end = close;
+    } else {
+      break;
+    }
+  }
+  return { start, end, path };
+}
+
+/** 계산 속성 `[식]`이 문자열 하나나 상수 이름 하나면 그 이름, 아니면 ANY_NAME이다. */
+function elementName(context: ScanContext, open: number, close: number): string {
+  return close === open + 2 ? readArgument(context, open + 1, 'element')?.value ?? ANY_NAME : ANY_NAME;
+}
+
+/** 멤버 식 `start`..`end`가 값을 읽는 자리가 아니라 대입·증감·`delete`·구조 분해 대입·반복문의 대상인지 본다. */
+function isWriteTarget(context: ScanContext, start: number, end: number): boolean {
+  const { tokens } = context;
+  const before = tokens[start - 1]?.text ?? '';
+  const after = tokens[end + 1];
+  if (assignmentOperators.has(after?.text ?? '') || ['++', '--', 'delete'].includes(before) ||
+    (['++', '--'].includes(after?.text ?? '') && after!.line === tokens[end]!.line)) {
+    return true;
+  }
+  if (before === '(' && (after?.text === 'of' || after?.text === 'in')) return isForHeader(tokens, start - 1);
+  if (!['[', ',', ':', '...'].includes(before) || ![',', ']', '}'].includes(after?.text ?? '')) return false;
+  const open = enclosingOpen(tokens, start);
+  if (open === undefined || tokens[open]!.text === '(') return false;
+  const close = findMatching(tokens, open, tokens[open]!.text, bracketPairs.get(tokens[open]!.text)!);
+  const follower = close === undefined ? undefined : tokens[close + 1]?.text;
+  if (coveredByEnclosingPattern(context, open)) return true;
+  return (follower === '=' || follower === 'of' || follower === 'in') && isAssignmentPattern(context, open, follower !== '=');
+}
+
+/** 레지스트리를 거친 쓰기를 기록한다. 레지스트리에 닿지 않는 쓰기면 false다. */
+function noteRegistryWrite(context: ScanContext, { base, path }: PropertyWrite): boolean {
+  const { overwritten, tokens } = context;
+  const name = tokens[base]!.text;
+  let entry: readonly string[];
+  if ((context.registryCandidates.has(name) || nativeModulesAlias(context, name)) &&
+    (isNativeModulesRegistry(context, name, base) || registryUndecided(context, name, base))) {
+    entry = path;
+  } else {
+    const inner = moduleObjectPath(context, base, path);
+    if (inner === undefined) return false;
+    if (inner[0] !== 'NativeModules' && inner[0] !== ANY_NAME) return true;
+    entry = inner.slice(1);
+  }
+  const [module, method] = entry;
+  if (module === undefined || (module === ANY_NAME && method === undefined)) overwritten.registry = true;
+  else if (method === undefined) overwritten.entries.add(module);
+  // 더 깊은 경로(`C.run.calls = 0`)는 메서드 자체를 바꾸지 않는다.
+  else if (entry.length === 2) addOverwritten(overwritten.methods, module, method);
+  return true;
+}
+
+/** 경로의 첫 식별자가 react-native 모듈 객체면 그 객체 아래의 경로다. 아니면 undefined다. */
+function moduleObjectPath(context: ScanContext, base: number, path: readonly string[]): readonly string[] | undefined {
+  const name = context.tokens[base]!.text;
+  if (name === 'require') {
+    return readRequireSpecifier(context.tokens, base) === 'react-native' && !requireRedeclared(context, base) ? path : undefined;
+  }
+  if (isReactNativeNamespace(context, name, base)) return path[0] === 'default' ? path.slice(1) : path;
+  if (path[0] !== 'default' || context.interopDefaultModules.get(name) !== 'react-native' || isShadowed(context, name, base)) {
+    return undefined;
+  }
+  const at = moduleObjectAt(context, context.moduleObjectScopes!, name, base);
+  return at !== OUTER_BINDING && at?.interopDefault === 'react-native' ? path.slice(1) : undefined;
+}
+
+/** 모듈 값을 담은 이름이나 import한 이름을 거친 메서드 쓰기를 기록한다. */
+function noteBindingWrite(context: ScanContext, { base, path }: PropertyWrite): void {
+  if (path.length !== 1) return;
+  const name = context.tokens[base]!.text;
+  const resolution = resolveLocal(context, name, base);
+  if (resolution.claimed && resolution.value !== undefined) {
+    if ('name' in resolution.value) addOverwritten(context.overwritten.methods, resolution.value.name, path[0]!);
+    return;
+  }
+  if ((!resolution.claimed || resolution.hidesOuter === true) && context.importsByLocalName.has(name)) {
+    addOverwritten(context.overwritten.importMethods, name, path[0]!);
+  }
+}
+
+/** 이름별 메서드 집합에 하나를 더한다. */
+function addOverwritten(target: Map<string, Set<string>>, name: string, method: string): void {
+  const known = target.get(name) ?? new Set<string>();
+  known.add(method);
+  target.set(name, known);
+}
+
+/** 모듈의 그 메서드를 파일 어딘가에서 다른 값으로 바꿨는지 본다. */
+function methodOverwritten(context: ScanContext, bound: BoundName, method: string): boolean {
+  if (!('name' in bound)) return false;
+  return [bound.name, ANY_NAME].some((name) => {
+    const methods = context.overwritten.methods.get(name);
+    return methods !== undefined && (methods.has(method) || methods.has(ANY_NAME));
+  });
+}
+
+/** 레지스트리에서 꺼낸 모듈 값의 자리를 파일이 대역으로 바꿨는지 본다. */
+function registryEntryOverwritten(context: ScanContext, bound: BoundName): boolean {
+  return context.overwritten.registry || ('name' in bound && context.overwritten.entries.has(bound.name));
 }
 
 /** 한 소스 텍스트를 스캔해 사실 후보·바인딩·계수를 모은다. */
@@ -1055,7 +1295,7 @@ function collectBindings(context: ScanContext): void {
       if (tokens[cursor]?.text === '*') cursor++;
       const name = tokens[cursor];
       if (name !== undefined &&
-        (name.kind === 'identifier' || name.kind === 'keyword')) {
+        (name.kind === 'identifier' || name.kind === 'keyword') && !isAmbientRequire(tokens, index, name)) {
         context.localNames.add(name.text);
         context.functionOrClassNames.add(name.text);
       }
@@ -1094,6 +1334,11 @@ function collectBindings(context: ScanContext): void {
   }
 }
 
+/** `declare const require: …`·`declare function require(…)`인지 본다 — 실행 환경의 `require`를 알리는 타입 선언이라 가리지 않는다. */
+function isAmbientRequire(tokens: readonly JsToken[], keyword: number, name: JsToken): boolean {
+  return name.text === 'require' && tokens[keyword - 1]?.text === 'declare';
+}
+
 /**
  * 위치 `index`의 토큰이 재대입이면 표에 반영한다. 바깥 순회, 선언 초기값 구간(`const r = (M = x)`·`const s = [N] = a`
  * — 선언 수집이 읽고 바깥 순회는 건너뛴다), 선언 패턴의 기본값·계산 키에서 부른다.
@@ -1121,7 +1366,8 @@ function noteReassignment(context: ScanContext, index: number): void {
     if (open !== undefined && !coveredByEnclosingPattern(context, open) &&
       isAssignmentPattern(context, open, token.text !== '=')) {
       for (const { index: at } of patternBindingNames(tokens, open, index - 1)) {
-        invalidateBinding(context, tokens[at]!.text, at);
+        // `[C.run] = mocks`는 C가 아니라 C의 속성을 바꾼다(propertyWrites).
+        if (!['.', '[', '!'].includes(tokens[at + 1]?.text ?? '')) invalidateBinding(context, tokens[at]!.text, at);
       }
     }
   }
@@ -1625,20 +1871,20 @@ function collectDeclaration(
         cursor = skipTypeAnnotation(tokens, cursor + 1);
         // 주석이 ASI 줄바꿈에서 끝났으면 선언문도 끝났다 — 다음 줄 선언의 `=`를 이 이름의 초기값으로 읽지 않는다.
         if (endsTypeByLineBreak(tokens, cursor)) {
-          declareName(context, token.text, scope);
+          if (!isAmbientRequire(tokens, start, token)) declareName(context, token.text, scope);
           return cursor - 1;
         }
       }
       // `const X = require('spec')…`의 specifier다 — 이 선언의 레지스트리·모듈 객체 출처로도 싣는다.
       let origin: RegistryOrigin | undefined;
       if (declarator && tokens[cursor]?.text === '=') {
-        const required = readRequireSpecifier(tokens, cursor + 1);
+        const required = readRequireInitializer(tokens, cursor + 1);
         if (required !== undefined) {
-          origin = { specifier: required };
-          context.requireSpecifiers.set(token.text, required);
-          if (endsExpression(tokens, cursor + 4) && !isShadowed(context, 'require', cursor + 1)) {
-            context.requireModules.set(token.text, required);
-            origin = { specifier: required, module: required };
+          recordRequireSpecifier(context, token.text, required);
+          origin = requireOrigin(required);
+          if (required.proven && required.member === undefined && !isShadowed(context, 'require', cursor + 1)) {
+            context.requireModules.set(token.text, required.specifier);
+            origin = { ...origin, module: required.specifier };
           }
         }
         const interop = recordInteropRequire(context, token.text, cursor + 1);
@@ -1659,7 +1905,7 @@ function collectDeclaration(
           continue;
         }
       }
-      if (declarator) declareName(context, token.text, scope, {}, origin);
+      if (declarator && !isAmbientRequire(tokens, start, token)) declareName(context, token.text, scope, {}, origin);
       // 타입 주석은 이름 자리가 아니다 — 그 안의 `{`·`,`를 패턴·선언자로 읽지 않게 주석 뒤로 건너뛴다.
       index = declarator && cursor > index + 1 ? cursor : index + 1;
       continue;
@@ -1720,6 +1966,7 @@ function declareName(
   recordBindingEvent(context, name, {
     kind: 'declare',
     input: moduleObject === undefined ? input : { ...input, literal: moduleObject },
+    ...(moduleObject === undefined || origin?.requireAt === undefined ? {} : { requireAt: origin.requireAt }),
   });
   // 레지스트리 출처 표에는 범위와 출처만 넣는다 — 수집 중에는 그때까지 본 import로 출처를 정한다(replayRegistryEvents).
   if (context.registryCandidates.has(name)) {
@@ -1742,17 +1989,14 @@ function recordBindingEvent(context: ScanContext, name: string, event: BindingEv
  * 지키고 다른 출처·출처 없는 재선언은 값을 지운다.
  */
 function moduleObjectLiteral(origin: RegistryOrigin | undefined): string | undefined {
-  if (origin?.specifier === undefined && origin?.module === undefined && origin?.interopDefault === undefined) {
-    return undefined;
-  }
-  return JSON.stringify([origin.specifier ?? null, origin.module ?? null, origin.interopDefault ?? null]);
+  if (origin?.module === undefined && origin?.interopDefault === undefined) return undefined;
+  return JSON.stringify([origin.module ?? null, origin.interopDefault ?? null]);
 }
 
 /** moduleObjectLiteral이 만든 문자열을 출처로 되돌린다. */
 function parseModuleObjectLiteral(literal: string): ModuleObjectOrigin {
-  const [specifier, module, interopDefault] = JSON.parse(literal) as [string | null, string | null, string | null];
+  const [module, interopDefault] = JSON.parse(literal) as [string | null, string | null];
   return {
-    ...(specifier === null ? {} : { specifier }),
     ...(module === null ? {} : { module }),
     ...(interopDefault === null ? {} : { interopDefault }),
   };
@@ -2112,7 +2356,7 @@ function recordInteropRequire(
   context: ScanContext,
   name: string,
   start: number,
-): Pick<RegistryOrigin, 'module' | 'interopDefault'> | undefined {
+): Pick<RegistryOrigin, 'module' | 'interopDefault' | 'requireAt'> | undefined {
   const { tokens } = context;
   const shape = interopHelpers.get(tokens[start]?.text ?? '');
   const specifier = readRequireSpecifier(tokens, start + 2);
@@ -2122,7 +2366,7 @@ function recordInteropRequire(
     return undefined;
   }
   (shape === 'namespace' ? context.requireModules : context.interopDefaultModules).set(name, specifier);
-  return shape === 'namespace' ? { module: specifier } : { interopDefault: specifier };
+  return { ...(shape === 'namespace' ? { module: specifier } : { interopDefault: specifier }), requireAt: start + 2 };
 }
 
 /**
@@ -2243,7 +2487,7 @@ function collectPattern(context: ScanContext, open: number, scope: DeclarationSc
   }
   // 그 외 원천의 구조 분해도 로컬 이름을 선언한다 — `require('spec')` 원천이면 이름별 specifier까지 남겨 mechanism
   // 판정에 쓰고, `const { … } = SOURCE;`처럼 식별자 하나가 원천이면 그 식별자를 남긴다(모듈 객체 판정용).
-  const required = sourceIndex === undefined ? undefined : readRequireSpecifier(tokens, sourceIndex);
+  const required = sourceIndex === undefined ? undefined : readRequireInitializer(tokens, sourceIndex);
   const traced = source?.kind === 'identifier' && endsExpression(tokens, sourceIndex!) ? sourceIndex : undefined;
   recordDestructuredLocals(context, open, close, scope, required, traced);
   return after;
@@ -2410,7 +2654,7 @@ function collectDestructuredBindings(
     if (entry.rest) {
       // 나머지 객체는 남은 모듈을 담는다 — 열거할 수 없어 패턴 원문을 실은 동적 사실로 남기고, 이름은 값 없이 선언한다.
       const begin = tokens[open]!.offset;
-      const end = tokens[close]!.offset + tokens[close]!.text.length;
+      const end = tokenEnd(tokens[close]!);
       context.facts.push({
         kind: 'module-import',
         channel: sanitizeExpression(context.source.slice(begin, end)),
@@ -2425,7 +2669,7 @@ function collectDestructuredBindings(
       // `{ [name]: M } = NativeModules`는 `NativeModules[name]`과 같다 — 이름이 정해지지 않은 동적 사실이다.
       const { from, to } = entry.computedKey;
       const expression = sanitizeExpression(
-        context.source.slice(tokens[from + 1]!.offset, tokens[to - 1]!.offset + tokens[to - 1]!.text.length));
+        context.source.slice(tokens[from + 1]!.offset, tokenEnd(tokens[to - 1]!)));
       context.facts.push({ kind: 'module-import', channel: expression, dynamic: true, token: tokens[from]! });
       context.counts.dynamicModuleNames++;
       bindPatternTarget(context, entry, scope, exported, recordRegistryValue(read, { dynamicExpression: expression }));
@@ -2498,6 +2742,77 @@ function readRequireSpecifier(
   return specifier.value;
 }
 
+/** `require('spec')`로 시작하는 초기값 하나다. */
+interface RequireInitializer {
+  readonly specifier: string;
+  /** 뒤에 멤버 접근이 붙었으면 마지막 속성 이름이다. */
+  readonly member?: string;
+  /** 초기값 전체가 이 식 하나인지다 — 뒤에 `&&`·`||`·`?` 같은 연산이 이어지면 값은 다른 것일 수 있다. */
+  readonly proven: boolean;
+  readonly requireAt: number;
+}
+
+/**
+ * `require('spec')`와 뒤따르는 멤버 접근·TS 단언을 읽고 그것이 초기값 전체인지 판정한다. 앞부분만 보고 모듈로 읽으면
+ * `require('react-native') && mock`의 대역이 네이티브 모듈이 된다.
+ */
+function readRequireInitializer(tokens: readonly JsToken[], start: number): RequireInitializer | undefined {
+  const specifier = readRequireSpecifier(tokens, start);
+  if (specifier === undefined) return undefined;
+  let end = start + 3;
+  let member: string | undefined;
+  for (;;) {
+    const next = tokens[end + 1]?.text;
+    const name = tokens[end + 2];
+    if ((next === '.' || next === '?.') && (name?.kind === 'identifier' || name?.kind === 'keyword')) {
+      member = name.text;
+      end += 2;
+    } else if (next === '[' && name?.kind === 'string' && tokens[end + 3]?.text === ']') {
+      member = name.value ?? name.text;
+      end += 3;
+    } else if (next === '!') {
+      end++;
+    } else {
+      break;
+    }
+  }
+  return { specifier, requireAt: start, proven: endsExpression(tokens, end) || endsWithAssertion(tokens, end),
+    ...(member === undefined ? {} : { member }) };
+}
+
+/** 단언의 타입에 올 수 없어, 깊이 0에 있으면 식이 더 이어진다는 토큰이다(`x as T && mock`). */
+const assertionBreakers = new Set(['&&', '||', '??', '?', '==', '===', '!=', '!==', '+', '-', '*', '/', '%', 'instanceof', '(']);
+
+/** `end` 뒤가 `as T`·`satisfies T` 단언뿐이고 거기서 식이 끝나는지 본다. */
+function endsWithAssertion(tokens: readonly JsToken[], end: number): boolean {
+  if (!['as', 'satisfies'].includes(tokens[end + 1]?.text ?? '')) return false;
+  const stop = skipTypeAnnotation(tokens, end + 2);
+  for (let index = end + 2; index < stop; index++) {
+    const text = tokens[index]!.text;
+    // `typeof import('spec')`의 괄호는 타입이다.
+    if (text === '(' && tokens[index - 1]?.text === 'import') {
+      index = findMatching(tokens, index, '(', ')') ?? stop;
+      continue;
+    }
+    if (assertionBreakers.has(text)) return false;
+    const pair = bracketPairs.get(text);
+    if (pair !== undefined) index = findMatching(tokens, index, text, pair) ?? stop;
+  }
+  return tokens[stop]?.text !== '=';
+}
+
+/** `require` 초기값을 선언의 출처로 바꾼다. */
+function requireOrigin({ specifier, member, proven, requireAt }: RequireInitializer): RegistryOrigin {
+  return { specifier, requireAt, ...(member === undefined ? {} : { member }), ...(proven ? {} : { unproven: true as const }) };
+}
+
+/** 이름의 가져온 곳 후보를 기록한다. 마지막 선언이 이긴다. */
+function recordRequireSpecifier(context: ScanContext, name: string, { specifier, proven }: RequireInitializer): void {
+  context.requireSpecifiers.set(name, specifier);
+  if (proven) context.unprovenRequireNames.delete(name);
+  else context.unprovenRequireNames.add(name);
+}
+
 /**
  * `const { A, B: alias, ...rest } = <expr>` 구조 분해의 로컬 이름을 기록한다.
  * 원천이 `require('spec')`이면 이름별 specifier도 남긴다 — CJS로 가져온
@@ -2508,7 +2823,7 @@ function recordDestructuredLocals(
   open: number,
   close: number,
   scope: DeclarationScope,
-  specifier: string | undefined,
+  required: RequireInitializer | undefined,
   sourceIndex?: number,
 ): void {
   const { tokens } = context;
@@ -2519,10 +2834,11 @@ function recordDestructuredLocals(
     // 싣는다(중첩 패턴의 이름은 원천의 속성이 아니다).
     declareName(context, localName, scope, {}, property === undefined ? undefined : {
       property,
-      ...(specifier === undefined ? {} : { specifier }),
+      // `= require('spec').NAME`에서 꺼낸 이름은 모듈의 속성이 아니라 그 속성의 속성이다.
+      ...(required === undefined ? {} : requireOrigin({ ...required, proven: required.proven && required.member === undefined })),
       ...(sourceIndex === undefined ? {} : { source: { name: tokens[sourceIndex]!.text, index: sourceIndex } }),
     });
-    if (property !== undefined && specifier !== undefined) context.requireSpecifiers.set(localName, specifier);
+    if (property !== undefined && required !== undefined) recordRequireSpecifier(context, localName, required);
   }
 }
 
@@ -2550,15 +2866,13 @@ function readModuleExpression(
       return undefined;
     }
     if (next?.text === '[') {
-      const arg = readArgument(context, start + 2);
+      const arg = readArgument(context, start + 2, 'element');
       if (arg === undefined) return undefined;
       // endIndex는 식 전체의 끝 — `NativeModules['X'].foo`의 `.foo`까지
       // 바인딩하면 속성값을 모듈로 오인한다.
       const close = findMatching(tokens, start + 1, '[', ']');
       return {
-        value: registryValue(context, start, arg.value === undefined
-          ? { dynamicExpression: arg.expression }
-          : { name: arg.value }),
+        value: registryValue(context, start, argumentName(context, arg)),
         endIndex: close ?? arg.endIndex,
       };
     }
@@ -2619,11 +2933,27 @@ function readNamedCall(
   // 끝내면 `.x` 속성 접근이 모듈 바인딩으로 오인된다.
   const close = findMatching(tokens, index, '(', ')');
   return {
-    value: arg.value === undefined
-      ? { dynamicExpression: arg.expression }
-      : { name: arg.value },
+    value: argumentName(context, arg),
     endIndex: close ?? arg.endIndex,
   };
+}
+
+/** 읽은 인자를 모듈 이름으로 바꾼다. 상수 이름에서 왔으면 동결 뒤 다시 확인하도록 남긴다. */
+function argumentName(context: ScanContext, arg: ScannedArgument): BoundName {
+  if (arg.value === undefined) return { dynamicExpression: arg.expression };
+  const value = { name: arg.value };
+  if (arg.constantAt !== undefined) context.constantNames.push({ value, index: arg.constantAt, literal: arg.value });
+  return value;
+}
+
+/** 이름 자리의 식 하나를 읽은 결과다. */
+interface ScannedArgument {
+  /** 정적으로 확정한 문자열이다. */
+  readonly value?: string;
+  readonly expression: string;
+  readonly endIndex: number;
+  /** `value`가 이 파일의 문자열 상수에서 왔으면 그 이름의 토큰 위치다. */
+  readonly constantAt?: number;
 }
 
 /** 한 단계 문자열 리터럴(`'lit'`·보간 없는 백틱)만 읽는다. */
@@ -2639,15 +2969,17 @@ function readLiteralExpression(
   return undefined;
 }
 
-/** 호출 인자의 첫 표현식을 읽는다. */
+/**
+ * 호출의 첫 인자(`argument`)나 계산 속성의 식(`element`)을 읽는다.
+ *
+ * 대괄호 안의 `,`는 인자 구분이 아니라 쉼표 연산자다 — `M['a', 'b']`는 b를 읽는다. 그래서 `element`는 닫는 `]`까지를 한
+ * 식으로 보고, 리터럴이나 상수 하나가 식 전체일 때만 확정한다.
+ */
 function readArgument(
   context: ScanContext,
   start: number,
-): {
-  readonly value?: string;
-  readonly expression: string;
-  readonly endIndex: number;
-} | undefined {
+  kind: 'argument' | 'element' = 'argument',
+): ScannedArgument | undefined {
   const { tokens } = context;
   const token = tokens[start];
   if (token === undefined || token.text === ')' || token.text === ',') {
@@ -2657,14 +2989,14 @@ function readArgument(
   // `]`는 `NativeModules['N']`·`M['m']()`의 인자 종결이다 — 빠뜨리면
   // 리터럴이 다토큰 표현식으로 읽혀 동적으로 오분류된다.
   const singleToken = end === undefined ||
-    end.text === ',' || end.text === ')' || end.text === ']';
+    (end.text === ',' && kind === 'argument') || end.text === ')' || end.text === ']';
   // 한 단계 상수 추적 — `const X = 'lit'` 같은 파일 선언만 본다.
   if (token.kind === 'identifier' && singleToken) {
     const resolution = resolveLocal(context, token.text, start);
     const literal = resolution.claimed ? resolution.literal : undefined;
     return literal === undefined || !isSafeNonEmptyString(literal)
       ? { expression: sanitizeExpression(token.text), endIndex: start }
-      : { value: literal, expression: token.text, endIndex: start };
+      : { value: literal, expression: token.text, endIndex: start, constantAt: start };
   }
   if (singleToken &&
     (token.kind === 'string' || token.kind === 'template') &&
@@ -2687,7 +3019,7 @@ function readArgument(
     ) {
       if (depth === 0) break;
       depth--;
-    } else if (current.text === ',' && depth === 0) {
+    } else if (current.text === ',' && depth === 0 && kind === 'argument') {
       break;
     }
     index++;
@@ -2696,7 +3028,7 @@ function readArgument(
   if (last === undefined || index === start) return undefined;
   return {
     expression: sanitizeExpression(
-      context.source.slice(token.offset, last.offset + last.text.length),
+      context.source.slice(token.offset, tokenEnd(last)),
     ),
     endIndex: index - 1,
   };
@@ -2981,7 +3313,7 @@ function isReactNativeNamespace(context: ScanContext, name: string, index: numbe
   if (table === undefined) return true;
   const at = moduleObjectAt(context, table, name, index);
   if (at === OUTER_BINDING) return importedReactNativeNamespace(context, name);
-  return at?.specifier === 'react-native' || at?.module === 'react-native';
+  return at?.module === 'react-native';
 }
 
 /**
@@ -3022,7 +3354,11 @@ function moduleObjectTable(context: ScanContext): ScopedBindingTable {
   const table = new ScopedBindingTable();
   for (const name of moduleObjectNames(context)) {
     for (const event of context.bindingEvents.get(name) ?? []) {
-      if (event.kind === 'declare') table.declare(event.input);
+      if (event.kind === 'declare') {
+        const { literal, ...withoutModule } = event.input;
+        const replaced = literal !== undefined && event.requireAt !== undefined && requireRedeclared(context, event.requireAt);
+        table.declare(replaced ? withoutModule : event.input);
+      }
       else table.invalidate(name, event.index, event.floor, event.certainFloor);
     }
   }
@@ -3264,12 +3600,21 @@ function collectNativeModulesAccess(
 ): number {
   const { tokens } = context;
   const member = tokens[start + 1];
+  if (context.overwritten.registry) {
+    // 파일이 레지스트리를 대역으로 바꿨다 — 이 접근이 바꾸기 전인지 뒤인지 몰라 모듈로 읽지 않고 센다.
+    context.counts.escapedModuleReferences++;
+    return start;
+  }
   if (member?.text === '.' || member?.text === '?.') {
     const name = tokens[start + 2];
     if (name?.kind !== 'identifier' && name?.kind !== 'keyword') {
       // `NativeModules?.['X']`처럼 읽지 않는 접근도 레지스트리의 모듈을 꺼낸다 — 사실 없이 추적을 벗어난다.
       noteModuleValue(context, start, start);
       return start;
+    }
+    if (context.overwritten.entries.has(name.text)) {
+      context.counts.escapedModuleReferences++;
+      return start + 2;
     }
     context.facts.push({
       kind: 'module-import',
@@ -3282,12 +3627,16 @@ function collectNativeModulesAccess(
       ?? start + 2;
   }
   if (member?.text === '[') {
-    const arg = readArgument(context, start + 2);
+    const arg = readArgument(context, start + 2, 'element');
     if (arg === undefined) return start;
     const bound: BoundName = arg.value === undefined
       ? { dynamicExpression: arg.expression }
       : { name: arg.value };
     const dynamic = arg.value === undefined;
+    if (registryEntryOverwritten(context, bound)) {
+      context.counts.escapedModuleReferences++;
+      return arg.endIndex;
+    }
     if (dynamic) context.counts.dynamicModuleNames++;
     context.facts.push({
       kind: 'module-import',
@@ -3472,6 +3821,7 @@ function mechanismOf(
   }
   const required = context.requireSpecifiers.get(localName);
   if (required !== undefined) {
+    if (context.unprovenRequireNames.has(localName)) return undefined;
     return expoSpecifierPattern.test(required) ? 'expo' : undefined;
   }
   if (declaredLocallyAt(context, localName, start)) return undefined;
@@ -3499,7 +3849,7 @@ function collectChainedCall(
       : endIndex + 2;
   }
   if (method.text === '[') {
-    const arg = readArgument(context, endIndex + 3);
+    const arg = readArgument(context, endIndex + 3, 'element');
     if (arg === undefined) return endIndex + 2;
     const bracketClose = findMatching(tokens, endIndex + 2, '[', ']');
     if (bracketClose === undefined || !isCallAt(tokens, bracketClose + 1)) {
@@ -3530,6 +3880,10 @@ function recordDirectMethodCall(
 ): number {
   const name = 'name' in bound ? bound.name : bound.dynamicExpression;
   const dynamic = !('name' in bound);
+  if (!dynamicMethod && methodOverwritten(context, bound, methodText ?? token.text)) {
+    context.counts.escapedModuleReferences++;
+    return callIndex;
+  }
   context.facts.push({
     kind: 'method-invoke',
     channel: name,
@@ -3560,25 +3914,32 @@ function collectBoundMemberCall(context: ScanContext, start: number): number {
   const uncertain = resolution?.claimed === true && resolution.hidesOuter === true;
   const bound = binding !== undefined ||
     ((resolution?.claimed === false || uncertain) && context.importsByLocalName.has(token.text));
-  const resolved = binding !== undefined ? { binding } : uncertain ? { uncertain: true as const } : {};
+  /**
+   * 호출 하나를 기록한다. 파일이 그 메서드를 다른 값으로 바꿨으면 네이티브 호출로 귀속하지 않고 센다 — import한 이름은
+   * 모듈인지 문서 단계가 알므로 불확실로 표시한다.
+   */
+  const record = (method: string, dynamicMethod: boolean, at: JsToken): void => {
+    if (binding !== undefined && !dynamicMethod && methodOverwritten(context, binding, method)) {
+      context.counts.escapedModuleReferences++;
+      return;
+    }
+    const replaced = context.overwritten.importMethods.get(token.text);
+    const unsure = uncertain || (binding === undefined && replaced !== undefined && !dynamicMethod &&
+      (replaced.has(method) || replaced.has(ANY_NAME)));
+    if (dynamicMethod) context.counts.dynamicMethodNames++;
+    context.memberCalls.push({ ident: token.text, ...(binding !== undefined ? { binding } : unsure ? { uncertain: true as const } : {}),
+      method, dynamicMethod, token: at });
+  };
   const accessor = tokens[start + 1];
   // `M[expr]()` — 대괄호 접근은 식별자 바로 뒤에 온다.
   if (accessor?.text === '[') {
-    const arg = readArgument(context, start + 2);
+    const arg = readArgument(context, start + 2, 'element');
     if (arg === undefined) return start;
     const bracketClose = findMatching(tokens, start + 1, '[', ']');
     const called = bracketClose !== undefined &&
       isCallAt(tokens, bracketClose + 1);
     if (bound && called) {
-      const dynamicMethod = arg.value === undefined;
-      if (dynamicMethod) context.counts.dynamicMethodNames++;
-      context.memberCalls.push({
-        ident: token.text,
-        ...resolved,
-        method: dynamicMethod ? arg.expression : arg.value!,
-        dynamicMethod,
-        token: accessor,
-      });
+      record(arg.value ?? arg.expression, arg.value === undefined, accessor);
     }
     return arg.endIndex;
   }
@@ -3589,31 +3950,17 @@ function collectBoundMemberCall(context: ScanContext, start: number): number {
     // 브리지 API 이름 멤버(`RN.requireNativeComponent(…)`)는 속성 자리 판정이 사실로 읽거나 출처 모름으로 센다 —
     // 패키지 멤버 호출 후보로 또 남기면 같은 호출을 두 한계에 겹쳐 센다.
     if (bound && isCallAt(tokens, start + 3) && !propertyApiNames.has(method.text)) {
-      context.memberCalls.push({
-        ident: token.text,
-        ...resolved,
-        method: method.text,
-        dynamicMethod: false,
-        token: method,
-      });
+      record(method.text, false, method);
     }
     return start + 1;
   }
   if (method.text === '[') {
-    const arg = readArgument(context, start + 3);
+    const arg = readArgument(context, start + 3, 'element');
     if (arg === undefined) return start;
     const bracketClose = findMatching(tokens, start + 2, '[', ']');
     const called = bracketClose !== undefined && isCallAt(tokens, bracketClose + 1);
     if (bound && called) {
-      const dynamicMethod = arg.value === undefined;
-      if (dynamicMethod) context.counts.dynamicMethodNames++;
-      context.memberCalls.push({
-        ident: token.text,
-        ...resolved,
-        method: dynamicMethod ? arg.expression : arg.value!,
-        dynamicMethod,
-        token: method,
-      });
+      record(arg.value ?? arg.expression, arg.value === undefined, method);
     }
     return arg.endIndex;
   }

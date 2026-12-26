@@ -149,7 +149,7 @@
     ],
     "exitCode": 0,
     "stderr": "",
-    "stdoutSha256": "b94dd7233dd3cb3c361b54a046c8bbd747802f827c01630c18daf10d4bb0e861",
+    "stdoutSha256": "782511d48cfc4012392faba4d4a2b91cfb64780b41557b1a0352bbda5140965e",
     "stdout": {
       "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
       "runs": [
@@ -182,7 +182,7 @@
                 "target": "flutter"
               },
               "ruleId": "unhandled-invocation",
-              "ruleIndex": 25
+              "ruleIndex": 29
             },
             {
               "level": "warning",
@@ -211,7 +211,7 @@
                 "target": "flutter"
               },
               "ruleId": "handler-without-invocation",
-              "ruleIndex": 11
+              "ruleIndex": 13
             }
           ],
           "tool": {
@@ -250,6 +250,12 @@
                   }
                 },
                 {
+                  "id": "component-export-without-require-unverified",
+                  "shortDescription": {
+                    "text": "A receiver-side native component export has no matching caller-side require, and JavaScript sources that were not scanned may hide it."
+                  }
+                },
+                {
                   "id": "component-require-mechanism-mismatch",
                   "shortDescription": {
                     "text": "A caller-side native component require matches an export name, but the observed exports resolve through a different bridge mechanism."
@@ -274,6 +280,12 @@
                   }
                 },
                 {
+                  "id": "event-emit-without-listen-unverified",
+                  "shortDescription": {
+                    "text": "A native React Native event emission has no observed JavaScript subscription, and JavaScript sources that were not scanned may hide it."
+                  }
+                },
+                {
                   "id": "event-listen-without-emit",
                   "shortDescription": {
                     "text": "A JavaScript React Native event subscription has no observed native emission with the same global event name."
@@ -292,6 +304,12 @@
                   }
                 },
                 {
+                  "id": "handler-without-invocation-unverified",
+                  "shortDescription": {
+                    "text": "A receiver-side bridge method handler has no matching caller-side invocation, and JavaScript sources that were not scanned may hide it."
+                  }
+                },
+                {
                   "id": "message-handler-without-send",
                   "shortDescription": {
                     "text": "A native BasicMessageChannel handler has no matching Dart send."
@@ -307,6 +325,12 @@
                   "id": "module-export-without-import",
                   "shortDescription": {
                     "text": "A receiver-side native module export has no matching caller-side import."
+                  }
+                },
+                {
+                  "id": "module-export-without-import-unverified",
+                  "shortDescription": {
+                    "text": "A receiver-side native module export has no matching caller-side import, and JavaScript sources that were not scanned may hide it."
                   }
                 },
                 {
@@ -3082,7 +3106,7 @@
     ],
     "exitCode": 0,
     "stderr": "",
-    "stdoutSha256": "5cb9abc7a419cea1462be0b73543a319f9090840e3f728217360d5a8e41e047e",
+    "stdoutSha256": "54127abe604f3cfa82fc24e90df5da54fb038b633c53ae4f2ce2105fa63593ed",
     "stdout": {
       "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
       "runs": [
@@ -3114,7 +3138,7 @@
                 "target": "persistence"
               },
               "ruleId": "relation-use-without-decl",
-              "ruleIndex": 22
+              "ruleIndex": 26
             },
             {
               "level": "error",
@@ -3163,7 +3187,7 @@
                 "target": "persistence"
               },
               "ruleId": "relation-decl-without-use",
-              "ruleIndex": 20
+              "ruleIndex": 24
             }
           ],
           "tool": {
@@ -3202,6 +3226,12 @@
                   }
                 },
                 {
+                  "id": "component-export-without-require-unverified",
+                  "shortDescription": {
+                    "text": "A receiver-side native component export has no matching caller-side require, and JavaScript sources that were not scanned may hide it."
+                  }
+                },
+                {
                   "id": "component-require-mechanism-mismatch",
                   "shortDescription": {
                     "text": "A caller-side native component require matches an export name, but the observed exports resolve through a different bridge mechanism."
@@ -3226,6 +3256,12 @@
                   }
                 },
                 {
+                  "id": "event-emit-without-listen-unverified",
+                  "shortDescription": {
+                    "text": "A native React Native event emission has no observed JavaScript subscription, and JavaScript sources that were not scanned may hide it."
+                  }
+                },
+                {
                   "id": "event-listen-without-emit",
                   "shortDescription": {
                     "text": "A JavaScript React Native event subscription has no observed native emission with the same global event name."
@@ -3244,6 +3280,12 @@
                   }
                 },
                 {
+                  "id": "handler-without-invocation-unverified",
+                  "shortDescription": {
+                    "text": "A receiver-side bridge method handler has no matching caller-side invocation, and JavaScript sources that were not scanned may hide it."
+                  }
+                },
+                {
                   "id": "message-handler-without-send",
                   "shortDescription": {
                     "text": "A native BasicMessageChannel handler has no matching Dart send."
@@ -3259,6 +3301,12 @@
                   "id": "module-export-without-import",
                   "shortDescription": {
                     "text": "A receiver-side native module export has no matching caller-side import."
+                  }
+                },
+                {
+                  "id": "module-export-without-import-unverified",
+                  "shortDescription": {
+                    "text": "A receiver-side native module export has no matching caller-side import, and JavaScript sources that were not scanned may hide it."
                   }
                 },
                 {

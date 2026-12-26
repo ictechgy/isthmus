@@ -1,10 +1,12 @@
 import type { BridgeMessageDocument } from '../exchange/messages.ts';
 import { scanJsEvents } from './js-scan.ts';
-import type { JsSourceFile } from './js-document.ts';
+import { skippedSourceLimitations } from './js-document.ts';
+import type { JsSourceFile, SkippedJsSources } from './js-document.ts';
 
 /** 파일별 RN 이벤트 구독을 독립된 v2 전송 문서로 조립한다. */
 export function createJsEventFactsDocument(
   files: readonly JsSourceFile[], toolVersion: string, generatedAt: string, project: string,
+  skipped: SkippedJsSources = { directories: 0, links: 0 },
 ): BridgeMessageDocument {
   const scans = files.map((file) => ({ file, scan: scanJsEvents(file.text) }));
   const facts = scans.flatMap(({ file, scan }) => scan.facts.map((fact) => ({
@@ -21,6 +23,7 @@ export function createJsEventFactsDocument(
       'rn-event-scan-scope: only stable core RN ESM/CommonJS namespace emitters and direct NativeEventEmitter instances are scanned; let/var instances require module scope; Expo, codegen, wrappers and cross-file emitter bindings are not resolved',
       ...(unsupported ? [`unresolved-js-event-emitters: ${unsupported} emitter bindings or subscriptions could not be resolved`] : []),
       ...(dynamic ? [`dynamic-event-names: ${dynamic} event subscriptions have a non-literal name`] : []),
+      ...skippedSourceLimitations(skipped),
     ],
   };
 }

@@ -104,16 +104,19 @@ export const checkIssueCodes = [
   'unregistered-channel-creation-unverified',
   'registration-without-creation',
   'handler-without-invocation',
+  'handler-without-invocation-unverified',
   'module-import-without-export',
   'module-import-without-export-unverified',
   'module-import-without-export-optional',
   'module-import-mechanism-mismatch',
   'module-export-without-import',
+  'module-export-without-import-unverified',
   'module-export-mechanism-mismatch',
   'component-require-without-export',
   'component-require-without-export-unverified',
   'component-require-mechanism-mismatch',
   'component-export-without-require',
+  'component-export-without-require-unverified',
   'component-export-mechanism-mismatch',
   'unhandled-message-send',
   'unhandled-message-send-unverified',
@@ -124,6 +127,7 @@ export const checkIssueCodes = [
   'event-listen-without-emit',
   'event-listen-without-emit-unverified',
   'event-emit-without-listen',
+  'event-emit-without-listen-unverified',
   'relation-use-without-decl',
   'relation-use-without-decl-unverified',
   'ambiguous-relation-use',
@@ -249,6 +253,7 @@ export function createCheckReport(
         ...unmatchedPrefixLimitations(messages)].sort(compareLimitations);
   const gaps = receiverCoverageGaps([...joined.limitations,
     ...(messages?.limitations ?? []).filter(hidesWholeSource)]);
+  const hidesCallers = callerCoverageGap(limitations);
   const issues: CheckIssue[] = [
     ...joined.unhandledInvocations.map<CheckIssue>((item) => ({
       severity: gaps.hidesHandlers(item.target, item.channel) ? 'warning' : 'error',
@@ -291,7 +296,7 @@ export function createCheckReport(
     })),
     ...joined.handlersWithoutInvocations.map<CheckIssue>((item) => ({
       severity: 'warning',
-      code: 'handler-without-invocation',
+      code: hidesCallers(item.target) ? 'handler-without-invocation-unverified' : 'handler-without-invocation',
       target: item.target,
       channel: item.channel,
       method: item.method,
@@ -332,7 +337,9 @@ export function createCheckReport(
       // 해석 경로 불일치다.
       code: item.incompatibleCallers !== undefined
         ? 'module-export-mechanism-mismatch'
-        : 'module-export-without-import',
+        : hidesCallers(item.target)
+          ? 'module-export-without-import-unverified'
+          : 'module-export-without-import',
       target: item.target,
       channel: item.channel,
       evidence: [...item.receivers, ...(item.incompatibleCallers ?? [])],
@@ -363,7 +370,9 @@ export function createCheckReport(
       severity: 'warning',
       code: item.incompatibleCallers !== undefined
         ? 'component-export-mechanism-mismatch'
-        : 'component-export-without-require',
+        : hidesCallers(item.target)
+          ? 'component-export-without-require-unverified'
+          : 'component-export-without-require',
       target: item.target,
       channel: item.channel,
       evidence: [...item.receivers, ...(item.incompatibleCallers ?? [])],
@@ -405,7 +414,7 @@ export function createCheckReport(
       evidence: item.decls,
     })),
     ...(joined.routes === undefined ? [] : createRouteIssues(joined.routes)),
-    ...(messages === undefined ? [] : createMessageIssues(messages, joined.limitations)),
+    ...(messages === undefined ? [] : createMessageIssues(messages, joined.limitations, hidesCallers)),
   ];
   return {
     format: 'isthmus-check',
@@ -451,6 +460,7 @@ const messageTransportPolicies = {
     send: 'unhandled-message-send',
     sendUnverified: 'unhandled-message-send-unverified',
     handler: 'message-handler-without-send',
+    handlerUnverified: 'message-handler-without-send',
     gap: 'unattributed-message-handles:',
     unmatched: 'unmatched-message-boundary',
     subject: 'message',
@@ -459,6 +469,7 @@ const messageTransportPolicies = {
     send: 'unhandled-stream-listen',
     sendUnverified: 'unhandled-stream-listen-unverified',
     handler: 'stream-handler-without-listen',
+    handlerUnverified: 'stream-handler-without-listen',
     gap: 'unattributed-stream-handles:',
     unmatched: 'unmatched-stream-boundary',
     subject: 'stream',
@@ -467,6 +478,7 @@ const messageTransportPolicies = {
     send: 'event-listen-without-emit',
     sendUnverified: 'event-listen-without-emit-unverified',
     handler: 'event-emit-without-listen',
+    handlerUnverified: 'event-emit-without-listen-unverified',
     gap: 'unattributed-event-emits:',
     unmatched: 'unmatched-event-boundary',
     subject: 'event',
@@ -475,6 +487,8 @@ const messageTransportPolicies = {
   send: CheckIssueCode;
   sendUnverified: CheckIssueCode;
   handler: CheckIssueCode;
+  /** 호출 측이 읽지 않은 소스를 신고했을 때의 코드다. JS가 호출 측인 transport만 다르다. */
+  handlerUnverified: CheckIssueCode;
   gap: string;
   unmatched: string;
   subject: string;
@@ -507,6 +521,7 @@ function prefixCoverage(messages: MessageBridgeJoin):
 function createMessageIssues(
   messages: MessageBridgeJoin,
   methodLimitations: readonly JoinLimitation[],
+  hidesCallers: (target: BridgeTarget) => boolean,
 ): CheckIssue[] {
   const issues: CheckIssue[] = [];
   const coveredByPrefix = prefixCoverage(messages);
@@ -550,7 +565,7 @@ function createMessageIssues(
     } else {
       issues.push({
         severity: 'warning',
-        code: policy.handler,
+        code: hidesCallers(target) ? policy.handlerUnverified : policy.handler,
         target,
         channel: route.channel,
         evidence: route.handlers,
@@ -747,6 +762,17 @@ function receiverCoverageGaps(
     },
     hidesRelationUses: (target) => gapsFor(target).allRelationUses,
   };
+}
+
+/**
+ * JS 생산자가 읽지 않은 소스를 신고해 "호출 없음"을 확정할 수 없는 target을 가리는 술어를 만든다.
+ *
+ * 읽지 않은 파일은 어떤 이름의 호출이든 담을 수 있고, 어느 문서(호출·이벤트)가 신고했든 같은 소스다. 읽은 파일 안의
+ * 미귀속(`js-binding-scope:` 등)은 거의 모든 RN 프로젝트에 있어, 그것까지 넣으면 확정 진단이 사라지므로 한계로만 보인다.
+ */
+function callerCoverageGap(limitations: readonly JoinLimitation[]): (target: BridgeTarget) => boolean {
+  const skipped = limitations.some(({ platform, message }) => platform === 'js' && message.startsWith('skipped-js-sources:'));
+  return (target) => skipped && target === 'react-native';
 }
 
 /** 주어진 접두사 중 하나로 시작하는지 검사하는 술어를 만든다. */
