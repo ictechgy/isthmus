@@ -225,8 +225,8 @@ type BindingEvent =
     readonly kind: 'declare';
     readonly input: ScopedDeclarationInput;
     readonly requireAt?: number;
-    /** 선언이 담은 값이다(ValueFlows가 읽는다). */
-    readonly flow?: ValueFlow;
+    /** 선언이 담을 수 있는 값이다 — 초기값과 구조 분해 기본값(ValueFlows가 읽는다). */
+    readonly flows?: readonly ValueFlow[];
   }
   | { readonly kind: 'invalidate'; readonly index: number; readonly floor: number; readonly certainFloor: number };
 
@@ -991,77 +991,194 @@ function apiFromRejectedRequire(context: ScanContext, index: number): boolean {
   return context.valueFlows!.keysAt(name, index).some((key) => context.rejectedApis!.has(bindingNode(name, key)));
 }
 
-/** 식이 가리키는 값의 경로다 — 첫 식별자나 `require(…)`에서 멤버를 따라간다. */
+/** 식이 낼 수 있는 값 하나의 경로다 — 첫 식별자나 `require(…)`에서 멤버를 따라간다. */
 interface ValuePath {
   /** 첫 식별자(또는 `require`) 위치다. */
   readonly base: number;
-  /** 경로의 속성 이름이다. 호출·import 변환을 거쳐 속성 경로로 적을 수 없으면 없다. */
+  /** 경로의 속성 이름이다. 호출·import 변환을 거쳤거나 너무 길어 속성 경로로 적을 수 없으면 없다. */
   readonly members?: readonly string[];
-  /** 식 전체가 이 경로 하나인지다. 아니면 다른 값일 수도 있다(`require('spec') && mock`). */
-  readonly proven: boolean;
-  /** 식의 값이 이 경로의 값일 수 있는지다(`C`, `C || {}`, `L = C`). */
-  readonly aliases: boolean;
+  /** 식의 결과가 될 수 있는지다. 조건·`&&` 왼쪽·산술식의 피연산자는 아니다. */
+  readonly result: boolean;
+  /** 식의 맨 앞에 있지만 식 전체는 아닌지다(`require('spec') && mock`). */
+  readonly partial: boolean;
 }
 
-/**
- * 위치 `start`에서 시작하는 식의 값 경로를 읽는다. 괄호, `await`, 정적 대괄호 접근(`RN['X']`), TS 단언과 non-null, Babel·TS의
- * import 변환 호출을 지난다. 식별자나 `require(…)`로 시작하지 않으면 undefined다.
- */
-function readValuePath(context: ScanContext, start: number): ValuePath | undefined {
+/** 읽을 식 하나다. 감싼 괄호 뒤에 붙은 멤버와, 그 괄호가 식 전체에서 놓인 자리를 함께 싣는다. */
+interface PendingValue {
+  readonly at: number;
+  readonly members: readonly string[] | undefined;
+  readonly result: boolean;
+  readonly leading: boolean;
+  readonly grouped: boolean;
+}
+
+/** 값 경로에 적는 속성 수 상한이다. 가장 긴 쓰기 경로(모듈 객체·`default`·레지스트리·모듈·메서드)보다 짧지 않다. */
+const MAX_VALUE_MEMBERS = 5;
+
+/** 두 속성 경로를 잇는다. */
+function joinMembers(left: readonly string[] | undefined, right: readonly string[] | undefined): readonly string[] | undefined {
+  if (left === undefined || right === undefined || left.length + right.length > MAX_VALUE_MEMBERS) return undefined;
+  return right.length === 0 ? left : [...left, ...right];
+}
+
+/** 피연산자 `end` 뒤의 멤버 접근·호출·non-null을 읽는다. 호출을 거친 값은 속성 경로가 아니다. */
+function readMemberSuffix(context: ScanContext, from: number): { readonly members: readonly string[] | undefined; readonly end: number } {
   const { tokens } = context;
-  const groups: { readonly close: number; readonly opaque: boolean }[] = [];
-  let base = start;
-  for (;; base++) {
-    const text = tokens[base]?.text;
-    if (text === '(') {
-      const close = findMatching(tokens, base, '(', ')');
-      if (close === undefined || tokens[close + 1]?.text === '=>') return undefined;
-      groups.push({ close, opaque: false });
-    } else if (interopHelpers.has(text ?? '') && tokens[base + 1]?.text === '(') {
-      const close = findMatching(tokens, base + 1, '(', ')');
-      if (close === undefined) return undefined;
-      groups.push({ close, opaque: interopHelpers.get(text!) === 'default' });
-      base++;
-    } else if (text !== 'await') {
-      break;
-    }
-  }
-  if (tokens[base]?.kind !== 'identifier' || tokens[base + 1]?.text === '=>') return undefined;
-  const required = readRequireSpecifier(tokens, base) !== undefined;
-  let end = required ? base + 3 : base;
   let members: string[] | undefined = [];
-  let proven = true;
-  for (;;) {
+  for (let end = from; ;) {
     const next = tokens[end + 1]?.text;
     const member = tokens[end + 2];
     if ((next === '.' || next === '?.') && (member?.kind === 'identifier' || member?.kind === 'keyword')) {
       members?.push(member.text);
       end += 2;
-    } else if (next === '[' || (next === '?.' && member?.text === '[')) {
-      const open = next === '[' ? end + 1 : end + 2;
-      const close = findMatching(tokens, open, '[', ']');
-      if (close === undefined) break;
-      members?.push(elementName(context, open, close));
-      end = close;
-    } else if (next === '(' || (next === '?.' && member?.text === '(')) {
-      const close = findMatching(tokens, next === '(' ? end + 1 : end + 2, '(', ')');
-      if (close === undefined) break;
-      members = undefined;
-      proven = false;
-      end = close;
-    } else if (next === '!') {
+      continue;
+    }
+    if (next === '!') {
       end++;
-    } else {
-      const group = groups.pop();
-      if (group === undefined) break;
-      if (end + 1 !== group.close && !endsWithAssertion(tokens, end)) proven = false;
-      if (group.opaque) members = undefined;
-      end = group.close;
+      continue;
+    }
+    const open = next === '?.' ? end + 2 : end + 1;
+    const text = tokens[open]?.text;
+    const close = text === '[' ? findMatching(tokens, open, '[', ']') : text === '(' ? findMatching(tokens, open, '(', ')') : undefined;
+    if (close === undefined) return { members, end };
+    if (text === '[') members?.push(elementName(context, open, close));
+    else members = undefined;
+    end = close;
+  }
+}
+
+/** 토큰 열마다 한 번 만든, 바로 안에 `,`가 있는 여는 괄호의 집합이다. */
+const commaGroupTables = new WeakMap<readonly JsToken[], ReadonlySet<number>>();
+
+/** 바로 안에 `,`가 있는 여는 괄호 위치다. */
+function commaGroups(tokens: readonly JsToken[]): ReadonlySet<number> {
+  let groups = commaGroupTables.get(tokens);
+  if (groups === undefined) {
+    groups = new Set(tokens.flatMap((token, index) => (token.text === ',' ? [enclosingOpen(tokens, index) ?? -1] : [])));
+    commaGroupTables.set(tokens, groups);
+  }
+  return groups;
+}
+
+/** 식의 값을 나누는 연산자다. 그 밖의 연산자는 피연산자와 다른 새 값을 만든다. */
+const valueSeparators = new Set(['=', '||=', '&&=', '??=', '||', '&&', '??', '?', ':']);
+
+/** 식을 끝내는 토큰이다(괄호 안의 `,`는 앞 값을 버리고 이어진다). */
+const valueTerminators = new Set([',', ';', ')', ']', '}']);
+
+/** 위치 `from`부터 깊이 0의 값 구분 연산자나 식의 끝까지 건너뛴다. */
+function skipToValueSeparator(tokens: readonly JsToken[], start: number, from: number, limit = tokens.length): number {
+  let at = from;
+  for (; at < limit; at++) {
+    const { text } = tokens[at]!;
+    if (valueSeparators.has(text) || valueTerminators.has(text) || text === '=>' || endsByLineBreak(tokens, start - 2, at, 0)) break;
+    const pair = bracketPairs.get(text);
+    if (pair !== undefined) at = findMatching(tokens, at, text, pair) ?? tokens.length;
+  }
+  return Math.min(at, limit);
+}
+
+/**
+ * 위치 `start`에서 시작하는 식이 낼 수 있는 값의 경로를 모두 읽는다. 괄호, `await`, 정적 대괄호 접근(`RN['X']`), TS 단언과
+ * non-null, Babel·TS의 import 변환 호출을 지난다. `||`·`??`·삼항은 갈래마다 읽고, 대입식의 값은 왼쪽의 옛 값이 아니라 오른쪽
+ * 식이다. `onAssigned`는 식 전체가 대입의 연쇄(`a = b = 식`, `a = (b = 식)`)일 때 오른쪽 식의 위치를 받고, 이미 읽은 식이면 그 결과를 준다.
+ * 깊은 중첩에서도 호출 스택을 쓰지 않는다.
+ */
+function readValuePaths(context: ScanContext, start: number,
+  onAssigned: (expression: number) => readonly ValuePath[] | undefined): readonly ValuePath[] {
+  const { tokens } = context;
+  const found: { readonly base: number; readonly members: readonly string[] | undefined; readonly result: boolean; readonly leading: boolean }[] = [];
+  // 식이 경로 하나가 아니라 여러 값·호출·연산으로 되어 있는지다.
+  let composite = false;
+  const pending: PendingValue[] = [{ at: start, members: [], result: true, leading: true, grouped: false }];
+  for (let item = pending.pop(); item !== undefined; item = pending.pop()) {
+    const operands: { at: number; group: boolean; members: readonly string[] | undefined; result: boolean; leading: boolean }[] = [];
+    // 이 식의 값이 전체 식의 값과 같은지다. 뒤에 쉼표식이 오는 괄호는 아니다.
+    const tail = found.length === 0 && pending.length === 0 && !composite && item.result && item.leading &&
+      item.members?.length === 0 && !(item.grouped && commaGroups(tokens).has(item.at - 1));
+    let testStart = 0;
+    let ternaries = 0;
+    let leading = item.leading;
+    for (let cursor = item.at; cursor < tokens.length;) {
+      while (tokens[cursor]?.text === 'await') cursor++;
+      const helper = interopHelpers.has(tokens[cursor]?.text ?? '') && tokens[cursor + 1]?.text === '(';
+      const open = helper ? cursor + 1 : cursor;
+      let end = cursor - 1;
+      let operand: (typeof operands)[number] | undefined;
+      if (tokens[open]?.text === '(') {
+        const close = findMatching(tokens, open, '(', ')');
+        if (close === undefined) break;
+        const suffix = readMemberSuffix(context, close);
+        end = suffix.end;
+        const opaque = helper && interopHelpers.get(tokens[cursor]!.text) === 'default';
+        operand = { at: open + 1, group: true, members: opaque ? undefined : suffix.members, result: true, leading };
+        if (suffix.members === undefined) composite = true;
+      } else if (tokens[cursor]?.kind === 'identifier') {
+        const suffix = readMemberSuffix(context, readRequireSpecifier(tokens, cursor) === undefined ? cursor : cursor + 3);
+        end = suffix.end;
+        operand = { at: cursor, group: false, members: suffix.members, result: true, leading };
+        if (suffix.members === undefined) composite = true;
+      }
+      if (operand !== undefined && ['as', 'satisfies'].includes(tokens[end + 1]?.text ?? '')) {
+        // 단언의 타입은 값을 바꾸지 않는다. 함수 타입의 `=>`는 식의 화살표가 아니다.
+        const stop = skipTypeAnnotation(tokens, end + 2);
+        let at = skipToValueSeparator(tokens, end + 2, end + 2, stop);
+        while (tokens[at]?.text === '=>' && at < stop) at = skipToValueSeparator(tokens, end + 2, at + 1, stop);
+        end = at - 1;
+      }
+      let next = tokens[end + 1];
+      let ended = next === undefined || (operand !== undefined && next.line !== tokens[end]!.line && !expressionContinuations.has(next.text));
+      if (!ended && !valueSeparators.has(next!.text) && !valueTerminators.has(next!.text)) {
+        // 다른 연산의 피연산자이거나 경로로 시작하지 않는 값이다.
+        composite = true;
+        if (operand !== undefined) operand.result = false;
+        const at = skipToValueSeparator(tokens, cursor, end + 1);
+        next = tokens[at];
+        // 화살표 함수의 값은 함수다. 머리와 본문의 이름은 이 식의 값이 아니다.
+        if (next?.text === '=>') break;
+        ended = next === undefined || (!valueSeparators.has(next.text) && !valueTerminators.has(next.text));
+        end = at - 1;
+      }
+      const separator = ended ? undefined : next!.text;
+      cursor = end + 2;
+      if (separator === '=') {
+        testStart = operands.length;
+        if (tail && operands.length === 0 && ternaries === 0) {
+          const known = onAssigned(cursor);
+          if (known !== undefined) return known;
+        }
+        continue;
+      }
+      if (operand !== undefined) operands.push(operand);
+      leading = false;
+      if (separator === undefined) break;
+      if (separator === '&&' || separator === '&&=') {
+        if (operand !== undefined) operand.result = false;
+      } else if (separator === '?') {
+        for (const tested of operands.slice(testStart)) tested.result = false;
+        testStart = operands.length;
+        ternaries++;
+      } else if (separator === ':') {
+        if (ternaries === 0) break;
+        testStart = operands.length;
+        ternaries--;
+      } else if (separator === ',' && item.grouped) {
+        // 쉼표식의 값은 마지막 식이다.
+        for (const dropped of operands) dropped.result = false;
+        testStart = operands.length;
+      } else if (valueTerminators.has(separator)) {
+        break;
+      }
+      composite = true;
+    }
+    for (const operand of operands) {
+      const value = { members: joinMembers(operand.members, item.members), result: item.result && operand.result, leading: operand.leading };
+      if (operand.group) pending.push({ at: operand.at, ...value, grouped: true });
+      else found.push({ base: operand.at, ...value });
     }
   }
-  const whole = endsExpression(tokens, end) || endsWithAssertion(tokens, end);
-  return { base, proven: proven && whole, aliases: proven && (whole || ['||', '??', '='].includes(tokens[end + 1]?.text ?? '')),
-    ...(members === undefined ? {} : { members }) };
+  const whole = found.length === 1 && !composite;
+  return found.map(({ base, members, result, leading }) => ({ base, result, partial: leading && !whole, ...(members === undefined ? {} : { members }) }));
 }
 
 /** 바인딩 하나에 들어온 값이다: 식의 시작 위치와, 구조 분해로 꺼냈으면 그 속성이다(정하지 못했으면 null). */
@@ -1088,7 +1205,7 @@ class ValueFlows {
   readonly #context: ScanContext;
   readonly #tables = new Map<string, ScopedBindingTable>();
   readonly #flows = new Map<string, ReadonlyMap<string, readonly ValueFlow[]>>();
-  readonly #paths = new Map<number, ValuePath | undefined>();
+  readonly #paths = new Map<number, readonly ValuePath[]>();
   readonly #patterns = new Map<number, ReadonlyMap<number, string | null>>();
 
   constructor(context: ScanContext) {
@@ -1119,20 +1236,27 @@ class ValueFlows {
     };
     for (const event of this.#context.bindingEvents.get(name) ?? []) {
       if (event.kind === 'declare') {
-        if (event.flow !== undefined) add(shadowKey(event.input), event.flow);
+        for (const flow of event.flows ?? []) add(shadowKey(event.input), flow);
         continue;
       }
-      const flow = this.#assigned(event.index);
-      if (flow !== undefined) for (const key of this.keysAt(name, event.index)) add(key, flow);
+      const assigned = this.#assigned(event.index);
+      if (assigned.length > 0) for (const key of this.keysAt(name, event.index)) for (const flow of assigned) add(key, flow);
     }
     this.#flows.set(name, flows);
     return flows;
   }
 
-  /** 식의 값 경로다. */
-  path(expression: number): ValuePath | undefined {
-    if (!this.#paths.has(expression)) this.#paths.set(expression, readValuePath(this.#context, expression));
-    return this.#paths.get(expression);
+  /** 식이 낼 수 있는 값의 경로다. 대입 연쇄(`a = b = 식`)는 한 번만 읽는다. */
+  paths(expression: number): readonly ValuePath[] {
+    const known = this.#paths.get(expression);
+    if (known !== undefined) return known;
+    const starts = [expression];
+    const paths = readValuePaths(this.#context, expression, (assigned) => {
+      starts.push(assigned);
+      return this.#paths.get(assigned);
+    });
+    for (const start of starts) this.#paths.set(start, paths);
+    return paths;
   }
 
   /** 이름의 선언마다 가림 구간을 문자열 값으로 답하는 표다. */
@@ -1150,21 +1274,25 @@ class ValueFlows {
     return table;
   }
 
-  /** 대입 대상 위치 `index`에 들어온 값이다(`NAME = 식`, `(NAME) = 식`, `({ NAME } = 식)`). 증감 등이면 undefined다. */
-  #assigned(index: number): ValueFlow | undefined {
+  /**
+   * 대입 대상 위치 `index`에 들어올 수 있는 값이다(`NAME = 식`, `(NAME) = 식`, `({ NAME } = 식)`). 패턴 대상은 기본값
+   * (`({ NAME = 기본값 } = 식)`, 감싼 중첩 패턴의 것 포함)도 든다. 증감 등이면 비어 있다.
+   */
+  #assigned(index: number): ValueFlow[] {
     const { tokens } = this.#context;
+    const assigned: ValueFlow[] = [];
     let after = index + 1;
     while ([')', '!'].includes(tokens[after]?.text ?? '')) after++;
-    if (valueAssignments.has(tokens[after]?.text ?? '')) return { expression: after + 1 };
+    if (valueAssignments.has(tokens[after]?.text ?? '')) assigned.push({ expression: after + 1 });
     let open = enclosingOpen(tokens, index);
     for (let steps = 0; open !== undefined && steps < UNSHADOWED_WALK_LIMIT; steps++) {
       const text = tokens[open]!.text;
       const close = text === '(' ? undefined : findMatching(tokens, open, text, bracketPairs.get(text)!);
-      if (close === undefined) return undefined;
-      if (tokens[close + 1]?.text === '=') return { expression: close + 2, property: this.#properties(open, close).get(index) ?? null };
+      if (close === undefined) break;
+      if (tokens[close + 1]?.text === '=') assigned.push({ expression: close + 2, property: this.#properties(open, close).get(index) ?? null });
       open = enclosingOpen(tokens, open);
     }
-    return undefined;
+    return assigned;
   }
 
   /** 대입 패턴의 대상 위치마다 꺼낸 최상위 속성 이름이다(모르면 null). */
@@ -1207,16 +1335,17 @@ function rejectedApiBindings(context: ScanContext, flows: ValueFlows): Set<strin
       const node = bindingNode(name, key);
       if (key !== UNDECIDED_KEY) link(node, bindingNode(name, UNDECIDED_KEY));
       for (const { expression } of values) {
-        const path = flows.path(expression);
-        if (path === undefined) continue;
-        const source = tokens[path.base]!.text;
-        if (source === 'require') {
-          const called = readRequireSpecifier(tokens, path.base) !== undefined;
-          if (requireRedeclared(context, path.base) || (called && !path.proven)) rejected.add(node);
-          continue;
+        for (const { base, result, partial } of flows.paths(expression)) {
+          const source = tokens[base]!.text;
+          if (source === 'require') {
+            const called = readRequireSpecifier(tokens, base) !== undefined;
+            if ((result && requireRedeclared(context, base)) || (called && partial)) rejected.add(node);
+            continue;
+          }
+          if (!result) continue;
+          names.add(source);
+          for (const from of flows.keysAt(source, base)) link(bindingNode(source, from), node);
         }
-        names.add(source);
-        for (const from of flows.keysAt(source, path.base)) link(bindingNode(source, from), node);
       }
     }
     // 대상을 정하지 못한 대입은 그 이름의 어느 바인딩에도 닿을 수 있다.
@@ -1256,12 +1385,14 @@ function withAliasWrites(context: ScanContext, flows: ValueFlows, writes: readon
         visited.add(node);
         if (item === write) done.add(node);
         for (const { expression, property } of flows.of(name).get(key) ?? []) {
-          if (++steps > ALIAS_WALK_LIMIT) break;
-          const source = flows.path(expression);
-          if (source?.members === undefined || !source.aliases || property === null) continue;
-          const path = [...source.members, ...(property === undefined ? [] : [property]), ...item.path];
-          // `NativeModules.모듈.메서드`에 모듈 객체와 `default`를 더한 것보다 긴 경로는 메서드를 바꾸지 않는다.
-          if (path.length <= 4) pending.push({ base: source.base, path });
+          for (const { base, members, result: resulting } of flows.paths(expression)) {
+            if (++steps > ALIAS_WALK_LIMIT) break;
+            if (members === undefined || !resulting || property === null) continue;
+            const path = [...members, ...(property === undefined ? [] : [property]), ...item.path];
+            // `NativeModules.모듈.메서드`에 모듈 객체와 `default`를 더한 것보다 긴 경로는 메서드를 바꾸지 않는다.
+            if (path.length <= 4) pending.push({ base, path });
+          }
+          if (steps > ALIAS_WALK_LIMIT) break;
         }
       }
       if (steps > ALIAS_WALK_LIMIT) {
@@ -1668,7 +1799,13 @@ function collectBindings(context: ScanContext): void {
       if (name !== undefined &&
         (name.kind === 'identifier' || name.kind === 'keyword') && !isAmbientRequire(tokens, index, name)) {
         context.localNames.add(name.text);
-        context.functionOrClassNames.add(name.text);
+        // `require`는 가린 범위 밖의 호출이 정상 로더이므로 범위를 계산한다. 다른 이름은 파일 전체에서 로컬이다.
+        if (name.text === 'require') {
+          const shadow = functionNameScope(tokens, index);
+          declareName(context, name.text, { shadow, bind: shadow });
+        } else {
+          context.functionOrClassNames.add(name.text);
+        }
       }
       continue;
     }
@@ -1703,6 +1840,47 @@ function collectBindings(context: ScanContext): void {
       }
     }
   }
+}
+
+/** 앞에 오면 `function`·`class`가 선언문이 아니라 식인 토큰이다. */
+const expressionPrefixes = new Set([
+  '=', '(', '[', ',', '?', ':', '=>', '||', '&&', '??', '||=', '&&=', '??=', '!', '~', '+', '-', '...',
+  'return', 'typeof', 'void', 'delete', 'new', 'throw', 'yield', 'await', 'in', 'of', 'instanceof',
+]);
+
+/**
+ * `function NAME`·`class NAME`(키워드 위치 `keyword`)의 이름이 보이는 범위다. 선언문은 감싼 블록이고, 함수가 아닌 블록에서는
+ * 느슨한 모드의 끌어올림에 맞춰 감싼 함수 본문까지 넓힌다. 식의 이름은 그 함수 안에서만 보인다.
+ */
+function functionNameScope(tokens: readonly JsToken[], keyword: number): TokenRange {
+  const start = tokens[keyword - 1]?.text === 'async' ? keyword - 1 : keyword;
+  const before = tokens[start - 1]?.text ?? '';
+  const clause = before === ':' && (tokens[start - 2]?.text === 'default' || clauseBefore(tokens, start - 2) === 'case');
+  if (expressionPrefixes.has(before) && !clause) {
+    const end = functionBodyEnd(tokens, keyword);
+    if (end !== undefined) return { from: keyword, to: end };
+  }
+  let brace = enclosingBrace(tokens, keyword);
+  for (let steps = 0; brace !== undefined && classifyBrace(tokens, brace) === 'block'; steps++) {
+    // 끝까지 오르지 못하면 파일 전체로 본다(깊은 중첩에서 이차 시간이 들지 않게 한다).
+    brace = steps < UNSHADOWED_WALK_LIMIT ? enclosingBrace(tokens, brace) : undefined;
+  }
+  return blockRange(tokens, brace);
+}
+
+/** 위치 `keyword`의 `function`·`class` 본문을 닫는 `}`다. 본문을 찾지 못하면 undefined다. */
+function functionBodyEnd(tokens: readonly JsToken[], keyword: number): number | undefined {
+  let body: number | undefined;
+  if (tokens[keyword]!.text === 'function') {
+    let open = keyword + 1;
+    while (open < tokens.length && tokens[open]!.text !== '(' && open < keyword + UNSHADOWED_WALK_LIMIT) open++;
+    const close = tokens[open]?.text === '(' ? findMatching(tokens, open, '(', ')') : undefined;
+    body = close === undefined ? undefined : bodyAfterParameters(tokens, close)?.body;
+  } else {
+    body = keyword + 1;
+    while (body < tokens.length && tokens[body]!.text !== '{' && body < keyword + UNSHADOWED_WALK_LIMIT) body++;
+  }
+  return body !== undefined && tokens[body]?.text === '{' ? findMatching(tokens, body, '{', '}') : undefined;
 }
 
 /** `declare const require: …`·`declare function require(…)`인지 본다 — 실행 환경의 `require`를 알리는 타입 선언이라 가리지 않는다. */
@@ -2249,7 +2427,7 @@ function collectDeclaration(
       }
       // `const X = require('spec')…`의 specifier다 — 이 선언의 레지스트리·모듈 객체 출처로도 싣는다.
       let origin: RegistryOrigin | undefined;
-      const flow = declarator && tokens[cursor]?.text === '=' ? { expression: cursor + 1 } : undefined;
+      const flows = declarator && tokens[cursor]?.text === '=' ? [{ expression: cursor + 1 }] : undefined;
       if (declarator && tokens[cursor]?.text === '=') {
         const required = readRequireInitializer(tokens, cursor + 1);
         if (required !== undefined) {
@@ -2264,7 +2442,7 @@ function collectDeclaration(
         if (interop !== undefined) origin = { ...origin, ...interop };
         const bound = readModuleExpression(context, cursor + 1);
         if (bound !== undefined && endsExpression(tokens, bound.endIndex)) {
-          declareName(context, token.text, scope, { value: bound.value, initializerStart: cursor + 1 }, origin, flow);
+          declareName(context, token.text, scope, { value: bound.value, initializerStart: cursor + 1 }, origin, flows);
           if (exported) context.namedExports.set(token.text, bound.value);
           // 초기값 식 내부의 괄호는 depth에 반영되지 않았으니 마지막 토큰까지
           // 건너뛴다 — `)`를 다시 처리하면 depth가 음수로 내려간다.
@@ -2273,12 +2451,12 @@ function collectDeclaration(
         }
         const literal = readLiteralExpression(context, cursor + 1);
         if (literal !== undefined && endsExpression(tokens, literal.endIndex)) {
-          declareName(context, token.text, scope, { literal: literal.value }, origin, flow);
+          declareName(context, token.text, scope, { literal: literal.value }, origin, flows);
           index = literal.endIndex + 1;
           continue;
         }
       }
-      if (declarator && !isAmbientRequire(tokens, start, token)) declareName(context, token.text, scope, {}, origin, flow);
+      if (declarator && !isAmbientRequire(tokens, start, token)) declareName(context, token.text, scope, {}, origin, flows);
       // 타입 주석은 이름 자리가 아니다 — 그 안의 `{`·`,`를 패턴·선언자로 읽지 않게 주석 뒤로 건너뛴다.
       index = declarator && cursor > index + 1 ? cursor : index + 1;
       continue;
@@ -2323,7 +2501,7 @@ function declareName(
   scope: DeclarationScope,
   extra: { readonly value?: BoundName; readonly literal?: string; readonly initializerStart?: number } = {},
   origin?: RegistryOrigin,
-  flow?: ValueFlow,
+  flows?: readonly ValueFlow[],
 ): void {
   const { shadow, bind, uncertainExtent, undecidedAt, varAt } = scope;
   const redeclared = varAt !== undefined && redeclaresParameter(context, name, varAt, shadow);
@@ -2341,7 +2519,7 @@ function declareName(
     kind: 'declare',
     input: moduleObject === undefined ? input : { ...input, literal: moduleObject },
     ...(moduleObject === undefined || origin?.requireAt === undefined ? {} : { requireAt: origin.requireAt }),
-    ...(flow === undefined ? {} : { flow }),
+    ...(flows === undefined || flows.length === 0 ? {} : { flows }),
   });
   // 레지스트리 출처 표에는 범위와 출처만 넣는다 — 수집 중에는 그때까지 본 import로 출처를 정한다(replayRegistryEvents).
   if (context.registryCandidates.has(name)) {
@@ -3212,9 +3390,22 @@ function recordDestructuredLocals(
       // `= require('spec').NAME`에서 꺼낸 이름은 모듈의 속성이 아니라 그 속성의 속성이다.
       ...(required === undefined ? {} : requireOrigin({ ...required, proven: required.proven && required.member === undefined })),
       ...(sourceIndex === undefined ? {} : { source: { name: tokens[sourceIndex]!.text, index: sourceIndex } }),
-    }, expression === undefined ? undefined : { expression, property: property ?? null });
+    }, [...(expression === undefined ? [] : [{ expression, property: property ?? null }]), ...patternDefaults(tokens, open, index)]);
     if (property !== undefined && required !== undefined) recordRequireSpecifier(context, localName, required);
   }
+}
+
+/** 선언 패턴(여는 위치 `root`)의 이름 위치 `index`에 들어올 수 있는 기본값이다. 감싼 중첩 패턴의 기본값도 든다. */
+function patternDefaults(tokens: readonly JsToken[], root: number, index: number): ValueFlow[] {
+  const defaults: ValueFlow[] = tokens[index + 1]?.text === '=' ? [{ expression: index + 2 }] : [];
+  let open = enclosingOpen(tokens, index);
+  for (let steps = 0; open !== undefined && open !== root && steps < UNSHADOWED_WALK_LIMIT; steps++) {
+    const text = tokens[open]!.text;
+    const close = findMatching(tokens, open, text, bracketPairs.get(text)!);
+    if (close !== undefined && tokens[close + 1]?.text === '=') defaults.push({ expression: close + 2, property: null });
+    open = enclosingOpen(tokens, open);
+  }
+  return defaults;
 }
 
 /**
@@ -3658,7 +3849,7 @@ function registryUndecided(context: ScanContext, name: string, index: number): b
 /**
  * 이름이 위치 `index`에서 이 파일의 로컬 선언을 가리키는지 본다(수집이 끝난 뒤에만 부른다). `const`·`let`·`var`
  * 선언은 그 선언의 범위 안에서만 로컬이다 — 한 함수의 테스트 대역 선언이 다른 함수의 같은 이름 해석을 바꾸지
- * 않는다. 함수·클래스 선언 이름은 범위를 계산하지 않아 파일 전체에서 로컬로 본다.
+ * 않는다. 함수·클래스 선언 이름은 `require`만 범위를 계산하고(functionNameScope), 나머지는 파일 전체에서 로컬로 본다.
  */
 function declaredLocallyAt(context: ScanContext, name: string, index: number): boolean {
   return context.functionOrClassNames.has(name) || context.scopes.resolve(name, index).claimed;

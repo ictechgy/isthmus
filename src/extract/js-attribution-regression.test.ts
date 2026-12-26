@@ -176,6 +176,13 @@ test('같은 export의 별칭 하나로 바꾼 메서드는 다른 별칭의 호
     '계산 이름': `const L = C; L['run'] = mock;`, '다른 함수': 'let L; function init() { L = C; } function patch() { L.run = mock; }',
     '레지스트리 별칭': 'const NM = NativeModules; NM.C.run = mock;', '구조 분해 대입': 'let L; ({ C: L } = NativeModules); L.run = mock;',
     '늦은 대입': 'let L; L = NativeModules.C; L.run = mock;', '순환': 'let K; let L = K; K = L; L = C; K.run = mock;',
+    '괄호 안 대체값': 'const L = (C ?? {}); L.run = mock;', '괄호 안 대입': 'let K; const L = (K = C); L.run = mock;',
+    '뒤쪽 대체값': 'const L = mocked || C; L.run = mock;', '삼항': 'const L = (flag ? {} : (C)); L.run = mock;', '논리곱': 'const L = flag && C; L.run = mock;',
+    '쉼표식': 'const L = (init(), C); L.run = mock;', '괄호 뒤 멤버': 'const L = (NativeModules ?? {}).C; L.run = mock;',
+    '대체값 단언': 'const L = (C as any) ?? {}; L.run = mock;', '세미콜론 없음': 'const L = C\nL.run = mock\n',
+    '구조 분해 대입의 기본값': 'let L; ({ x: L = C } = {}); L.run = mock;', '구조 분해 선언의 기본값': 'const { x: L = C } = {}; L.run = mock;',
+    '괄호 안 연쇄 대입': 'let K; let J; const L = (J = (K = C)); L.run = mock;', '쉼표식 안 대입': 'let K; const L = (K = {}, C); L.run = mock;',
+    '논리 대입': 'let K; const L = (K ??= C); L.run = mock;',
   };
   for (const [name, write] of Object.entries(aliased)) {
     cases[`로컬 별칭(${name})`] = { 'a.ts': declared, 'b.ts': `import { C } from './a'; ${write} C.run(); C.stop();` };
@@ -190,7 +197,10 @@ test('같은 export의 별칭 하나로 바꾼 메서드는 다른 별칭의 호
     assert.ok(gaps(files).includes('js-binding-scope'), name);
   }
   // 다른 함수의 같은 이름 별칭이나 별칭이 아닌 값에 쓴 것은 닿지 않는다.
-  for (const write of ['function f() { const L = C; } function g(L) { L.run = mock; }', 'const L = make(C); L.run = mock;', 'const L = C.stop; L.run = mock;']) {
+  for (const write of ['function f() { const L = C; } function g(L) { L.run = mock; }', 'const L = make(C); L.run = mock;', 'const L = C.stop; L.run = mock;',
+    'let K = C; const L = K = {}; L.run = mock;', 'let K = C; const L = (K = {}); L.run = mock;', 'let K = C; let J; const L = J = K = make(); L.run = mock;',
+    'const L = C ? {} : other; L.run = mock;', 'const L = (C && {}); L.run = mock;', 'const L = (C, {}); L.run = mock;', 'let K; const L = (K = C, {}); L.run = mock;', 'const L = () => C; L.run = mock;',
+    'const L = null\nlet K = C\nL.run = mock;', 'const L = !C; L.run = mock;', 'const L = (x) => (C ?? x); L.run = mock;', 'const L = new Mock(C); L.run = mock;']) {
     assert.deepEqual(retained({ 'a.ts': declared, 'b.ts': `import { C } from './a'; ${write} C.run();` }, 'C', ['run', 'stop']), ['s:C.run'], write);
   }
   // 사슬 밖의 파일(테스트 대역 등)이 바꾼 것은 다른 파일의 호출을 지우지 않는다.
@@ -235,6 +245,12 @@ test('모듈의 증거가 아닌 require에서 꺼낸 브리지 API로 네이티
     `const TurboModuleRegistry = (require('react-native'))['TurboModuleRegistry']; TurboModuleRegistry.get('A').run();`,
     `const RN = (require('react-native')); const Same = RN; const { TurboModuleRegistry } = Same!; TurboModuleRegistry.get('A').run();`,
     `const RN = _interopRequireWildcard(require('react-native')); const { TurboModuleRegistry } = RN; TurboModuleRegistry.get('A').run();`,
+    `let requireNativeModule; ({ requireNativeModule = fallback } = require('expo-modules-core')); requireNativeModule('A').run();`,
+    `let TurboModuleRegistry; ({ TurboModuleRegistry = fallback } = require('react-native')); TurboModuleRegistry.get('A').run();`,
+    `let requireNativeModule; ({ requireNativeModule: requireNativeModule = fallback } = require('expo')); requireNativeModule('A').run();`,
+    `let requireNativeModule; ({ requireNativeModule = require('expo').requireNativeModule } = {}); requireNativeModule('A').run();`,
+    `const { requireNativeModule = require('expo').requireNativeModule } = {}; requireNativeModule('A').run();`,
+    `const { TurboModuleRegistry = fallback } = require('react-native'); TurboModuleRegistry.get('A').run();`,
     `let Core; Core = require('expo'); const requireNativeModule = Core.requireNativeModule; requireNativeModule('A').run();`,
   ];
   for (const use of uses) {
@@ -244,6 +260,7 @@ test('모듈의 증거가 아닌 require에서 꺼낸 브리지 API로 네이티
       `${use} require = mock;`,
       `const require = mock; ${use}`,
       `function f(require) { ${use} }`,
+      `function f() { ${use} function require() {} }`,
       `import { require } from './shim'; ${use}`,
       `import { require, type Foo as Bar } from './shim'; ${use}`,
     ]) {
@@ -264,7 +281,10 @@ test('모듈의 증거가 아닌 require에서 꺼낸 브리지 API로 네이티
   assert.deepEqual(staticFacts(exported), []);
   // 한 함수의 가려진 require는 다른 함수의 같은 이름에 닿지 않는다. 대입으로 받았어도 그 바인딩만 거부한다.
   for (const use of uses) {
-    for (const source of [`function f(require) { ${use} } function g() { ${use} }`, `function g() { ${use} } function f(require) { ${use} }`]) {
+    for (const source of [`function f(require) { ${use} } function g() { ${use} }`, `function g() { ${use} } function f(require) { ${use} }`,
+      `function f() { function require() {} ${use} } function g() { ${use} }`, `function g() { ${use} } function f() { if (x) { function require() {} } ${use} }`,
+      `const f = () => { ${use} async function require() {} }; function g() { ${use} }`, `class K { f() { function require() {} ${use} } g() { ${use} } }`,
+      `const load = function require() { ${use} }; ${use}`]) {
       assert.deepEqual(staticFacts(source), attributed, source);
       assert.deepEqual(retained(source, 'A', ['run']), ['s:A.run'], source);
       assert.ok(gaps(source).includes('unattributed-js-native-modules'), source);
