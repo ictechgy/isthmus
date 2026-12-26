@@ -143,10 +143,10 @@ export function finding(code: HttpDiffCode, fields: Omit<HttpDiffFinding, 'code'
 
 /* ───────────── surface ───────────── */
 
-/** 한 측의 선언 사실 목록이다. */
+/** 한 측의 선언 사실 목록이다. 테스트 소스 decl은 운영 표면이 아니므로 뺀다(호출 결합은 조인 결과를 그대로 쓴다). */
 function sideFacts(scope: RouteScope | undefined, side: HttpDiffSide): readonly RouteDeclarationFact[] {
   if (scope === undefined) return [];
-  return side === 'decl' ? scope.decls : scope.contracts;
+  return (side === 'decl' ? scope.decls : scope.contracts).filter(({ testSource }) => !testSource);
 }
 
 /** 선언 하나의 route 키다. */
@@ -361,7 +361,7 @@ function provenUnbound(outcome: RouteSideOutcome): boolean {
 }
 
 /**
- * 한 scope의 한 측에 공백(공백 접두사 한계나 dynamic 선언)이 있는지다. 호출이 있으면 그 호출에 적용되는 한계와 dynamic
+ * 한 scope의 한 측에 공백(공백 접두사 한계, dynamic 선언, 호출을 받을 수 있는 base 앵커 선언)이 있는지다. 호출이 있으면 그 호출에 적용되는 한계와 dynamic
  * 선언만 본다(스코프 있는 한계·`dynamicScope`는 스코프가 호출과 겹칠 때만). 호출이 없으면(head에서 귀속되지 않음) 모든
  * 한계와 모든 dynamic 선언을 본다.
  */
@@ -369,7 +369,7 @@ function sideGap(scope: RouteScope, side: HttpDiffSide, call?: RouteCallResult):
   const messages = call?.serverLimitations ?? scope.serverLimitations.map(({ message }) => message);
   const prefixes: readonly string[] = side === 'decl' ? serverRouteGapPrefixes : contractRouteGapPrefixes;
   const dynamic = call === undefined ? dynamicCount(scope, side) > 0
-    : side === 'decl' ? call.dynamicDeclGap : call.dynamicContractGap;
+    : side === 'decl' ? call.dynamicDeclGap || call.baseDeclGap : call.dynamicContractGap || call.baseContractGap;
   return prefixes.some((prefix) => messages.some((message) => message.startsWith(prefix))) || dynamic;
 }
 

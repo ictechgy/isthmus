@@ -2236,7 +2236,7 @@ function collectPattern(context: ScanContext, open: number, scope: DeclarationSc
     const factStart = context.facts.length;
     const escapesBefore = context.counts.escapedModuleReferences;
     read.patternEntries = collectDestructuredBindings(context, open, close, scope, exported, read);
-    read.facts.push(...context.facts.slice(factStart));
+    for (const fact of context.facts.slice(factStart)) read.facts.push(fact);
     read.nestedEscapes = context.counts.escapedModuleReferences - escapesBefore;
     context.destructuredRegistrySources.add(sourceIndex!);
     return after;

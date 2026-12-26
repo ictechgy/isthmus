@@ -49,6 +49,42 @@ test('스코프 템플릿의 파라미터·{**}는 넓게 읽는다(빈 값, 0�
   assert.equal(coversCall({ templates: ['/r/{}.json'] }, '/r/a.xml'), false);
 });
 
+test('끝 슬래시와 빈 파라미터의 겹침은 스코프와 호출을 바꿔도 같다', () => {
+  for (const [left, right] of [['/files/', '/files/{}'], ['/files', '/files/{}'], ['/files/', '/files'], ['/', '/{}'],
+    ['/a/{}/', '/a/x'], ['/a/{}', '/a/x/'], ['/files/', '/files/x{}'], ['/files/', '/other/{}']] as const) {
+    assert.equal(coversCall({ templates: [left] }, right), coversCall({ templates: [right] }, left), `${left} ↔ ${right}`);
+  }
+  assert.equal(coversCall({ templates: ['/files/'] }, '/files/{}'), true);
+  // base 호출은 끝 색인으로, 접미사 스코프는 `*` 묶음으로 후보를 고른다. 색인이 같은 겹침을 버리지 않아야 한다.
+  assert.equal(coversCall({ templates: ['/v1/files/'] }, '/files/{}', 'GET', 'base'), true);
+  assert.equal(coversCall({ templates: ['/v1/files/{}'] }, '/files/', 'GET', 'base'), true);
+  assert.equal(coversCall({ templateSuffixes: ['/files/'] }, '/v1/files/{}'), true);
+  assert.equal(coversCall({ templates: ['/files/'] }, '/files/x{}'), false);
+});
+
+test('method가 맞지 않는 스코프는 비교하지 않고, 적용되는 한계는 신고한 순서로 낸다', () => {
+  const documents = Array.from({ length: 400 }, (_, index) =>
+    scopedDocument({ templates: [`/test${index}`], methods: ['GET'] }));
+  const budget = { remaining: 1_000 };
+  const index = new RouteLimitationScopeIndex(documents, budget);
+  const probe = (template: string, method: RouteMethod) => {
+    const parsed = parseRouteTemplate(template);
+    assert.ok(parsed.ok);
+    return index.applicable({ segments: parsed.segments, anchor: 'root', method, side: 'call' });
+  };
+  for (let call = 0; call < 400; call++) assert.deepEqual(probe(`/test${call}`, 'POST'), []);
+  assert.equal(budget.remaining, 1_000);
+  assert.equal(probe('/test7', 'GET').length, 1);
+
+  const ordered = new RouteLimitationScopeIndex([
+    { message: 'c', range: { templates: ['/a'], methods: ['GET'] } }, { message: 'b' },
+    { message: 'a', range: { templatePrefixes: ['/'] } },
+  ], { remaining: 1_000 });
+  const parsed = parseRouteTemplate('/a');
+  assert.ok(parsed.ok);
+  assert.deepEqual(ordered.applicable({ segments: parsed.segments, anchor: 'root', method: 'GET', side: 'call' }), ['b', 'c', 'a']);
+});
+
 test('접두사는 세그먼트 경계에서 그 아래 전체를 덮고 루트 접두사는 모든 경로다', () => {
   const actuator = { templatePrefixes: ['/actuator'] };
   assert.equal(coversCall(actuator, '/actuator'), true);

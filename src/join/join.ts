@@ -611,8 +611,8 @@ function validateHttpComposition(documents: readonly BridgeFactsDocument[]): voi
   );
 }
 
-/** 사실별 target이 없는 혼합 문서인지 확인한다. */
-function hasMixedTargets(document: BridgeFactsDocument): boolean {
+/** 사실별 target이 없는 혼합 문서인지 확인한다. 조인 보류와 surface 내보내기가 같은 판정을 쓴다. */
+export function hasMixedTargets(document: BridgeFactsDocument): boolean {
   // 단어 경계로 판정한다. 낱말 안에 붙은 표기("non-mixed-targets workspaces",
   // "mixed-targets-like")는 문구 변형이 아니라 다른 낱말이라 보류의 근거가 못 된다.
   // 앞 공백·대소문자·콜론 누락 변형은 계속 보수적으로 인정한다.
@@ -1555,7 +1555,7 @@ function joinRelationFacts(
         if (compareStrings(channel, entry.channel) < 0) {
           entry.channel = channel;
         }
-        entry.uses.push(...uses);
+        for (const use of uses) entry.uses.push(use);
         columnOnlyUses.set(bucketKey, entry);
       }
       continue;

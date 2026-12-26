@@ -205,8 +205,8 @@ function declaredRelationResult(
     const key = relationDeclKey(declChannel, column);
     const entry = columns.get(key) ?? { column, usedBy: [], dependsOn: [] };
     if (compareStrings(column, entry.column) < 0) entry.column = column;
-    entry.usedBy.push(...uses);
-    entry.dependsOn.push(...columnDecls);
+    for (const endpoint of uses) entry.usedBy.push(endpoint);
+    for (const endpoint of columnDecls) entry.dependsOn.push(endpoint);
     columns.set(key, entry);
   }
   return {
@@ -396,8 +396,8 @@ function nameResults(
     const key = `${target}\u0000${name}`;
     const entry = merged.get(key) ??
       { target, name, usedBy: [], dependsOn: [] };
-    entry.usedBy.push(...usedBy);
-    entry.dependsOn.push(...dependsOn);
+    for (const endpoint of usedBy) entry.usedBy.push(endpoint);
+    for (const endpoint of dependsOn) entry.dependsOn.push(endpoint);
     merged.set(key, entry);
   };
   for (const { target, channel, callers, receivers } of matched) {

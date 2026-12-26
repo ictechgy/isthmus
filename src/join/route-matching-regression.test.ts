@@ -1,0 +1,227 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { parseBridgeFactsDocument, type BridgeFactsDocument } from '../exchange/parse.ts';
+import { createCheckReport } from '../report/check-report.ts';
+import { createHttpSurfaceDiff } from '../report/http-diff.ts';
+import { joinBridgeDocuments } from './join.ts';
+import type { RouteSideOutcome } from './route-index.ts';
+import type { RouteScope } from './route-join.ts';
+
+/**
+ * 여러 모델의 교차 리뷰가 찾은 http 매칭 결함의 회귀 테스트다. 증명하지 못한 결합·미결합이 error나 확정 파손이 되지
+ * 않는지, 같은 사실 집합이 입력 순서와 무관하게 같은 결과를 내는지를 고정한다.
+ */
+
+/** 합성 http 문서를 계약 파서로 검증해 만든다. */
+function document(platform: string, roles: string[], facts: unknown[], extra: Record<string, unknown> = {}): BridgeFactsDocument {
+  return parseBridgeFactsDocument({
+    format: 'bridge-facts', version: 1, tool: { name: 'synthetic', version: '0.0.0' },
+    generatedAt: '2026-12-26T00:00:00Z', platform, target: 'http', project: '/work/example',
+    roles, facts, limitations: [],
+    ...(roles.includes('server') && platform !== 'openapi' ? { dispatch: 'specificity' } : {}),
+    ...extra,
+  });
+}
+const server = (facts: unknown[], extra: Record<string, unknown> = {}) => document('js', ['server'], facts, extra);
+const client = (...facts: unknown[]) => document('kotlin', ['client'], facts);
+
+let line = 0;
+/** 위치가 겹치지 않는 route 사실이다. */
+function fact(kind: string, method: string, channel: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  line += 1;
+  return {
+    kind, channel, method, dynamic: false, pathAnchor: 'root',
+    location: { path: kind === 'route-call' ? 'app/Api.kt' : 'src/routes.ts', line, column: 1 }, ...extra,
+  };
+}
+const decl = (method: string, channel: string, extra: Record<string, unknown> = {}) => fact('route-decl', method, channel, extra);
+const call = (method: string, channel: string, extra: Record<string, unknown> = {}) => fact('route-call', method, channel, extra);
+const regex = (segment: number) => ({ paramConstraints: [{ segment, kind: 'regex', pattern: '[0-9]+' }] });
+
+/** 진단을 비교하기 쉬운 문자열로 줄인다. */
+function codes(...documents: BridgeFactsDocument[]): string[] {
+  return createCheckReport(joinBridgeDocuments(documents)).issues
+    .map(({ severity, code, method, channel }) => `${severity} ${code} ${method ?? '-'} ${channel}`);
+}
+
+/** 단일 scope 조인 결과다. */
+function scopeOf(...documents: BridgeFactsDocument[]): RouteScope {
+  return joinBridgeDocuments(documents).routes!.scopes[0]!;
+}
+
+/** 첫 호출의 decl 결과를 `상태:품질:대상`으로 줄인다. */
+function outcome(...documents: BridgeFactsDocument[]): string {
+  return describe(scopeOf(...documents).calls[0]!.decl!);
+}
+
+/** 결과를 문자열로 줄인다. */
+function describe(result: RouteSideOutcome): string {
+  if (result.status === 'matched') return `matched:${result.quality}:${result.targets.map(({ template }) => template).sort().join(',')}`;
+  if (result.status === 'ambiguous') return `ambiguous:${result.capped}:${result.targets.map(({ template }) => template).sort().join(',')}`;
+  if (result.status === 'method-mismatch') return `method-mismatch:${result.provable}`;
+  return result.status;
+}
+
+/** 선언 측만 바뀐 두 시점의 `diff --http` 결과다. */
+function surfaceDiff(before: BridgeFactsDocument, after: BridgeFactsDocument, clients: BridgeFactsDocument): ReturnType<typeof createHttpSurfaceDiff> {
+  return createHttpSurfaceDiff({ before: [before], after: [after], clients: [clients] });
+}
+
+test('호출 리터럴에 맞은 부분 세그먼트 decl은 {} decl보다 구체적이다(root·suffix)', () => {
+  const facts = [decl('GET', '/files/{}'), decl('GET', '/files/{}.json')];
+  for (const declared of [facts, [...facts].reverse()]) {
+    assert.equal(outcome(server(declared), client(call('GET', '/files/a.json'))), 'matched:param-to-literal:/files/{}.json');
+    assert.equal(outcome(server(declared), client(call('GET', '/files/a.json', { pathAnchor: 'base' }))),
+      'matched:suffix:/files/{}.json');
+  }
+  // 호출 파라미터는 여전히 decl 리터럴·부분 세그먼트에 기대지 않는 decl에 붙는다.
+  assert.equal(outcome(server(facts), client(call('GET', '/files/{}'))), 'matched:exact:/files/{}');
+});
+
+test('정규식 제약은 호출이 리터럴·{}·부분 세그먼트 중 무엇이든 증명 불가다', () => {
+  for (const template of ['/orders/57', '/orders/{}', '/orders/abc{}']) {
+    const constrained = server([decl('GET', '/orders/{}', regex(1))]);
+    assert.deepEqual(codes(constrained, client(call('POST', template))).filter((code) => code.includes('mismatch')),
+      [`warning route-method-mismatch-unverified POST ${template}`]);
+    assert.equal(outcome(constrained, client(call('GET', template))), 'matched:param-to-literal-constrained:/orders/{}');
+    // 정규식 제약 decl만 사라진 변경은 확정 파손이 아니다.
+    const report = surfaceDiff(constrained, server([decl('GET', '/health')]), client(call('GET', template)));
+    assert.equal(report.summary.provenBrokenCalls, 0, template);
+    const broken = report.findings.find(({ code }) => code === 'removed-bound-route-unverified')!;
+    assert.deepEqual(broken.calls![0]!.reasons, ['before-binding-unproven']);
+  }
+});
+
+test('정규식 제약 부분 세그먼트도 증명 불가다', () => {
+  const constrained = server([decl('GET', '/r/v{}', regex(1))]);
+  for (const template of ['/r/v1', '/r/v{}', '/r/{}']) {
+    assert.deepEqual(codes(constrained, client(call('POST', template))).filter((code) => code.includes('mismatch')),
+      [`warning route-method-mismatch-unverified POST ${template}`]);
+  }
+});
+
+test('정규식 제약 decl은 fallback과 함께 match 대상이라 어느 쪽도 미호출로 보고하지 않는다', () => {
+  const fallback = server([decl('GET', '/orders/{}', regex(1)), decl('GET', '/orders/{**}')]);
+  assert.equal(outcome(fallback, client(call('GET', '/orders/57'))), 'matched:param-to-literal-constrained:/orders/{**},/orders/{}');
+  assert.deepEqual(codes(fallback, client(call('GET', '/orders/57'))), []);
+  const sameTemplate = server([decl('GET', '/orders/{}', regex(1)), decl('GET', '/orders/{}')]);
+  assert.equal(outcome(sameTemplate, client(call('GET', '/orders/{}'))), 'matched:exact:/orders/{},/orders/{}');
+  assert.deepEqual(codes(sameTemplate, client(call('GET', '/orders/{}'))), []);
+  // 이긴 리터럴 decl보다 덜 구체적인 정규식 decl은 끼어들지 않는다.
+  assert.equal(outcome(server([decl('GET', '/orders/me'), decl('GET', '/orders/{}', regex(1))]), client(call('GET', '/orders/me'))),
+    'matched:exact:/orders/me');
+});
+
+test('호출 {}는 정규식 decl이 있으면 리터럴 decl에 기대지 않는다(구체성·등록 순서)', () => {
+  const literals = [decl('GET', '/users/me'), decl('GET', '/users/you'), decl('GET', '/users/{}', regex(1))];
+  assert.equal(outcome(server(literals), client(call('GET', '/users/{}'))), 'matched:param-to-literal-constrained:/users/{}');
+  const ordered = literals.map((item, index) => ({ ...item, order: { group: 'r', index } }));
+  assert.equal(outcome(server(ordered, { dispatch: 'registration-order' }), client(call('GET', '/users/{}'))),
+    'matched:param-to-literal-constrained:/users/{}');
+  // 단위가 갈라져도 리터럴에만 기대는 단위가 정규식 단위를 밀어내지 않는다.
+  const split = [server([ordered[2]], { dispatch: 'registration-order' }), document('python', ['server'], [literals[0]])];
+  assert.equal(outcome(...split, client(call('GET', '/users/{}'))), 'matched:param-to-literal-constrained:/users/{}');
+});
+
+test('끝 슬래시 스코프는 한계와 dynamicScope 모두 빈 파라미터 호출을 덮는다', () => {
+  const calls = client(call('GET', '/files/{}'));
+  const limited = server([], {
+    limitations: ['framework-provided-routes: example'], limitationScopes: [{ limitationIndex: 0, templates: ['/files/'] }],
+  });
+  assert.deepEqual(codes(limited, calls), ['warning route-call-without-decl-unverified GET /files/{}']);
+  const dynamic = server([{ ...decl('GET', '/x'), channel: null, dynamic: true, dynamicScope: { templates: ['/files/'] } }]);
+  assert.deepEqual(codes(dynamic, calls), ['warning route-call-without-decl-unverified GET /files/{}']);
+});
+
+test('suffix 매칭은 양방향에서 optional 끝 슬래시를 받고 strict는 받지 않는다', () => {
+  const optional = { trailingSlash: 'optional' };
+  const strict = { trailingSlash: 'strict' };
+  for (const [declared, called] of [['/api/orders', '/orders/'], ['/api/orders/', '/orders'], ['/api/{}/', '/api/{}'],
+    ['/api/orders/{}/', '/orders/7'], ['/api/orders/{}', '/orders/7/']] as const) {
+    const probe = client(call('GET', called, { pathAnchor: 'base' }));
+    assert.equal(outcome(server([decl('GET', declared, optional)]), probe), `matched:suffix:${declared}`, `${declared} ← ${called}`);
+    assert.equal(outcome(server([decl('GET', declared, strict)]), probe), 'missing', `${declared} ← ${called}`);
+  }
+  for (const [declared, called] of [['/orders', '/api/orders/'], ['/orders/', '/api/orders']] as const) {
+    const base = { pathAnchor: 'base' };
+    assert.equal(outcome(server([decl('GET', declared, { ...base, ...optional })]), client(call('GET', called))),
+      `matched:suffix:${declared}`);
+    assert.equal(outcome(server([decl('GET', declared, { ...base, ...strict })]), client(call('GET', called))), 'missing');
+  }
+});
+
+test('unresolved-route-prefix 한계가 없어도 base 앵커 decl이 받을 수 있는 호출은 error가 아니다', () => {
+  const base = { pathAnchor: 'base' };
+  const declared = server([decl('GET', '/Items', base), decl('GET', '/things/', base), decl('GET', '/api/users'),
+    decl('POST', '/users', base)]);
+  const calls = client(call('GET', '/api/items'), call('GET', '/api/things'), call('GET', '/api/orders'),
+    call('POST', '/api/users'), call('DELETE', '/api/users'));
+  assert.deepEqual(codes(declared, calls).filter((code) => code.includes('route-call') || code.includes('mismatch')), [
+    'warning route-call-without-decl-unverified GET /api/items',
+    // 어느 base decl로도 끝나지 않는 경로와 method는 여전히 증명된 error다.
+    'error route-call-without-decl GET /api/orders',
+    'warning route-call-without-decl-unverified GET /api/things',
+    'error route-method-mismatch DELETE /api/users',
+    'warning route-method-mismatch-unverified POST /api/users',
+  ]);
+  assert.deepEqual(codes(server([decl('GET', '/{}', base)]), client(call('GET', '/api/orders')))
+    .filter((code) => code.includes('route-call')), ['warning route-call-without-decl-unverified GET /api/orders']);
+  const report = surfaceDiff(server([decl('GET', '/api/items')]), server([decl('GET', '/Items', base)]), client(call('GET', '/api/items')));
+  assert.equal(report.summary.provenBrokenCalls, 0);
+});
+
+test('완전히 가려진 decl은 suffix 상한 자리를 쓰지 않는다', () => {
+  const strict = { trailingSlash: 'strict' };
+  const duplicates = Array.from({ length: 65 }, (_, index) => decl('GET', '/v1/orders', { ...strict, order: { group: 'r', index } }));
+  const probe = client(call('GET', '/orders', { pathAnchor: 'base' }));
+  assert.equal(outcome(server(duplicates, { dispatch: 'registration-order' }), probe), 'matched:suffix:/v1/orders');
+  const distinct = (count: number) => server(Array.from({ length: count }, (_, index) => decl('GET', `/v${index}/orders`)));
+  assert.match(outcome(distinct(64), probe), /^ambiguous:false:/u);
+  assert.match(outcome(distinct(65), probe), /^ambiguous:true:/u);
+});
+
+test('명시적 decl이 이기면 합성 접두사 decl은 suffix 대상이 아니고 사실 순서가 품질을 바꾸지 않는다', () => {
+  const symbol = { qualifiedName: 'Files.get', usr: 'files-get' };
+  const location = { path: 'src/files.ts', line: 1, column: 1 };
+  const facts = [decl('GET', '/api/files', { symbol, location }), decl('GET', '/api/files/{**}', { symbol, location }),
+    decl('GET', '/api/files', { symbol, location, catchAllPrefix: true })];
+  for (const declared of [facts, [...facts].reverse()]) {
+    assert.equal(outcome(server(declared), client(call('GET', '/api/files'))), 'matched:exact:/api/files');
+    assert.equal(outcome(server(declared), client(call('GET', '/files', { pathAnchor: 'base' }))), 'matched:suffix:/api/files');
+  }
+});
+
+test('일부만 같은 registration-order 문서는 체인을 섞지 않고 문서 순서가 결과를 바꾸지 않는다', () => {
+  const ordered = { dispatch: 'registration-order' };
+  const register = (channel: string, index: number) => ({ ...decl('GET', channel, { trailingSlash: 'strict', order: { group: 'r', index } }),
+    location: { path: 'src/urls.ts', line: index, column: 1 } });
+  const whole = server([register('/users/{}', 1), register('/users/me', 2)], ordered);
+  const partial = server([register('/users/me', 2)], ordered);
+  const probe = client(call('GET', '/users/me'));
+  const expected = [outcome(whole, partial, probe), codes(whole, partial, probe)];
+  assert.deepEqual([outcome(partial, whole, probe), codes(partial, whole, probe)], expected);
+  assert.equal(expected[0], 'ambiguous:false:/users/me,/users/{}');
+  // 같은 위치의 같은 등록을 두 문서가 신고한 것은 충돌이 아니다.
+  assert.ok(!expected[1]!.includes('warning route-decl-conflict GET /users/me'));
+  // 수집 시각만 다른 같은 문서는 한 체인이다.
+  const later = { ...whole, generatedAt: '2026-12-26T01:00:00Z' };
+  assert.equal(scopeOf(whole, later, probe).decls.length, 2);
+  assert.equal(outcome(whole, later, probe), 'matched:exact:/users/{}');
+});
+
+test('테스트 소스 decl은 OpenAPI 드리프트를 가리지 않고 http diff 표면에도 나오지 않는다', () => {
+  const spec = document('openapi', ['server'], [fact('route-contract', 'GET', '/only-test'), fact('route-contract', 'PUT', '/any')]);
+  const tested = { testSource: true };
+  const sources = { sourceSets: { tests: 'included' } };
+  const declared = server([decl('GET', '/only-test', tested), decl('ANY', '/any')], sources);
+  assert.deepEqual(codes(declared, spec), ['warning route-contract-without-decl GET /only-test']);
+  const report = surfaceDiff(server([decl('GET', '/a'), decl('GET', '/old', tested)], sources),
+    server([decl('GET', '/a'), decl('GET', '/new', tested)], sources), client(call('GET', '/a')));
+  assert.deepEqual(report.findings.filter(({ category }) => category === 'surface'), []);
+});
+
+test('한 위치에 선언이 아주 많아도 스택을 넘기지 않는다', () => {
+  const many = () => server(Array.from({ length: 90_000 }, () => decl('GET', '/x', { narrowed: true })));
+  assert.equal(scopeOf(many(), many(), client(call('GET', '/x'))).calls[0]!.decl!.status, 'matched');
+});

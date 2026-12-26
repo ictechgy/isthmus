@@ -13,6 +13,7 @@ import {
   contractRouteGapPrefixes,
   serverRouteGapPrefixes,
 } from '../join/route-limitation-scope.ts';
+import type { RouteMethod } from '../exchange/route-template.ts';
 import type { CheckIssue, CheckIssueCode } from './check-report.ts';
 
 /**
@@ -110,14 +111,14 @@ function hasGapPrefix(messages: readonly string[], prefixes: readonly string[]):
   return messages.some((message) => prefixes.some((prefix) => message.startsWith(prefix)));
 }
 
-/** 호출 하나에 서버 측 공백이 있는지다: 이 호출에 적용되는 서버 접두사 한계나 dynamic decl. */
+/** 호출 하나에 서버 측 공백이 있는지다: 이 호출에 적용되는 서버 접두사 한계·dynamic decl·base 앵커 decl. */
 function callServerGap(call: RouteCallResult): boolean {
-  return call.dynamicDeclGap || hasGapPrefix(call.serverLimitations, serverRouteGapPrefixes);
+  return call.dynamicDeclGap || call.baseDeclGap || hasGapPrefix(call.serverLimitations, serverRouteGapPrefixes);
 }
 
-/** 호출 하나에 계약 측 공백이 있는지다: 이 호출에 적용되는 계약 접두사 한계나 dynamic contract. */
+/** 호출 하나에 계약 측 공백이 있는지다: 이 호출에 적용되는 계약 접두사 한계·dynamic contract·base 앵커 contract. */
 function callContractGap(call: RouteCallResult): boolean {
-  return call.dynamicContractGap || hasGapPrefix(call.serverLimitations, contractRouteGapPrefixes);
+  return call.dynamicContractGap || call.baseContractGap || hasGapPrefix(call.serverLimitations, contractRouteGapPrefixes);
 }
 
 /** 선언 하나에 호출 측 공백이 있는지다: 이 선언에 적용되는 호출 측 접두사 한계나 scope 전체 공백. */
@@ -130,7 +131,7 @@ function declarationClientGap(gaps: ScopeGaps, fact: RouteDeclarationFact): bool
  *
  * error 전제: (b) root 앵커, (c) 이 호출에 적용되는 서버 공백 없음(스코프 있는 한계는 스코프가 호출과 겹칠
  * 때만, 스코프 없는 한계는 항상), (d) 이 호출에 적용되는 dynamic decl 없음(`dynamicScope`가 있으면 스코프가 호출과
- * 겹칠 때만, 없으면 항상), (e) 테스트 소스 아님. 마스킹된 호출과 동사가
+ * 겹칠 때만, 없으면 항상)과 알 수 없는 접두사 뒤에서 이 호출을 받을 수 있는 base 앵커 decl 없음, (e) 테스트 소스 아님. 마스킹된 호출과 동사가
  * 동적인 호출도 error 근거가 아니다. method 불일치는 모든 경로 후보가 증명 가능할 때만이다.
  */
 function addDeclOutcome(
@@ -255,9 +256,18 @@ function addConflicts(issues: Map<string, MutableIssue>, scope: RouteScope): voi
     else group.push(fact);
   }
   for (const group of groups.values()) {
-    if (group.length < 2) continue;
+    if (new Set(group.map(registrationIdentity)).size < 2) continue;
     mergeIssue(issues, declarationIssue(scope, group[0]!, 'route-decl-conflict'), group.map(({ endpoint }) => endpoint));
   }
+}
+
+/**
+ * 충돌을 셀 때 쓰는 등록 신원이다. 문서마다 자기 체인을 가지므로 같은 등록을 두 문서가 신고하면 decl은 둘로 남지만,
+ * 같은 위치·같은 순번의 등록은 하나로 센다.
+ */
+function registrationIdentity({ declaration, endpoint }: RouteDeclarationFact): string {
+  return JSON.stringify([endpoint, declaration.registration?.index ?? null, declaration.trailingSlash ?? null,
+    declaration.caseInsensitive]);
 }
 
 /**
@@ -278,23 +288,36 @@ function addShadows(issues: Map<string, MutableIssue>, scope: RouteScope): void 
 /**
  * 같은 scope의 decl과 contract를 비교한 드리프트 warning이다. root 앵커 정적 사실만
  * 템플릿 문자열과 method(decl `ANY`는 모든 method)로 비교한다. base 앵커는 접두사를 몰라
- * 비교하지 않는다.
+ * 비교하지 않는다. 테스트 소스 decl은 운영 구현이 아니고 catch-all 접두사 decl은 원본이 대표하므로 어느 방향에서도
+ * 근거로 쓰지 않는다. 템플릿별 method 집합으로 비교해 선언 수 × 계약 수만큼 돌지 않는다.
  */
 function addDrift(issues: Map<string, MutableIssue>, scope: RouteScope): void {
-  const rootDecls = scope.decls.filter(({ declaration }) => declaration.anchor === 'root');
+  const rootDecls = scope.decls.filter(({ declaration, testSource }) =>
+    declaration.anchor === 'root' && !declaration.catchAllPrefix && !testSource);
   const rootContracts = scope.contracts.filter(({ declaration }) => declaration.anchor === 'root');
-  const covers = (decl: RouteDeclarationFact, contract: RouteDeclarationFact): boolean =>
-    decl.declaration.template === contract.declaration.template &&
-    (decl.declaration.method === contract.declaration.method || decl.declaration.method === 'ANY');
+  const declared = methodsByTemplate(rootDecls);
+  const specified = methodsByTemplate(rootContracts);
   for (const contract of rootContracts) {
-    if (rootDecls.some((decl) => covers(decl, contract))) continue;
+    const methods = declared.get(contract.declaration.template);
+    if (methods?.has(contract.declaration.method) || methods?.has('ANY')) continue;
     mergeIssue(issues, declarationIssue(scope, contract, 'route-contract-without-decl'), [contract.endpoint]);
   }
   for (const decl of rootDecls) {
-    if (decl.declaration.catchAllPrefix || decl.testSource) continue;
-    if (rootContracts.some((contract) => covers(decl, contract))) continue;
+    const methods = specified.get(decl.declaration.template);
+    if (methods !== undefined && (decl.declaration.method === 'ANY' || methods.has(decl.declaration.method))) continue;
     mergeIssue(issues, declarationIssue(scope, decl, 'route-decl-without-contract'), [decl.endpoint]);
   }
+}
+
+/** 선언 측 사실의 method를 템플릿별로 모은다. */
+function methodsByTemplate(facts: readonly RouteDeclarationFact[]): Map<string, Set<RouteMethod>> {
+  const methods = new Map<string, Set<RouteMethod>>();
+  for (const { declaration } of facts) {
+    const group = methods.get(declaration.template);
+    if (group === undefined) methods.set(declaration.template, new Set([declaration.method]));
+    else group.add(declaration.method);
+  }
+  return methods;
 }
 
 /** 선언 측 진단의 신원이다. channel은 선언 템플릿, method는 선언 method다. */
@@ -317,7 +340,7 @@ function mergeIssue(
 ): void {
   const key = JSON.stringify([issue.code, issue.scope, issue.channel, issue.method ?? null]);
   const existing = issues.get(key) ?? { issue, evidence: [] };
-  existing.evidence.push(...evidence);
+  for (const endpoint of evidence) existing.evidence.push(endpoint);
   issues.set(key, existing);
 }
 

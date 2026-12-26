@@ -59,7 +59,9 @@ export function findRouteShadows(
   for (const candidate of candidates) {
     const group = candidate.declaration.registration?.group;
     if (group === undefined || candidate.declaration.registration?.index === undefined) continue;
-    groups.set(group, [...(groups.get(group) ?? []), candidate]);
+    const members = groups.get(group);
+    if (members === undefined) groups.set(group, [candidate]);
+    else members.push(candidate);
   }
   const shadows = new Map<number, RouteShadow>();
   for (const members of groups.values()) {
@@ -243,9 +245,9 @@ function walk(root: ShadowNode, segments: readonly RouteSegment[], budget: { rem
   const found: RouteDeclaration[] = [];
   const visit = (node: ShadowNode, position: number): void => {
     spend(budget);
-    if (position < segments.length) found.push(...node.catchAll);
+    if (position < segments.length) for (const entry of node.catchAll) found.push(entry);
     if (position === segments.length) {
-      found.push(...node.terminal);
+      for (const entry of node.terminal) found.push(entry);
       return;
     }
     const segment = segments[position]!;

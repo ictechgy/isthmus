@@ -11,6 +11,7 @@ import {
   type HttpSurfaceFact,
 } from '../exchange/http-surface.ts';
 import type { BridgeFact, BridgeFactsDocument, BridgeLimitationScope } from '../exchange/parse.ts';
+import { hasMixedTargets } from '../join/join.ts';
 import { isDeclarationDocument } from '../join/route-join.ts';
 
 /**
@@ -88,7 +89,7 @@ function validateExportInputs(documents: readonly BridgeFactsDocument[]): void {
       throw new HttpSurfaceExportError('surface export takes only http server documents (route-decl) and openapi documents; '
         + 'remove client-only, persistence, sql and bridge documents.');
     }
-    if (document.limitations.some((message) => message.startsWith('mixed-targets'))) {
+    if (hasMixedTargets(document)) {
       throw new HttpSurfaceExportError('surface export cannot publish a document with a mixed-targets limitation; split it by target.');
     }
   }

@@ -91,7 +91,7 @@ export function createNavigationTrace(navigation: NavigationFactsDocument, docum
     const preferred = uniqueByCanonicalJson([withoutTestSource(value.endpoint), withoutTestSource(endpoint)])[0]!;
     const testSource = value.endpoint.route?.testSource === true || endpoint.route?.testSource === true;
     value.endpoint = testSource ? { ...preferred, route: { ...preferred.route!, testSource: true } } : preferred;
-    value.routes.push(...routes);
+    for (const route of routes) value.routes.push(route);
   };
   for (const match of matches) for (const endpoint of match.uses) {
     if (endpoint.platform !== 'js' || endpoint.route?.kind !== 'route-call' || endpoint.symbol?.usr === undefined) continue;
