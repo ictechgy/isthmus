@@ -149,7 +149,8 @@
   take part in OpenAPI drift or in either side of `diff --http`, where their `service` still defines the scope of a surface comparison. In a workspace link
   a test-only service does not push out production declarations without a service, and a call is not a proven break when a head
   declaration that was left out because its service is unknown could receive it, or when the call itself names no service and the
-  server declares services outside `match.services` (new reason `after-service-ambiguous`). Other calls keep their errors even
+  server declares services outside `match.services` (new reason `after-service-ambiguous`). Left-out declarations are compared
+  one service at a time, so a route of one service does not hide a slash or case near miss of another. Other calls keep their errors even
   if the link reports `link-service-ambiguous`. A suffix match keeps a regex-constrained
   declaration that is more specific than the winner, and a declaration found through both trailing-slash forms
   counts once toward the limit.
@@ -173,7 +174,8 @@
   `TurboModuleRegistry`, `requireNativeModule` and the component APIs taken from it), a computed
   name built from a constant that is reassigned (also through an alias or a closure), a comma expression in a
   computed member, and a method that is overwritten in place (counted in `js-binding-scope:`), also when the overwrite goes through
-  another binding or alias of the same module (including a local alias of an import, also inside parentheses, a fallback or an assignment expression, and a namespace import), or happens in the
+  another binding or alias of the same module (including a local alias of an import, also inside parentheses, a fallback, an assignment expression, a generic type
+  assertion or a destructuring default, and a namespace import), or happens in the
   exporting file or a barrel on the import path; the module's other methods stay attributed. A rejected `require` affects only the
   bindings that hold its result (also through a destructuring default), not the same name in another function, and a nested
   `function require() {}` hides the loader only in its own scope. The document size limit counts the whole serialized

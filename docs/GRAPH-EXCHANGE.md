@@ -532,14 +532,14 @@ API 이름을 언급하는 템플릿 리터럴. 템플릿 보간(`${…}`) 안�
 API(전역 객체 등)와 스캔하지 않은 파일의 사용은 이 계수 밖이다.
 모듈 객체의 메서드를 제자리에서 바꾸면(`Cam.take = mock`, 구조 분해 대입 포함) 그 메서드의 호출은 네이티브 호출로 읽지
 않고 첫 수로 센다. 바꾼 메서드는 로컬 이름이 아니라 모듈 이름으로 합치므로, 같은 export를 가져온 다른 별칭의 호출도 빠지고
-바꾸지 않은 메서드의 호출은 남는다. import한 이름을 담은 지역 별칭(`const L = Cam; L.take = mock`)과 namespace import로 바꾼 것도 같다. 별칭은 식이 낼 수 있는 값(괄호 안, `??`·`||`·삼항의 갈래, 대입식의 오른쪽)을 따라가며, `const L = K = {}`의 L은 K의 옛 값이 아니라 `{}`다. import한 이름은 그 모듈을 export한 파일과 거쳐 온 배럴이 바꾼 메서드도 반영한다. import
+바꾸지 않은 메서드의 호출은 남는다. import한 이름을 담은 지역 별칭(`const L = Cam; L.take = mock`)과 namespace import로 바꾼 것도 같다. 별칭은 식이 낼 수 있는 값(괄호 안, `??`·`||`·삼항의 갈래, 쉼표식의 마지막 식, 대입식의 오른쪽, 구조 분해 기본값)을 따라가고 `as`·`satisfies` 타입은 지나며, `const L = K = {}`의 L은 K의 옛 값이 아니라 `{}`다. import한 이름은 그 모듈을 export한 파일과 거쳐 온 배럴이 바꾼 메서드도 반영한다. import
 사슬 밖의 파일이 바꾼 것은 반영하지 않는다 — 테스트가 심은 대역이 앱의 호출을 지우지 않게 하기 위해서다. 레지스트리의 항목을 바꾸면 거기서 꺼낸 모듈도 같다. 조회 API 객체 자체의 덮어쓰기
 (`TurboModuleRegistry.get = mock`)는 추적하지 않는다. 계산된 이름(`M[NAME]`)의 상수는 파일 어디서든, 별칭이나 클로저를
 거쳐서든 다시 대입되면 정적 이름이 아니고, 쉼표식(`M['a', b]`)도 이름을 확정하지 않는다.
 파일이 `require`를 import하거나 선언 없이 대입하면(`require = mock`) 그 파일의 `require()` 결과는 react-native·Expo 모듈로 읽지
 않는다. 매개변수나 지역 선언이 가린 범위의 `require`도 같다. 그런 결과에서 꺼낸 API(`TurboModuleRegistry` 등)는 괄호·대괄호
 접근·별칭·나중 대입·구조 분해 기본값을 거쳐도 읽지 않되, 그 바인딩이 덮는 범위에만 적용한다 — 다른 함수의 같은 이름은 그대로 읽는다.
-함수 안의 `function require() {}` 선언도 그 함수(함수식이면 자기 본문)만 가린다.
+함수 안의 `function require() {}` 선언도 그 함수(함수식이면 자기 본문)만 가린다. `return` 뒤에서 줄이 바뀌면(주석 안의 줄바꿈 포함) 문장이 끝나므로 함수식이 아니라 선언이다.
 하위의 빌드·숨김 디렉터리나 심볼릭 링크(이름과 무관하게 대상을 확인하지 못한 링크 포함)를 읽지 않았으면 그 수를 `skipped-js-sources:`로 신고한다(`--events` 문서도 같다).
 읽지 않은 파일은 어떤 호출이든 담을 수 있으므로 소비자는 react-native target의 `handler-without-invocation`·
 `module-export-without-import`·`component-export-without-require`·`event-emit-without-listen`을 `-unverified`로 낸다.
