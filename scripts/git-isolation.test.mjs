@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
-  CONFIG_NAMES_QUERY, filterDriverNames, GitIsolationError, isolatedGitArguments, lazyFetchArguments,
+  CONFIG_NAMES_QUERY, filterDriverNames, GitIsolationError, isolatedGitArguments, isolatedGitEnvironment, lazyFetchArguments, producerEnvironment, withoutRepositorySteering,
 } from './git-isolation.mjs';
+import { runChild } from './run-child.mjs';
 
 /** `git config -z --name-only --list` 출력 모양(키마다 NUL로 끝난다)이다. */
 const listing = (...keys) => keys.map((key) => `${key}\0`).join('');
-const common = ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false'];
+const common = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'log.showSignature=false'];
 
 test('설정 키 목록에서 명령을 가진 filter 드라이버 이름을 점·대소문자·빈 이름 그대로 모은다', () => {
   assert.deepEqual(CONFIG_NAMES_QUERY, ['config', '-z', '--name-only', '--list']);
@@ -56,4 +60,38 @@ test('promisor remote를 만드는 설정 키가 있을 때만 lazy fetch를 끄
     'remote.my.mirror.promisor', 'remote..promisor', 'remote.promisor', 'remote.partialclonefilter', 'remote.�.promisor']) {
     assert.deepEqual(lazyFetchArguments(listing('core.bare', key)), ['--no-lazy-fetch'], key);
   }
+});
+
+/** 저장소·index·객체·설정 위치를 바꾸는 변수들이다. */
+const STEERING = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_PREFIX', 'GIT_SUPER_PREFIX', 'GIT_CEILING_DIRECTORIES', 'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+  'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_SHALLOW_FILE',
+  'GIT_GRAFT_FILE', 'GIT_REPLACE_REF_BASE', 'GIT_QUARANTINE_PATH', 'GIT_EXTERNAL_DIFF', 'GIT_ATTR_SOURCE',
+  'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0'];
+
+test('상속한 저장소 지정 GIT_* 변수·러너 파일 명령·토큰을 자식 환경에서 뺀다', () => {
+  const runner = ['GITHUB_ENV', 'GITHUB_PATH', 'GITHUB_OUTPUT', 'GITHUB_STATE', 'GITHUB_STEP_SUMMARY'];
+  const tokens = ['GH_TOKEN', 'GITHUB_TOKEN', 'NPM_TOKEN', 'NODE_AUTH_TOKEN'];
+  const parent = Object.fromEntries([...STEERING, ...runner, ...tokens, 'GIT_SSH_COMMAND', 'PATH', 'GITHUB_SHA'].map((name) => [name, 'x']));
+  assert.deepEqual(producerEnvironment(parent), { GIT_SSH_COMMAND: 'x', PATH: 'x', GITHUB_SHA: 'x' });
+  assert.deepEqual(Object.keys(producerEnvironment(parent, { credentials: true })).sort(),
+    ['GH_TOKEN', 'GITHUB_SHA', 'GITHUB_TOKEN', 'GIT_SSH_COMMAND', 'NODE_AUTH_TOKEN', 'NPM_TOKEN', 'PATH']);
+  assert.ok(STEERING.every((name) => !(name in withoutRepositorySteering(parent))));
+  assert.deepEqual(isolatedGitEnvironment(parent), { PATH: 'x', GITHUB_SHA: 'x', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '',
+    GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' });
+});
+
+test('부모의 GIT_DIR·GIT_WORK_TREE가 있어도 -C로 지정한 저장소를 읽는다', (t) => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'isthmus-git-environment-')));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const [target, parent] = ['target', 'parent'].map((name) => join(base, name));
+  for (const directory of [target, parent]) assert.equal(runChild('git', ['init', '--quiet', '--template=', directory]).status, 0);
+  const polluted = { ...process.env, GIT_DIR: join(parent, '.git'), GIT_WORK_TREE: parent };
+  const top = (env) => runChild('git', ['-C', target, 'rev-parse', '--show-toplevel'], { env }).stdout.trim();
+  assert.equal(top(polluted), parent, 'The fixture reproduces the inherited repository.');
+  assert.equal(top(isolatedGitEnvironment(polluted)), target);
+  // env를 주지 않은 runChild도 부모 프로세스의 저장소 지정을 물려주지 않는다.
+  process.env.GIT_DIR = polluted.GIT_DIR;
+  t.after(() => { delete process.env.GIT_DIR; });
+  assert.equal(top(undefined), target);
 });

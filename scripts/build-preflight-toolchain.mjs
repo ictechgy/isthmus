@@ -3,6 +3,7 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } fro
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withoutRepositorySteering } from './git-isolation.mjs';
 import { runChild } from './run-child.mjs';
 
 const names = ['isthmus', 'cartograph', 'dartograph', 'kartograph'];
@@ -46,7 +47,7 @@ export async function buildToolchain(input, base = process.cwd(), onStep = () =>
   const steps = [];
   const started = performance.now();
   let created = false;
-  const environment = { ...process.env, CI: 'true', FLUTTER_SUPPRESS_ANALYTICS: 'true',
+  const environment = { ...withoutRepositorySteering(process.env), CI: 'true', FLUTTER_SUPPRESS_ANALYTICS: 'true',
     GIT_TERMINAL_PROMPT: '0', LLVM_PROFILE_FILE: join(evidence, 'profile-%p.profraw') };
   async function command(label, executable, args, cwd = destination, timeout = 600_000) {
     onStep(label);

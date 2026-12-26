@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
-  changedRouteSelection, childEnvironment, CiStepError, describeExit, classifyContextDocuments, isDeclarationSide, isHttpDiffDocument,
+  captureBothSides, changedRouteSelection, childEnvironment, CiStepError, describeExit, classifyContextDocuments, isDeclarationSide, isHttpDiffDocument,
   logUntrusted, MAX_TRACE_ROUTES, OUTPUT_ROOT_NAME, parseInputs, requireNodeVersion, resolveBaseSha, retargetTraceContext,
   rewriteCaptureConfig, runCiHttpImpact, workspaceManifestFromContext, writeActionOutputs,
 } from './ci-http-impact.mjs';
@@ -82,6 +82,103 @@ test('capture 모드: base·head를 같은 checkout에서 수집해 깨짐·trac
   assert.deepEqual(traceContext.selection, { routes: [{ method: 'GET', template: '/api/users/{}', scope: 'default' }] });
   assert.equal(git(demo.path, ['rev-parse', 'HEAD']), demo.head, '원래 commit으로 되돌린다');
   assert.equal(git(demo.path, ['symbolic-ref', '--short', 'HEAD']), 'main', 'detached HEAD가 아니라 원래 브랜치로 되돌린다');
+}));
+
+/** 생산자 자리에 시점별 대역을 끼워 두 시점 수집만 돌린다. 반환값은 git 호출 기록이다. */
+function captureWith(directory, demo, producer, env = process.env) {
+  const gitCalls = [];
+  const outputDir = join(directory, 'out');
+  mkdirSync(outputDir);
+  const execute = (command, args, options) => {
+    if (command === 'git') { gitCalls.push({ args, options }); return runChild(command, args, options); }
+    const status = producer(args[1].endsWith('capture-config.base.json') ? 'base' : 'head', options) ?? 0;
+    return { status, stdout: '', stderr: status === 0 ? '' : 'producer failed\n' };
+  };
+  captureBothSides({ repositoryPath: demo.path, headSha: demo.head, baseSha: demo.base, outputDir,
+    captureConfig: '.isthmus/capture.json' }, { capture: '/unused' }, { execute, env });
+  return gitCalls;
+}
+
+test('capture 모드: base 생산자의 새 파일·추적 파일 수정·git 설정·hook은 head 수집에 남지 않는다', () => withTemporaryDirectory((directory) => {
+  const demo = makeDemoRepository(join(directory, 'repo'));
+  const tracked = join(demo.path, 'facts/db.sql.json');
+  const original = readFileSync(tracked, 'utf8');
+  const configPath = join(demo.path, '.git/config');
+  const originalConfig = readFileSync(configPath, 'utf8');
+  mkdirSync(join(demo.path, 'node_modules'));
+  writeFileSync(join(demo.path, 'node_modules/kept.js'), 'kept');
+  const marker = join(directory, 'hook-ran');
+  const seen = {};
+  const hook = `#!/bin/sh\n: > ${marker}\n`;
+  process.env.GITHUB_ENV = '/runner/env';
+  let calls;
+  try {
+    calls = captureWith(directory, demo, (side) => {
+      if (side === 'base') {
+        mkdirSync(join(demo.path, 'build/deep'), { recursive: true });
+        writeFileSync(join(demo.path, 'build/deep/leftover.json'), '{}');
+        writeFileSync(join(demo.path, 'node_modules/generated.js'), 'generated');
+        writeFileSync(tracked, '{"modified":true}\n');
+        rmSync(join(demo.path, 'facts/android.http.json'));
+        mkdirSync(join(demo.path, '.git/hooks'), { recursive: true });
+        for (const name of ['post-checkout', 'post-index-change']) {
+          writeFileSync(join(demo.path, '.git/hooks', name), hook);
+          chmodSync(join(demo.path, '.git/hooks', name), 0o755);
+        }
+        const filter = join(directory, 'filter');
+        writeFileSync(filter, `${hook}cat\n`);
+        chmodSync(filter, 0o755);
+        writeFileSync(configPath, `${originalConfig}[core]\n\tfsmonitor = ${filter}\n[filter "x"]\n\tsmudge = ${filter}\n`);
+        mkdirSync(join(demo.path, '.git/info'), { recursive: true });
+        writeFileSync(join(demo.path, '.git/info/attributes'), '* filter=x\n');
+      } else {
+        Object.assign(seen, { build: existsSync(join(demo.path, 'build')), generated: existsSync(join(demo.path, 'node_modules/generated.js')),
+          kept: readFileSync(join(demo.path, 'node_modules/kept.js'), 'utf8'), tracked: readFileSync(tracked, 'utf8'),
+          deleted: existsSync(join(demo.path, 'facts/android.http.json')), config: readFileSync(configPath, 'utf8') });
+      }
+    });
+  } finally { delete process.env.GITHUB_ENV; }
+  assert.deepEqual(seen, { build: false, generated: false, kept: 'kept', tracked: original, deleted: true, config: originalConfig });
+  assert.equal(existsSync(marker), false, '생산자가 심은 hook·fsmonitor·filter를 실행하지 않는다');
+  assert.equal(git(demo.path, ['rev-parse', 'HEAD']), demo.head);
+  for (const { args, options } of calls) {
+    assert.ok(args.includes('core.hooksPath=/dev/null') && args.includes('core.fsmonitor=false'), args.join(' '));
+    assert.equal(options.env.GITHUB_ENV, undefined);
+    assert.equal(options.env.GIT_CONFIG_GLOBAL, '/dev/null');
+    assert.equal(options.env.GIT_CONFIG_NOSYSTEM, '1');
+    assert.equal(options.env.GIT_ALLOW_PROTOCOL, '');
+  }
+}));
+
+test('capture 모드: 수집 전부터 있던 추적하지 않는 파일을 base 생산자가 바꾸면 head를 수집하지 않고 실패한다', () => withTemporaryDirectory((directory) => {
+  const demo = makeDemoRepository(join(directory, 'repo'));
+  mkdirSync(join(demo.path, 'build'));
+  writeFileSync(join(demo.path, 'build/cache.json'), 'before');
+  const sides = [];
+  assert.throws(() => captureWith(directory, demo, (side) => {
+    sides.push(side);
+    writeFileSync(join(demo.path, 'build/cache.json'), 'base output');
+  }), (error) => error instanceof CiStepError && error.step === 'checkout' && /changed 1 untracked or ignored file/u.test(error.message));
+  assert.deepEqual(sides, ['base']);
+  assert.equal(git(demo.path, ['rev-parse', 'HEAD']), demo.head, '실패해도 원래 commit으로 되돌린다');
+}));
+
+test('capture 모드: 없는 commit은 격리한 채 https·ssh만 허용해 origin에서 가져온다', () => withTemporaryDirectory((directory) => {
+  const calls = [];
+  const execute = (command, args, options) => {
+    calls.push({ args, options });
+    if (args.includes('status')) return { status: 0, stdout: '' };
+    return { status: 1, stdout: '' };
+  };
+  process.env.GH_TOKEN = 'secret';
+  try {
+    assert.throws(() => captureBothSides({ repositoryPath: directory, headSha: SHA_A, outputDir: directory, captureConfig: 'c' },
+      { capture: '/unused' }, { execute }), /head commit is not available/u);
+  } finally { delete process.env.GH_TOKEN; }
+  const fetch = calls.at(-1);
+  assert.ok(fetch.args.includes('fetch') && fetch.args.includes('core.hooksPath=/dev/null'));
+  assert.equal(fetch.options.env.GIT_ALLOW_PROTOCOL, 'https:ssh');
+  assert.equal(fetch.options.env.GH_TOKEN, undefined);
 }));
 
 test('예상하지 못한 예외도 meta·댓글·출력을 남긴다', () => withTemporaryDirectory((directory) => {
@@ -505,8 +602,11 @@ test('resolveBaseSha: 입력 SHA, PR 병합 commit의 첫째 부모, 이벤트 b
 
 test('자식 환경에서 워크플로 파일 명령 경로·토큰을 뺀다', () => {
   const env = childEnvironment({ PATH: '/bin', GITHUB_ENV: 'x', GITHUB_OUTPUT: 'x', GITHUB_PATH: 'x', GITHUB_STEP_SUMMARY: 'x',
+    GITHUB_STATE: 'x', GH_TOKEN: 't', NPM_TOKEN: 't', NODE_AUTH_TOKEN: 't', GIT_DIR: '/other/.git', GIT_CONFIG_KEY_0: 'k',
     GITHUB_TOKEN: 't', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 't', ACTIONS_RUNTIME_TOKEN: 't', ISTHMUS_CI_GITHUB_TOKEN: 't', GITHUB_SHA: 's' });
   assert.deepEqual(env, { PATH: '/bin', GITHUB_SHA: 's' });
+  // 고정 버전 설치는 PR 코드를 실행하지 않으므로 레지스트리 인증만 남긴다.
+  assert.deepEqual(childEnvironment({ NODE_AUTH_TOKEN: 't', GH_TOKEN: 't', GITHUB_ENV: 'x' }, { credentials: true }), { NODE_AUTH_TOKEN: 't' });
 });
 
 test('신뢰하지 않는 로그는 stop-commands로 감싸고, 출력 값의 줄바꿈은 쓰지 않는다', () => withTemporaryDirectory((directory) => {

@@ -32,6 +32,8 @@ export const DEFAULT_COMMENT_AUTHOR = 'github-actions[bot]';
 const MAX_COMMENT_PAGES = 50;
 /** GitHub REST API 버전 머리글이다. */
 const API_VERSION = '2022-11-28';
+/** 요청 하나의 시간 제한(ms)이다. 응답 본문을 읽는 시간도 포함한다. */
+const REQUEST_TIMEOUT_MS = 30_000;
 
 /** 게시 오류다. 토큰·응답 본문은 싣지 않는다. */
 export class PostCommentError extends Error {
@@ -57,10 +59,25 @@ function validateApiUrl(apiUrl) {
   return apiUrl.replace(/\/+$/u, '');
 }
 
-/** GitHub REST 요청 하나다. 실패하면 상태 코드만 싣는다. */
+/**
+ * GitHub REST 요청 하나다. 실패하면 상태 코드만 싣는다. 시간 제한을 넘거나 연결하지 못하면 다시 보내지 않고 오류로 끝낸다 —
+ * POST가 이미 처리됐을 수 있어 재시도하면 댓글이 둘이 된다.
+ */
 async function request(context, method, path, body) {
+  try { return await sendRequest(context, method, path, body); }
+  catch (error) {
+    if (error instanceof PostCommentError) throw error;
+    const reason = error?.name === 'TimeoutError' || error?.name === 'AbortError'
+      ? `timed out after ${REQUEST_TIMEOUT_MS / 1000}s` : 'could not be completed';
+    throw new PostCommentError(`The GitHub API ${method} request ${reason}.`);
+  }
+}
+
+/** 시간 제한을 걸어 요청을 보내고 본문까지 읽는다. */
+async function sendRequest(context, method, path, body) {
+  const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const response = await context.fetchImpl(`${context.apiUrl}${path}`, {
-    method,
+    method, signal,
     headers: {
       authorization: `Bearer ${context.token}`, accept: 'application/vnd.github+json',
       'x-github-api-version': API_VERSION, 'user-agent': 'isthmus-ci', ...(body === undefined ? {} : { 'content-type': 'application/json' }),
@@ -70,7 +87,10 @@ async function request(context, method, path, body) {
   if (!response.ok) return { ok: false, status: response.status };
   // 본문이 JSON이 아니어도(프록시·빈 응답) 성공 상태는 그대로 쓰고 값만 비운다.
   try { return { ok: true, status: response.status, json: await response.json() }; }
-  catch { return { ok: true, status: response.status, json: undefined }; }
+  catch (error) {
+    if (signal.aborted) throw error;
+    return { ok: true, status: response.status, json: undefined };
+  }
 }
 
 /**

@@ -155,3 +155,20 @@ test('results 디렉터리를 다시 렌더링하고, artifact의 PR 번호는 �
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('요청마다 시간 제한 신호를 주고, 시간 초과·연결 실패는 토큰 없는 게시 오류로 한 번만 끝낸다', async () => {
+  const github = fakeGitHub();
+  const signals = [];
+  await upsertStickyComment(call({ fetchImpl: (url, init) => { signals.push(init.signal); return github.fetchImpl(url, init); } }));
+  assert.ok(signals.length > 0 && signals.every((signal) => signal instanceof AbortSignal));
+  for (const [error, pattern] of [[new DOMException('secret-token', 'TimeoutError'), /POST request timed out after 30s/u],
+    [new TypeError('fetch failed secret-token'), /POST request could not be completed/u]]) {
+    let posts = 0;
+    await assert.rejects(upsertStickyComment(call({ fetchImpl: async (url, init) => {
+      if (init.method !== 'POST') return github.fetchImpl(url, init);
+      posts += 1;
+      throw error;
+    } })), (failure) => failure instanceof PostCommentError && pattern.test(failure.message) && !failure.message.includes('secret'));
+    assert.equal(posts, 1);
+  }
+});

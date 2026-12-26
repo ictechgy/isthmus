@@ -1,4 +1,4 @@
-import { isAbsolute, relative, resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 import { isJsonObject, isProjectRelativePath, isSafeNonEmptyString } from './parse.ts';
 
@@ -88,13 +88,16 @@ export function validateCaptureConfig(config: unknown, project: string): void {
     for (const input of [...(config.inputs as string[]), ...(config.toolInputs as string[]),
       ...(config.kartographSnapshot === undefined ? [] : [config.kartographSnapshot as string])]) {
       const part = relative(resolve(project, input), target);
-      if (part === '' || (!part.startsWith('..') && !isAbsolute(part))) {
+      if (part === '' || (part.split(sep)[0] !== '..' && !isAbsolute(part))) {
         fail('Keep output and cache outside fingerprint input trees.');
       }
     }
   }
-  if (resolve(project, config.output as string) === resolve(project, config.cache as string)) {
-    fail('Output and cache paths must differ.');
+  // 대소문자를 가리지 않는 파일시스템에서도 같은 파일이 되지 않게 소문자로 비교한다.
+  const outputs = [config.output as string, `${config.output as string}.sources.json`, config.cache as string]
+    .map((path) => resolve(project, path).normalize('NFC').toLowerCase());
+  if (new Set(outputs).size !== outputs.length) {
+    fail('Output, its .sources.json evidence and cache paths must differ.');
   }
 }
 
