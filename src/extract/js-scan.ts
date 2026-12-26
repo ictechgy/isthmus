@@ -1037,7 +1037,10 @@ function readMemberSuffix(context: ScanContext, from: number): { readonly member
       end++;
       continue;
     }
-    const open = next === '?.' ? end + 2 : end + 1;
+    let open = next === '?.' ? end + 2 : end + 1;
+    // 호출의 타입 인수(`make<A, B>(x)`)다. 그 안의 `,`는 값을 나누지 않는다.
+    const typeClose = tokens[open]?.text === '<' ? skipTypeArguments(tokens, open, true) : undefined;
+    if (typeClose !== undefined && tokens[typeClose + 1]?.text === '(') open = typeClose + 1;
     const text = tokens[open]?.text;
     const close = text === '[' ? findMatching(tokens, open, '[', ']') : text === '(' ? findMatching(tokens, open, '(', ')') : undefined;
     if (close === undefined) return { members, end };
@@ -1067,15 +1070,102 @@ const valueSeparators = new Set(['=', '||=', '&&=', '??=', '||', '&&', '??', '?'
 const valueTerminators = new Set([',', ';', ')', ']', '}']);
 
 /** 위치 `from`부터 깊이 0의 값 구분 연산자나 식의 끝까지 건너뛴다. */
-function skipToValueSeparator(tokens: readonly JsToken[], start: number, from: number, limit = tokens.length): number {
+function skipToValueSeparator(tokens: readonly JsToken[], start: number, from: number): number {
   let at = from;
-  for (; at < limit; at++) {
+  for (; at < tokens.length; at++) {
     const { text } = tokens[at]!;
+    if (at > start && isAssertionKeyword(tokens, at)) {
+      at = assertionEnd(tokens, at + 1) - 1;
+      continue;
+    }
+    if (text === '<') {
+      const typeClose = skipTypeArguments(tokens, at, true);
+      if (typeClose !== undefined && tokens[typeClose + 1]?.text === '(') {
+        at = typeClose;
+        continue;
+      }
+    }
     if (valueSeparators.has(text) || valueTerminators.has(text) || text === '=>' || endsByLineBreak(tokens, start - 2, at, 0)) break;
     const pair = bracketPairs.get(text);
     if (pair !== undefined) at = findMatching(tokens, at, text, pair) ?? tokens.length;
   }
-  return Math.min(at, limit);
+  return Math.min(at, tokens.length);
+}
+
+/** 타입 뒤에 오면 단언이 끝나고 값 연산이 이어지는 토큰이다. 타입 안에서는 타입의 시작이나 접두사 자리에만 온다. */
+const assertionOperators = new Set([
+  '==', '===', '!=', '!==', '<=', '>', '>=', '+', '-', '*', '/', '%', '**', '<<', '>>', '>>>', '^', 'instanceof', 'in', '(',
+]);
+
+/**
+ * `as`·`satisfies` 뒤 타입(시작 위치 `from`)의 다음 위치다. 타입 인수 `<…>`와 괄호 안의 `,`·`=>`·`?`는 타입의 일부다.
+ * 조건 타입(`A extends B ? C : D`)의 `?`·`:`도 지난다.
+ */
+function assertionEnd(tokens: readonly JsToken[], from: number): number {
+  let angles = 0;
+  let conditions = 0;
+  let branches = 0;
+  for (let at = from; at < tokens.length; at++) {
+    const { text } = tokens[at]!;
+    if (text === ';' || text === ')' || text === ']' || text === '}') return at;
+    if (angles === 0) {
+      if (text === '?' && conditions > 0) {
+        conditions--;
+        branches++;
+        continue;
+      }
+      if (text === ':' && branches > 0) {
+        branches--;
+        continue;
+      }
+      if (text === ',' || valueSeparators.has(text) || (at > from && endsTypeByLineBreak(tokens, at))) return at;
+      const previous = tokens[at - 1];
+      if (at > from && assertionOperators.has(text) && (isOperandEnd(previous) || ['>', '}', 'void', 'const'].includes(previous!.text)) &&
+        !(text === '(' && previous!.text === 'import')) return at;
+      if (text === 'extends') conditions++;
+    }
+    if (text === '<') angles++;
+    else if (text === '>' || text === '>>' || text === '>>>') angles = Math.max(0, angles - text.length);
+    const pair = bracketPairs.get(text);
+    if (pair !== undefined) at = findMatching(tokens, at, text, pair) ?? tokens.length;
+  }
+  return tokens.length;
+}
+
+/** 화살표 함수 본문(`=>` 다음 위치 `from`)의 다음 위치다. 식 본문은 그 안의 삼항까지 지난다. */
+function arrowBodyEnd(tokens: readonly JsToken[], from: number): number {
+  if (tokens[from]?.text === '{') return (findMatching(tokens, from, '{', '}') ?? tokens.length) + 1;
+  let ternaries = 0;
+  let at = from;
+  for (; at < tokens.length; at++) {
+    const { text } = tokens[at]!;
+    if (valueTerminators.has(text) || (text === ':' && ternaries === 0) || endsByLineBreak(tokens, from - 2, at, 0)) break;
+    if (text === '?') ternaries++;
+    else if (text === ':') ternaries--;
+    else if (isAssertionKeyword(tokens, at)) at = assertionEnd(tokens, at + 1) - 1;
+    const pair = bracketPairs.get(text);
+    if (pair !== undefined) at = findMatching(tokens, at, text, pair) ?? tokens.length;
+  }
+  return Math.min(at, tokens.length);
+}
+
+/** 위치 `at`이 앞 값에 붙은 `as`·`satisfies` 단언인지 본다. */
+function isAssertionKeyword(tokens: readonly JsToken[], at: number): boolean {
+  const before = tokens[at - 1];
+  return ['as', 'satisfies'].includes(tokens[at]?.text ?? '') && (isOperandEnd(before) || ['}', '!'].includes(before?.text ?? ''));
+}
+
+/**
+ * 괄호로 끝난 매개변수 목록 뒤 `:`(위치 `colon`)가 화살표 함수의 반환 타입이면 그 `=>` 위치다. 삼항의 갈래에서는 화살표 뒤에
+ * 삼항의 `:`가 또 있을 때만 그렇게 읽는다(TypeScript와 같은 규칙).
+ */
+function returnTypedArrow(tokens: readonly JsToken[], colon: number, ternary: boolean): number | undefined {
+  if (tokens[colon]?.text !== ':' || tokens[colon - 1]?.text !== ')') return undefined;
+  const open = openingOf(tokens, colon - 1);
+  if (open === undefined || isOperandEnd(tokens[open - 1])) return undefined;
+  const arrow = returnTypeEnd(tokens, colon + 1);
+  if (arrow === undefined || tokens[arrow]?.text !== '=>') return undefined;
+  return !ternary || tokens[arrowBodyEnd(tokens, arrow + 1)]?.text === ':' ? arrow : undefined;
 }
 
 /**
@@ -1097,6 +1187,7 @@ function readValuePaths(context: ScanContext, start: number,
     const tail = found.length === 0 && pending.length === 0 && !composite && item.result && item.leading &&
       item.members?.length === 0 && !(item.grouped && commaGroups(tokens).has(item.at - 1));
     let testStart = 0;
+    let commaStart = 0;
     let ternaries = 0;
     let leading = item.leading;
     for (let cursor = item.at; cursor < tokens.length;) {
@@ -1118,14 +1209,13 @@ function readValuePaths(context: ScanContext, start: number,
         end = suffix.end;
         operand = { at: cursor, group: false, members: suffix.members, result: true, leading };
         if (suffix.members === undefined) composite = true;
+      } else {
+        // 함수·클래스 식의 반환 타입 `:`를 삼항의 `:`로 읽지 않게 본문 끝까지 지난다.
+        const keyword = tokens[cursor]?.text === 'async' ? cursor + 1 : cursor;
+        if (['function', 'class'].includes(tokens[keyword]?.text ?? '')) end = functionBodyEnd(tokens, keyword) ?? end;
       }
-      if (operand !== undefined && ['as', 'satisfies'].includes(tokens[end + 1]?.text ?? '')) {
-        // 단언의 타입은 값을 바꾸지 않는다. 함수 타입의 `=>`는 식의 화살표가 아니다.
-        const stop = skipTypeAnnotation(tokens, end + 2);
-        let at = skipToValueSeparator(tokens, end + 2, end + 2, stop);
-        while (tokens[at]?.text === '=>' && at < stop) at = skipToValueSeparator(tokens, end + 2, at + 1, stop);
-        end = at - 1;
-      }
+      // 단언의 타입은 값을 바꾸지 않는다.
+      while (operand !== undefined && ['as', 'satisfies'].includes(tokens[end + 1]?.text ?? '')) end = assertionEnd(tokens, end + 2) - 1;
       let next = tokens[end + 1];
       let ended = next === undefined || (operand !== undefined && next.line !== tokens[end]!.line && !expressionContinuations.has(next.text));
       if (!ended && !valueSeparators.has(next!.text) && !valueTerminators.has(next!.text)) {
@@ -1134,9 +1224,17 @@ function readValuePaths(context: ScanContext, start: number,
         if (operand !== undefined) operand.result = false;
         const at = skipToValueSeparator(tokens, cursor, end + 1);
         next = tokens[at];
-        // 화살표 함수의 값은 함수다. 머리와 본문의 이름은 이 식의 값이 아니다.
-        if (next?.text === '=>') break;
         ended = next === undefined || (!valueSeparators.has(next.text) && !valueTerminators.has(next.text));
+        end = at - 1;
+      }
+      const arrow = next?.text === '=>' ? end + 1 : returnTypedArrow(tokens, end + 1, ternaries > 0);
+      if (arrow !== undefined) {
+        // 화살표 함수의 값은 함수다. 머리와 본문의 이름은 이 식의 값이 아니고, 본문 뒤의 삼항 갈래는 이어서 읽는다.
+        composite = true;
+        operand = undefined;
+        const at = arrowBodyEnd(tokens, arrow + 1);
+        next = tokens[at];
+        ended = next === undefined || (next.text !== ':' && !valueTerminators.has(next.text));
         end = at - 1;
       }
       const separator = ended ? undefined : next!.text;
@@ -1164,7 +1262,8 @@ function readValuePaths(context: ScanContext, start: number,
         ternaries--;
       } else if (separator === ',' && item.grouped) {
         // 쉼표식의 값은 마지막 식이다.
-        for (const dropped of operands) dropped.result = false;
+        for (const dropped of operands.slice(commaStart)) dropped.result = false;
+        commaStart = operands.length;
         testStart = operands.length;
       } else if (valueTerminators.has(separator)) {
         break;
@@ -1179,6 +1278,12 @@ function readValuePaths(context: ScanContext, start: number,
   }
   const whole = found.length === 1 && !composite;
   return found.map(({ base, members, result, leading }) => ({ base, result, partial: leading && !whole, ...(members === undefined ? {} : { members }) }));
+}
+
+/** 별칭이 가리킬 수 있는 원천이다. */
+interface AliasSource {
+  readonly base: number;
+  readonly members: readonly string[];
 }
 
 /** 바인딩 하나에 들어온 값이다: 식의 시작 위치와, 구조 분해로 꺼냈으면 그 속성이다(정하지 못했으면 null). */
@@ -1206,6 +1311,7 @@ class ValueFlows {
   readonly #tables = new Map<string, ScopedBindingTable>();
   readonly #flows = new Map<string, ReadonlyMap<string, readonly ValueFlow[]>>();
   readonly #paths = new Map<number, readonly ValuePath[]>();
+  readonly #sources = new Map<string, readonly AliasSource[]>();
   readonly #patterns = new Map<number, ReadonlyMap<number, string | null>>();
 
   constructor(context: ScanContext) {
@@ -1257,6 +1363,27 @@ class ValueFlows {
     });
     for (const start of starts) this.#paths.set(start, paths);
     return paths;
+  }
+
+  /** 바인딩이 가리킬 수 있는 원천 중 속성 경로로 적을 수 있는 것이다. 식이 버리는 값은 빼고, 같은 바인딩의 같은 경로는 한 번만 담는다. */
+  aliasSources(name: string, key: string): readonly AliasSource[] {
+    const node = bindingNode(name, key);
+    const known = this.#sources.get(node);
+    if (known !== undefined) return known;
+    const sources = new Map<string, AliasSource>();
+    for (const { expression, property } of this.of(name).get(key) ?? []) {
+      if (property === null) continue;
+      for (const { base, members, result } of this.paths(expression)) {
+        const path = joinMembers(members, property === undefined ? [] : [property]);
+        if (!result || path === undefined) continue;
+        const source = this.#context.tokens[base]!.text;
+        const identity = JSON.stringify([source, this.keysAt(source, base), path]);
+        if (!sources.has(identity)) sources.set(identity, { base, members: path });
+      }
+    }
+    const result = [...sources.values()];
+    this.#sources.set(node, result);
+    return result;
   }
 
   /** 이름의 선언마다 가림 구간을 문자열 값으로 답하는 표다. */
@@ -1384,15 +1511,11 @@ function withAliasWrites(context: ScanContext, flows: ValueFlows, writes: readon
         if (visited.has(node) || (item === write && done.has(node))) continue;
         visited.add(node);
         if (item === write) done.add(node);
-        for (const { expression, property } of flows.of(name).get(key) ?? []) {
-          for (const { base, members, result: resulting } of flows.paths(expression)) {
-            if (++steps > ALIAS_WALK_LIMIT) break;
-            if (members === undefined || !resulting || property === null) continue;
-            const path = [...members, ...(property === undefined ? [] : [property]), ...item.path];
-            // `NativeModules.모듈.메서드`에 모듈 객체와 `default`를 더한 것보다 긴 경로는 메서드를 바꾸지 않는다.
-            if (path.length <= 4) pending.push({ base, path });
-          }
-          if (steps > ALIAS_WALK_LIMIT) break;
+        for (const { base, members } of flows.aliasSources(name, key)) {
+          if (++steps > ALIAS_WALK_LIMIT) break;
+          const path = [...members, ...item.path];
+          // `NativeModules.모듈.메서드`에 모듈 객체와 `default`를 더한 것보다 긴 경로는 메서드를 바꾸지 않는다.
+          if (path.length <= 4) pending.push({ base, path });
         }
       }
       if (steps > ALIAS_WALK_LIMIT) {
@@ -1848,15 +1971,22 @@ const expressionPrefixes = new Set([
   'return', 'typeof', 'void', 'delete', 'new', 'throw', 'yield', 'await', 'in', 'of', 'instanceof',
 ]);
 
+/** 뒤에 줄바꿈이 오면 세미콜론이 끼어드는 키워드다. */
+const lineTerminated = new Set(['return', 'break', 'continue', 'throw', 'yield']);
+
 /**
  * `function NAME`·`class NAME`(키워드 위치 `keyword`)의 이름이 보이는 범위다. 선언문은 감싼 블록이고, 함수가 아닌 블록에서는
  * 느슨한 모드의 끌어올림에 맞춰 감싼 함수 본문까지 넓힌다. 식의 이름은 그 함수 안에서만 보인다.
  */
 function functionNameScope(tokens: readonly JsToken[], keyword: number): TokenRange {
-  const start = tokens[keyword - 1]?.text === 'async' ? keyword - 1 : keyword;
+  const sameLine = (at: number) => tokens[at - 1]?.line === tokens[at]!.line;
+  const start = tokens[keyword - 1]?.text === 'async' && sameLine(keyword) ? keyword - 1 : keyword;
   const before = tokens[start - 1]?.text ?? '';
+  // `return` 등은 줄이 바뀌면(주석 안의 줄바꿈 포함) 그 자리에서 문장이 끝난다. 속성 이름(`x.delete`)과 non-null `!`도 앞 문장의 끝이다.
+  const ended = (lineTerminated.has(before) && !sameLine(start)) || ['.', '?.'].includes(tokens[start - 2]?.text ?? '') ||
+    (before === '!' && isOperandEnd(tokens[start - 2]));
   const clause = before === ':' && (tokens[start - 2]?.text === 'default' || clauseBefore(tokens, start - 2) === 'case');
-  if (expressionPrefixes.has(before) && !clause) {
+  if (expressionPrefixes.has(before) && !clause && !ended) {
     const end = functionBodyEnd(tokens, keyword);
     if (end !== undefined) return { from: keyword, to: end };
   }
@@ -3144,6 +3274,10 @@ function patternElementEnd(tokens: readonly JsToken[], from: number, close: numb
   let index = from;
   while (index < close && tokens[index]!.text !== ',') {
     const text = tokens[index]!.text;
+    if (index > from && isAssertionKeyword(tokens, index)) {
+      index = assertionEnd(tokens, index + 1);
+      continue;
+    }
     if (bracketPairs.has(text)) {
       const inner = findMatching(tokens, index, text, bracketPairs.get(text)!);
       if (inner === undefined || inner >= close) return close;
@@ -3215,7 +3349,7 @@ function collectDestructuredBindings(
         token: tokens[(entry.target ?? open + 1) - 1]!,
       });
       context.counts.dynamicModuleNames++;
-      declarePatternTargets(context, entry, scope);
+      declarePatternTargets(context, entry, scope, open);
       continue;
     }
     if (entry.computedKey !== undefined) {
@@ -3225,17 +3359,17 @@ function collectDestructuredBindings(
         context.source.slice(tokens[from + 1]!.offset, tokenEnd(tokens[to - 1]!)));
       context.facts.push({ kind: 'module-import', channel: expression, dynamic: true, token: tokens[from]! });
       context.counts.dynamicModuleNames++;
-      bindPatternTarget(context, entry, scope, exported, recordRegistryValue(read, { dynamicExpression: expression }));
+      bindPatternTarget(context, entry, scope, exported, recordRegistryValue(read, { dynamicExpression: expression }), open);
       continue;
     }
     const keyToken = entry.key === undefined ? undefined : tokens[entry.key];
     const name = keyToken === undefined ? undefined : propertyName(keyToken);
     if (name === undefined) {
-      declarePatternTargets(context, entry, scope);
+      declarePatternTargets(context, entry, scope, open);
       continue;
     }
     context.facts.push({ kind: 'module-import', channel: name, dynamic: false, token: keyToken! });
-    bindPatternTarget(context, entry, scope, exported, recordRegistryValue(read, { name }));
+    bindPatternTarget(context, entry, scope, exported, recordRegistryValue(read, { name }), open);
   }
   return entries.length;
 }
@@ -3250,27 +3384,28 @@ function bindPatternTarget(
   scope: DeclarationScope,
   exported: boolean,
   value: BoundName,
+  open: number,
 ): void {
   if (entry.target !== undefined) {
     const localName = context.tokens[entry.target]!.text;
-    declareName(context, localName, scope, { value });
+    declareName(context, localName, scope, { value }, undefined, patternDefaults(context.tokens, open, entry.target));
     if (exported) context.namedExports.set(localName, value);
     context.localNames.add(localName);
     return;
   }
   if (entry.nested !== undefined) context.counts.escapedModuleReferences++;
-  declarePatternTargets(context, entry, scope);
+  declarePatternTargets(context, entry, scope, open);
 }
 
-/** 패턴 항목이 선언한 이름(중첩 패턴 안 이름 포함)을 값 없이 선언한다. */
-function declarePatternTargets(context: ScanContext, entry: PatternEntry, scope: DeclarationScope): void {
+/** 패턴(여는 위치 `open`) 항목이 선언한 이름(중첩 패턴 안 이름 포함)을 모듈 값 없이 선언한다. 기본값은 이름의 출처로 싣는다. */
+function declarePatternTargets(context: ScanContext, entry: PatternEntry, scope: DeclarationScope, open: number): void {
   const names = entry.nested !== undefined
     ? patternBindingNames(context.tokens, entry.nested.from, entry.nested.to).map(({ index }) => index)
     : entry.target === undefined ? [] : [entry.target];
   for (const index of names) {
     const localName = context.tokens[index]!.text;
     context.localNames.add(localName);
-    declareName(context, localName, scope);
+    declareName(context, localName, scope, {}, undefined, patternDefaults(context.tokens, open, index));
   }
 }
 

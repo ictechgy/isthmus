@@ -170,7 +170,7 @@ test('같은 export의 별칭 하나로 바꾼 메서드는 다른 별칭의 호
     'export한 파일이 되돌아온 import로 변경': { 'a.ts': `${declared} import { C as D } from './index'; D.run = mock;`,
       'index.ts': `export { C } from './a';`, 'b.ts': `import { C } from './index'; C.run(); C.stop();` },
   };
-  const aliased = {
+  const aliased: Record<string, string> = {
     '초기값': 'const L = C; L.run = mock;', '대입': 'let L; L = C; L.run = mock;', '두 단계': 'const K = C; const L = K; L.run = mock;',
     '연쇄 대입': 'let K; const L = K = C; L.run = mock;', '괄호와 단언': 'const L = (C as any); L.run = mock;', '대체값': 'const L = C ?? {}; L.run = mock;',
     '계산 이름': `const L = C; L['run'] = mock;`, '다른 함수': 'let L; function init() { L = C; } function patch() { L.run = mock; }',
@@ -180,10 +180,22 @@ test('같은 export의 별칭 하나로 바꾼 메서드는 다른 별칭의 호
     '뒤쪽 대체값': 'const L = mocked || C; L.run = mock;', '삼항': 'const L = (flag ? {} : (C)); L.run = mock;', '논리곱': 'const L = flag && C; L.run = mock;',
     '쉼표식': 'const L = (init(), C); L.run = mock;', '괄호 뒤 멤버': 'const L = (NativeModules ?? {}).C; L.run = mock;',
     '대체값 단언': 'const L = (C as any) ?? {}; L.run = mock;', '세미콜론 없음': 'const L = C\nL.run = mock\n',
+    '삼항의 화살표 갈래': 'const L = flag ? () => {} : C; L.run = mock;', '삼항의 식 본문 화살표': 'const L = flag ? (x) => x ? 1 : 2 : C; L.run = mock;',
+    '삼항의 반환 타입 화살표': 'const L = flag ? async (x: A): Promise<B> => { x(); } : C; L.run = mock;', '삼항의 함수식': 'const L = flag ? function (): void {} : C; L.run = mock;',
+    '레지스트리 구조 분해의 기본값': 'const { Missing: L = C } = NativeModules; L.run = mock;', '계산 키의 기본값': 'const { [name]: L = C } = NativeModules; L.run = mock;',
+    '타입 인수 호출 뒤 쉼표': 'const L = (make<A, B>(1), C); L.run = mock;', '긴 쉼표식의 마지막': `const L = (${'x, '.repeat(300)}C); L.run = mock;`,
+    '같은 후보 반복': `const L = ${'x || '.repeat(300)}C; L.run = mock;`, '조건 타입 단언': 'const L = (C as A extends B ? D : E); L.run = mock;',
     '구조 분해 대입의 기본값': 'let L; ({ x: L = C } = {}); L.run = mock;', '구조 분해 선언의 기본값': 'const { x: L = C } = {}; L.run = mock;',
     '괄호 안 연쇄 대입': 'let K; let J; const L = (J = (K = C)); L.run = mock;', '쉼표식 안 대입': 'let K; const L = (K = {}, C); L.run = mock;',
     '논리 대입': 'let K; const L = (K ??= C); L.run = mock;',
   };
+  for (const type of ['Record<string, any>', 'Record<string, Map<string, any>>', '{ a: 1, b: 2 }', '(a: A, b: B) => void', 'unknown as Record<string, any>']) {
+    for (const keyword of ['as', 'satisfies']) {
+      for (const value of [`C ${keyword} ${type}`, `(C ${keyword} ${type})`, `((C ${keyword} ${type}))`, `(C ${keyword} ${type}) ?? {}`, `(flag ? {} : C ${keyword} ${type})`]) {
+        aliased[`단언 ${value}`] = `const L = ${value}; L.run = mock;`;
+      }
+    }
+  }
   for (const [name, write] of Object.entries(aliased)) {
     cases[`로컬 별칭(${name})`] = { 'a.ts': declared, 'b.ts': `import { C } from './a'; ${write} C.run(); C.stop();` };
     cases[`배럴의 로컬 별칭(${name})`] = { 'a.ts': declared, 'index.ts': `export { C } from './a'; import { C } from './a'; ${write}`,
@@ -199,6 +211,9 @@ test('같은 export의 별칭 하나로 바꾼 메서드는 다른 별칭의 호
   // 다른 함수의 같은 이름 별칭이나 별칭이 아닌 값에 쓴 것은 닿지 않는다.
   for (const write of ['function f() { const L = C; } function g(L) { L.run = mock; }', 'const L = make(C); L.run = mock;', 'const L = C.stop; L.run = mock;',
     'let K = C; const L = K = {}; L.run = mock;', 'let K = C; const L = (K = {}); L.run = mock;', 'let K = C; let J; const L = J = K = make(); L.run = mock;',
+    `const x = 0; const L = (${'x, '.repeat(300)}{}); L.run = mock;`, `const L = (${'C, '.repeat(300)}{}); L.run = mock;`, 'const L = (C): void => {}; L.run = mock;',
+    'const L = flag ? () => C : {}; L.run = mock;', 'const L = flag ? (C): void => {} : {}; L.run = mock;', 'const L = (other as Record<C, any>); L.run = mock;',
+    'const L = (C as number > 3); L.run = mock;', 'const { Missing: L = {} } = NativeModules; L.run = mock;',
     'const L = C ? {} : other; L.run = mock;', 'const L = (C && {}); L.run = mock;', 'const L = (C, {}); L.run = mock;', 'let K; const L = (K = C, {}); L.run = mock;', 'const L = () => C; L.run = mock;',
     'const L = null\nlet K = C\nL.run = mock;', 'const L = !C; L.run = mock;', 'const L = (x) => (C ?? x); L.run = mock;', 'const L = new Mock(C); L.run = mock;']) {
     assert.deepEqual(retained({ 'a.ts': declared, 'b.ts': `import { C } from './a'; ${write} C.run();` }, 'C', ['run', 'stop']), ['s:C.run'], write);
@@ -251,6 +266,10 @@ test('모듈의 증거가 아닌 require에서 꺼낸 브리지 API로 네이티
     `let requireNativeModule; ({ requireNativeModule = require('expo').requireNativeModule } = {}); requireNativeModule('A').run();`,
     `const { requireNativeModule = require('expo').requireNativeModule } = {}; requireNativeModule('A').run();`,
     `const { TurboModuleRegistry = fallback } = require('react-native'); TurboModuleRegistry.get('A').run();`,
+    ...['as', 'satisfies'].flatMap((keyword) => [`Core ${keyword} Record<string, any>`, `(Core ${keyword} Record<string, any>)`].flatMap((source) => [
+      `const Core = require('expo'); const { requireNativeModule = fallback } = ${source}; requireNativeModule('A').run();`,
+      `const Core = require('react-native'); const { TurboModuleRegistry } = ${source}; TurboModuleRegistry.get('A').run();`])),
+    `const requireNativeModule = flag ? () => {} : require('expo').requireNativeModule; requireNativeModule('A').run();`,
     `let Core; Core = require('expo'); const requireNativeModule = Core.requireNativeModule; requireNativeModule('A').run();`,
   ];
   for (const use of uses) {
@@ -294,6 +313,23 @@ test('모듈의 증거가 아닌 require에서 꺼낸 브리지 API로 네이티
   assert.deepEqual(staticFacts(`${parameter} function g() { ${uses[5]} }`), attributed);
   // 선언 없는 이름의 대입은 그 이름을 선언하지 않은 모든 자리에 닿는다.
   assert.deepEqual(staticFacts(`function f(require) { requireNativeModule = require('expo').requireNativeModule; } requireNativeModule('A').run();`), []);
+});
+
+test('줄바꿈으로 끝난 return 뒤의 function require는 그 함수의 로더를 가리는 선언이다', () => {
+  const use = `const { requireNativeModule } = require('expo-modules-core'); requireNativeModule('A').run();`;
+  const nested = (between: string, keyword = 'return') => `function f(flag) { if (flag) ${keyword}${between}function require() { return mock }\n${use} }`;
+  for (const between of ['\n', '\r', '\r\n', '\u2028', '\u2029', ' /*\n*/ ', ' // 끝\n', '\nasync ']) {
+    for (const keyword of ['return', 'throw x', 'continue', 'break']) {
+      const source = nested(between, keyword);
+      assert.deepEqual(retained(source, 'A', ['run']), [], JSON.stringify(source));
+      assert.deepEqual(retained(`${source} ${use}`, 'A', ['run']), ['s:A.run'], JSON.stringify(source));
+    }
+  }
+  // 같은 줄이면 함수식이라 이름이 그 함수 안에서만 보인다.
+  for (const between of [' ', ' /* 주석 */ ', ' async ', ' (\n']) {
+    const source = `function f(flag) { if (flag) return${between}function require() { return mock }${between.includes('(') ? ')' : ''}\n${use} }`;
+    assert.deepEqual(retained(source, 'A', ['run']), ['s:A.run'], JSON.stringify(source));
+  }
 });
 
 test('인라인 타입 import는 별칭까지 건너뛰고 앞뒤 값 import를 지킨다', () => {
