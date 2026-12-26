@@ -91,7 +91,10 @@ export function discardChanges(root, before, tracked, excluded = [], blocking = 
   return { removed, unrecoverable };
 }
 
-/** 새 항목이 추적 경로의 checkout을 막는지 보는 판정이다: 추적 파일 자리에 있거나, 그 상위 디렉터리 자리에 있는 파일이다. */
+/**
+ * 새 항목이 추적 경로의 checkout을 막는지 보는 판정이다: 추적 파일 자리에 있거나, 그 상위 디렉터리 자리에 있는 파일이거나,
+ * 추적 파일 자리의 디렉터리 안에 있다(그 디렉터리는 수집한 commit이 추적해 새 항목이 아닐 수 있다).
+ */
 function blockingEntries(tracked) {
   const files = new Set(tracked);
   const directories = new Set();
@@ -102,7 +105,13 @@ function blockingEntries(tracked) {
       directories.add(directory);
     }
   }
-  return (path, state) => files.has(path) || (state !== 'directory' && directories.has(path));
+  const insideFile = (path) => {
+    for (let at = path.lastIndexOf('/'); at > 0; at = path.lastIndexOf('/', at - 1)) {
+      if (files.has(path.slice(0, at))) return true;
+    }
+    return false;
+  };
+  return (path, state) => files.has(path) || (state !== 'directory' && directories.has(path)) || insideFile(path);
 }
 
 /**

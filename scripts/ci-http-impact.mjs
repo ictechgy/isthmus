@@ -395,20 +395,22 @@ function appendWarning(error, warning) {
 
 /**
  * 원래 checkout으로 되돌린다. 브랜치였으면 브랜치로(detached HEAD로 남기지 않는다), 아니면 그 commit으로.
- * 앞선 단계가 이미 실패했으면 복원 실패가 원래 원인을 가리지 않게 원래 오류 문구에 덧붙인다.
+ * index는 checkout이 실패해도 원래 바이트로 되돌린다. 앞선 단계가 이미 실패했으면 복원 실패가 원래 원인을 가리지 않게 원래 오류 문구에 덧붙인다.
  */
 function restoreCheckout(execute, repositoryPath, original, index, failure) {
   const target = original.branch === undefined ? ['--detach', original.sha] : [original.branch];
+  let problem;
   try {
     git(execute, repositoryPath, ['checkout', '--quiet', '--no-overwrite-ignore', ...target], 'checkout', 'Could not restore the original checkout.');
     const head = git(execute, repositoryPath, ['rev-parse', 'HEAD'], 'checkout', 'git rev-parse failed.').trim();
     if (head !== original.sha) throw new CiStepError('checkout', 'A producer moved the original branch, so the checkout is not at its original commit.');
-    // 같은 commit이라도 index에는 `git add -N`·skip-worktree 같은 사용자의 표시가 있으므로 원래 바이트로 되돌린다.
-    restoreGitMetadata(index);
-  } catch (error) {
-    if (failure === undefined) throw error;
-    appendWarning(failure, 'Restoring the original checkout also failed.');
-  }
+  } catch (error) { problem = error; }
+  // 같은 commit이라도 index에는 `git add -N`·skip-worktree 같은 사용자의 표시가 있으므로 원래 바이트로 되돌린다.
+  try { restoreGitMetadata(index); }
+  catch (error) { problem ??= error; }
+  if (problem === undefined) return;
+  if (failure === undefined) throw problem;
+  appendWarning(failure, 'Restoring the original checkout also failed.');
 }
 
 /** 작업 트리에 추적 파일 변경이 없는지 확인한다(revision을 바꾸면 변경을 잃거나 섞는다). */
