@@ -8,7 +8,7 @@ import { createHttpSurfaceDiff, createHttpWorkspaceDiff } from '../report/http-d
 import { createHttpDiffFindings, type HttpDiffScopePair } from '../report/http-diff-findings.ts';
 import { joinWorkspaceLink } from '../report/trace-inputs.ts';
 import { joinBridgeDocuments } from './join.ts';
-import type { RouteSideOutcome } from './route-index.ts';
+import { RouteIndex, RouteSuffixBudgetError, type RouteSideOutcome } from './route-index.ts';
 import type { RouteScope } from './route-join.ts';
 
 /**
@@ -404,6 +404,38 @@ test('workspace link: 뺀 서비스는 결합이 끊긴 호출과만 하나씩 �
   const none = excludedPair([decl('GET', '/elsewhere')], others, calls);
   assert.deepEqual(createHttpDiffFindings([none.pair]).flatMap((finding) => finding.calls ?? []), []);
   assert.equal(none.read.length, 0);
+});
+
+test('workspace link: 이미 정해진 호출은 남은 서비스와 다시 비교하지 않는다', () => {
+  const extra = { authority: 'api.example.com', pathAnchor: 'base' };
+  const calls = [...Array.from({ length: 1_000 }, (_, index) => call('GET', `/a${index}/end`, extra)), call('GET', '/pending', extra)];
+  const own = [...Array.from({ length: 1_000 }, (_, index) => decl('GET', `/a${index}/end`)), decl('GET', '/pending')];
+  const others = Array.from({ length: 3 }, (_, service) => Array.from({ length: 1_800 }, (__, index) =>
+    decl('GET', `/v/o${index}/end`, { service: `s${service}` }))).flat();
+  const { pair, read } = excludedPair(own, [decl('GET', '/{}/end', { service: 'a' }), ...others], calls);
+  const reasons = createHttpDiffFindings([pair]).flatMap((finding) => finding.calls ?? [])
+    .map(({ call: { route }, reasons: found }) => [route!.template, (found ?? []).includes('after-service-ambiguous')] as const);
+  assert.deepEqual(reasons.filter(([, ambiguous]) => !ambiguous), [['/pending', false]]);
+  assert.equal(reasons.length, 1_001);
+  assert.deepEqual(read.map((scope) => scope.calls.length), [1_001, 1, 1, 1]);
+});
+
+test('비교할 선언이 없는 조회도 공유 예산을 하나씩 쓴다', () => {
+  const declaration = { id: 0, template: '/x/end', segments: [{ kind: 'literal', value: 'x' }, { kind: 'literal', value: 'end' }], method: 'GET', anchor: 'root',
+    caseInsensitive: false, catchAllPrefix: false, constraints: new Map() } as const;
+  const budget = { remaining: 64 * 512 };
+  const exact = { remaining: 64 * 512 };
+  for (let service = 0; service < 64; service++) {
+    const index = new RouteIndex([declaration], budget, exact);
+    for (let count = 0; count < 512; count++) {
+      const probe = { segments: [{ kind: 'literal', value: `r${count}` }], method: 'GET' } as const;
+      assert.equal(index.match({ ...probe, anchor: 'base' }).status, 'missing');
+      if (count === 0) assert.equal(index.match({ ...probe, anchor: 'root' }).status, 'missing');
+    }
+  }
+  assert.equal(budget.remaining, 0);
+  assert.ok(exact.remaining <= 64 * 511);
+  assert.throws(() => new RouteIndex([], budget, exact).match({ segments: [{ kind: 'literal', value: 'r' }], method: 'GET', anchor: 'base' }), RouteSuffixBudgetError);
 });
 
 test('workspace link: 뺀 서비스의 조인은 비교 예산 하나를 나눠 쓴다', () => {

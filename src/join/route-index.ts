@@ -243,11 +243,17 @@ export class RouteIndex {
    * 호출 하나를 이 선언 측과 맞춘다.
    *
    * root 호출은 root 선언과 정확 매칭하고, 경로 후보가 없을 때만 base 선언의 suffix 후보를
-   * 찾는다. base 호출은 root 선언의 suffix 후보만 찾는다(base↔base는 잇지 않는다).
+   * 찾는다. base 호출은 root 선언의 suffix 후보만 찾는다(base↔base는 잇지 않는다). 비교할 선언이 하나도
+   * 없는 base 조회도 예산을 하나 쓴다 — 같은 호출을 여러 색인에 되풀이해 묻는 비용도 공유 상한에 들게 한다(root 조회는
+   * trie 방문이 이미 센다).
    */
   match(probe: RouteProbe): RouteSideOutcome {
     if (probe.anchor === 'base') {
-      return decideSuffix(probe, this.#suffixOfRootCandidates(probe));
+      const { remaining } = this.#budget;
+      const visits = this.#infeasibleVisits;
+      const suffix = this.#suffixOfRootCandidates(probe);
+      if (this.#budget.remaining === remaining && this.#infeasibleVisits === visits) this.#spend();
+      return decideSuffix(probe, suffix);
     }
     const candidates = this.#rootCandidates(probe.segments);
     if (candidates.length > 0) return decideExact(probe, candidates);

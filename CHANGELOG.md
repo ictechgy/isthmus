@@ -151,7 +151,7 @@
   declaration that was left out because its service is unknown could receive it, or when the call itself names no service and the
   server declares services outside `match.services` (new reason `after-service-ambiguous`). Left-out declarations are compared
   one service at a time, so a route of one service does not hide a slash or case near miss of another. Only calls that lost their
-  binding are compared, one result is held at a time, and all left-out services of a link share one comparison limit; exceeding it is an
+  binding are compared, a call found ambiguous is not compared with the remaining services, one result is held at a time, and all left-out services of a link share one comparison limit; exceeding it is an
   input error. Other calls keep their errors even
   if the link reports `link-service-ambiguous`. A suffix match keeps a regex-constrained
   declaration that is more specific than the winner, and a declaration found through both trailing-slash forms
