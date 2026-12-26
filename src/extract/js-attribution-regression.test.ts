@@ -188,7 +188,24 @@ test('같은 export의 별칭 하나로 바꾼 메서드는 다른 별칭의 호
     '구조 분해 대입의 기본값': 'let L; ({ x: L = C } = {}); L.run = mock;', '구조 분해 선언의 기본값': 'const { x: L = C } = {}; L.run = mock;',
     '괄호 안 연쇄 대입': 'let K; let J; const L = (J = (K = C)); L.run = mock;', '쉼표식 안 대입': 'let K; const L = (K = {}, C); L.run = mock;',
     '논리 대입': 'let K; const L = (K ??= C); L.run = mock;',
+    '반환 타입을 적은 화살표를 돌려주는 갈래': 'const L = flag ? () => (x: A): Map<A, B> => x : C; L.run = mock;', '화살표 본문의 괄호 뒤 갈래': 'const L = flag ? () => (x) : C; L.run = mock;',
+    '블록 본문 화살표를 돌려주는 갈래': 'const L = flag ? () => (x): A => { x(); } : C; L.run = mock;', '화살표 본문의 비교와 삼항': 'const L = flag ? () => a < b ? 1 : 2 : C; L.run = mock;', '삼항의 제네릭 화살표': 'const L = flag ? <T, U>(x: T) => x : C; L.run = mock;',
+    '제네릭 함수 타입 단언': 'const L = C as <T, U>(x: T, y: U) => void; L.run = mock;', '한정한 타입 이름의 타입 인수': 'const L = C as Types.object<A, B>; L.run = mock;',
+    '조건 타입 인수': 'const L = C as Pick<A extends B ? D : E, F>; L.run = mock;', '뒤에 꺾쇠가 또 오는 비교': 'const L = v as number < 31 ? C : other > (d); L.run = mock;',
+    '타입 인수의 비교': 'const L = v as Box<A, B> < 31 ? C : {}; L.run = mock;', '패턴 기본값의 타입 인수': 'const { y = make<A, B>(1), x: L = C } = {}; L.run = mock;',
   };
+  for (const type of ['number', 'string', 'boolean', 'any', 'unknown', 'never', 'bigint', 'object', 'Version', 'A[]', 'A | number']) {
+    for (const value of [`v as ${type} < 31 ? C : {}`, `(v as ${type}) < 31 ? C : {}`, `(v as ${type} < 31 ? C : {})`, `v satisfies ${type} < 31 ? {} : C`,
+      `flag ? () => v as ${type} < 31 : C`]) {
+      aliased[`단언 뒤 비교 ${value}`] = `const L = ${value}; L.run = mock;`;
+    }
+  }
+  for (const call of ['make<A>()', 'make<A, B>()', 'make<A, Map<B, D>>(1, 2)', 'o.make<A, B>(1).x', 'make?.<A, B>()', 'new Map<A, B>()', 'new Map<A, B>', 'tag<A, B>`x`', '<T, U>(y: T) => y']) {
+    for (const value of [`flag ? () => ${call} : C`, `(flag ? () => ${call} : C)`, `flag ? () => (${call}) : C`, `flag ? async (x) => ${call} : C`,
+      `flag ? (x): A => ${call} : C`, `flag ? C : () => ${call}`]) {
+      aliased[`화살표 본문의 타입 인수 ${value}`] = `const L = ${value}; L.run = mock;`;
+    }
+  }
   for (const type of ['Record<string, any>', 'Record<string, Map<string, any>>', '{ a: 1, b: 2 }', '(a: A, b: B) => void', 'unknown as Record<string, any>']) {
     for (const keyword of ['as', 'satisfies']) {
       for (const value of [`C ${keyword} ${type}`, `(C ${keyword} ${type})`, `((C ${keyword} ${type}))`, `(C ${keyword} ${type}) ?? {}`, `(flag ? {} : C ${keyword} ${type})`]) {
@@ -213,7 +230,8 @@ test('같은 export의 별칭 하나로 바꾼 메서드는 다른 별칭의 호
     'let K = C; const L = K = {}; L.run = mock;', 'let K = C; const L = (K = {}); L.run = mock;', 'let K = C; let J; const L = J = K = make(); L.run = mock;',
     `const x = 0; const L = (${'x, '.repeat(300)}{}); L.run = mock;`, `const L = (${'C, '.repeat(300)}{}); L.run = mock;`, 'const L = (C): void => {}; L.run = mock;',
     'const L = flag ? () => C : {}; L.run = mock;', 'const L = flag ? (C): void => {} : {}; L.run = mock;', 'const L = (other as Record<C, any>); L.run = mock;',
-    'const L = (C as number > 3); L.run = mock;', 'const { Missing: L = {} } = NativeModules; L.run = mock;',
+    'const L = (C as number > 3); L.run = mock;', 'const L = (C as number < 3); L.run = mock;', 'const L = C as number < 3 ? {} : other; L.run = mock;',
+    'const L = flag ? () => make<A, B>(C) : {}; L.run = mock;', 'const L = flag ? () => C < b : {}; L.run = mock;', 'const { Missing: L = {} } = NativeModules; L.run = mock;',
     'const L = C ? {} : other; L.run = mock;', 'const L = (C && {}); L.run = mock;', 'const L = (C, {}); L.run = mock;', 'let K; const L = (K = C, {}); L.run = mock;', 'const L = () => C; L.run = mock;',
     'const L = null\nlet K = C\nL.run = mock;', 'const L = !C; L.run = mock;', 'const L = (x) => (C ?? x); L.run = mock;', 'const L = new Mock(C); L.run = mock;']) {
     assert.deepEqual(retained({ 'a.ts': declared, 'b.ts': `import { C } from './a'; ${write} C.run();` }, 'C', ['run', 'stop']), ['s:C.run'], write);
@@ -221,6 +239,21 @@ test('같은 export의 별칭 하나로 바꾼 메서드는 다른 별칭의 호
   // 사슬 밖의 파일(테스트 대역 등)이 바꾼 것은 다른 파일의 호출을 지우지 않는다.
   assert.deepEqual(retained({ 'a.ts': declared, 'app.ts': `import { C } from './a'; C.run();`,
     'app.test.ts': `import { C } from './a'; C.run = jest.fn();` }, 'C', ['run', 'stop']), ['s:C.run']);
+});
+
+test('모듈이 다른 require에서 꺼낸 같은 경로의 별칭 후보를 하나로 합치지 않는다', () => {
+  const kept = (value: string, declared = 'const C = NativeModules.C;') => retained(
+    `import { NativeModules } from 'react-native'; ${declared} const L = ${value}; L.run = mock; C.run(); C.stop();`, 'C', ['run', 'stop']);
+  const native = `require('react-native').NativeModules.C`;
+  for (const mock of [`require('./mock').NativeModules.C`, `require("./mock").NativeModules.C`, `require(name).NativeModules.C`]) {
+    for (const value of [`flag ? ${mock} : ${native}`, `!flag ? ${native} : ${mock}`, `(flag ? ${mock} : ${native})`, `${mock} ?? ${native}`, `${native} || ${mock}`,
+      `a ? ${mock} : b ? require('./other').NativeModules.C : ${native}`]) {
+      assert.deepEqual(kept(value), ['s:C.stop'], value);
+    }
+    // react-native가 아닌 모듈의 같은 경로는 네이티브 모듈을 바꾸지 않는다.
+    assert.deepEqual(kept(`flag ? ${mock} : {}`), ['s:C.run', 's:C.stop'], mock);
+  }
+  assert.deepEqual(kept(`${`${native} || `.repeat(300)}{}`), ['s:C.stop']);
 });
 
 test('import하거나 선언 없이 대입한 require는 react-native 모듈의 증거가 아니다', () => {
@@ -269,6 +302,9 @@ test('모듈의 증거가 아닌 require에서 꺼낸 브리지 API로 네이티
     ...['as', 'satisfies'].flatMap((keyword) => [`Core ${keyword} Record<string, any>`, `(Core ${keyword} Record<string, any>)`].flatMap((source) => [
       `const Core = require('expo'); const { requireNativeModule = fallback } = ${source}; requireNativeModule('A').run();`,
       `const Core = require('react-native'); const { TurboModuleRegistry } = ${source}; TurboModuleRegistry.get('A').run();`])),
+    ...['number', 'any', 'Version'].flatMap((type) => [`Platform.Version as ${type} < 31 ? Core : {}`, `(Platform.Version as ${type}) < 31 ? Core : {}`,
+      `flag ? () => make<A, B>() : Core`, `(flag ? () => make<${type}>() : Core)`].map((source) =>
+      `const Core = require('expo'); const { requireNativeModule = fallback } = ${source}; requireNativeModule('A').run();`)),
     `const requireNativeModule = flag ? () => {} : require('expo').requireNativeModule; requireNativeModule('A').run();`,
     `let Core; Core = require('expo'); const requireNativeModule = Core.requireNativeModule; requireNativeModule('A').run();`,
   ];

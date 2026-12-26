@@ -1038,8 +1038,7 @@ function readMemberSuffix(context: ScanContext, from: number): { readonly member
       continue;
     }
     let open = next === '?.' ? end + 2 : end + 1;
-    // 호출의 타입 인수(`make<A, B>(x)`)다. 그 안의 `,`는 값을 나누지 않는다.
-    const typeClose = tokens[open]?.text === '<' ? skipTypeArguments(tokens, open, true) : undefined;
+    const typeClose = valueTypeArgumentsEnd(tokens, open);
     if (typeClose !== undefined && tokens[typeClose + 1]?.text === '(') open = typeClose + 1;
     const text = tokens[open]?.text;
     const close = text === '[' ? findMatching(tokens, open, '[', ']') : text === '(' ? findMatching(tokens, open, '(', ')') : undefined;
@@ -1069,6 +1068,39 @@ const valueSeparators = new Set(['=', '||=', '&&=', '??=', '||', '&&', '??', '?'
 /** 식을 끝내는 토큰이다(괄호 안의 `,`는 앞 값을 버리고 이어진다). */
 const valueTerminators = new Set([',', ';', ')', ']', '}']);
 
+/**
+ * `<`(위치 `open`)와 짝이 맞는 `>` 위치다. 바로 안의 `?`는 조건 타입(`extends`)의 것, `:`는 그 `?`의 것이어야 한다 — 아니면
+ * 비교 뒤의 삼항(`a < 31 ? b : c > (d)`)이므로 undefined다.
+ */
+function balancedTypeArguments(tokens: readonly JsToken[], open: number): number | undefined {
+  const close = skipTypeArguments(tokens, open, true);
+  let conditions = 0;
+  let branches = 0;
+  for (let at = open + 1; close !== undefined && at < close; at++) {
+    const { text } = tokens[at]!;
+    if (text === 'extends') conditions++;
+    else if (text === '?' && --conditions >= 0) branches++;
+    else if (text === '?' || (text === ':' && --branches < 0)) return undefined;
+    const pair = bracketPairs.get(text);
+    if (pair !== undefined) at = findMatching(tokens, at, text, pair) ?? close;
+  }
+  return close;
+}
+
+/**
+ * 값 식의 `<`(위치 `open`)가 타입 인수나 타입 매개변수(`make<A, B>(x)`, `` tag<A, B>`…` ``, `make<A, B>`, `<T, U>(x) => x`)를
+ * 열면 닫는 `>` 위치다. 그 안의 `,`는 값을 나누지 않는다. 짝이 없거나 뒤에 다른 피연산자가 오면(`a < b`, `a < b > c`)
+ * 비교 연산이므로 undefined다.
+ */
+function valueTypeArgumentsEnd(tokens: readonly JsToken[], open: number): number | undefined {
+  if (tokens[open]?.text !== '<') return undefined;
+  const close = balancedTypeArguments(tokens, open);
+  if (close === undefined) return undefined;
+  const next = tokens[close + 1];
+  return next === undefined || next.text === '(' || next.kind === 'template' || valueSeparators.has(next.text) ||
+    valueTerminators.has(next.text) ? close : undefined;
+}
+
 /** 위치 `from`부터 깊이 0의 값 구분 연산자나 식의 끝까지 건너뛴다. */
 function skipToValueSeparator(tokens: readonly JsToken[], start: number, from: number): number {
   let at = from;
@@ -1078,12 +1110,10 @@ function skipToValueSeparator(tokens: readonly JsToken[], start: number, from: n
       at = assertionEnd(tokens, at + 1) - 1;
       continue;
     }
-    if (text === '<') {
-      const typeClose = skipTypeArguments(tokens, at, true);
-      if (typeClose !== undefined && tokens[typeClose + 1]?.text === '(') {
-        at = typeClose;
-        continue;
-      }
+    const typeClose = valueTypeArgumentsEnd(tokens, at);
+    if (typeClose !== undefined) {
+      at = typeClose;
+      continue;
     }
     if (valueSeparators.has(text) || valueTerminators.has(text) || text === '=>' || endsByLineBreak(tokens, start - 2, at, 0)) break;
     const pair = bracketPairs.get(text);
@@ -1097,56 +1127,91 @@ const assertionOperators = new Set([
   '==', '===', '!=', '!==', '<=', '>', '>=', '+', '-', '*', '/', '%', '**', '<<', '>>', '>>>', '^', 'instanceof', 'in', '(',
 ]);
 
+/** 타입 인수를 받지 않는 타입 이름이다. 뒤의 `<`는 값의 비교다(`Platform.Version as number < 31`). */
+const plainTypeNames = new Set([
+  'number', 'string', 'boolean', 'any', 'unknown', 'never', 'void', 'bigint', 'symbol', 'object', 'undefined', 'null', 'true', 'false',
+  'this', 'const',
+]);
+
+/**
+ * 타입 안의 `<`(위치 `open`)가 여는 타입 인수·타입 매개변수의 마지막 위치다. 타입 이름 뒤에서 짝 `>`로 닫힐 때만 타입 인수이고,
+ * 그 밖에 끝난 타입 뒤의 `<`는 값의 비교이므로 undefined다. 함수 타입(`<T>(x: T) => T`)은 매개변수 목록까지 지난다.
+ */
+function typeAnglesEnd(tokens: readonly JsToken[], from: number, open: number): number | undefined {
+  const previous = tokens[open - 1];
+  const starts = open === from || !(isOperandEnd(previous) || plainTypeNames.has(previous!.text) || ['>', '>>', '>>>', '}'].includes(previous!.text));
+  const named = previous?.kind === 'identifier' && previous.line === tokens[open]!.line &&
+    (!plainTypeNames.has(previous.text) || tokens[open - 2]?.text === '.');
+  if (!starts && !named) return undefined;
+  const close = balancedTypeArguments(tokens, open);
+  if (close === undefined || !starts || tokens[close + 1]?.text !== '(') return close;
+  return findMatching(tokens, close + 1, '(', ')');
+}
+
 /**
  * `as`·`satisfies` 뒤 타입(시작 위치 `from`)의 다음 위치다. 타입 인수 `<…>`와 괄호 안의 `,`·`=>`·`?`는 타입의 일부다.
- * 조건 타입(`A extends B ? C : D`)의 `?`·`:`도 지난다.
+ * 조건 타입(`A extends B ? C : D`)의 `?`·`:`도 지난다. 타입 인수가 아닌 `<`는 값의 비교이므로 거기서 끝난다.
  */
 function assertionEnd(tokens: readonly JsToken[], from: number): number {
-  let angles = 0;
   let conditions = 0;
   let branches = 0;
   for (let at = from; at < tokens.length; at++) {
     const { text } = tokens[at]!;
     if (text === ';' || text === ')' || text === ']' || text === '}') return at;
-    if (angles === 0) {
-      if (text === '?' && conditions > 0) {
-        conditions--;
-        branches++;
-        continue;
-      }
-      if (text === ':' && branches > 0) {
-        branches--;
-        continue;
-      }
-      if (text === ',' || valueSeparators.has(text) || (at > from && endsTypeByLineBreak(tokens, at))) return at;
-      const previous = tokens[at - 1];
-      if (at > from && assertionOperators.has(text) && (isOperandEnd(previous) || ['>', '}', 'void', 'const'].includes(previous!.text)) &&
-        !(text === '(' && previous!.text === 'import')) return at;
-      if (text === 'extends') conditions++;
+    if (text === '?' && conditions > 0) {
+      conditions--;
+      branches++;
+      continue;
     }
-    if (text === '<') angles++;
-    else if (text === '>' || text === '>>' || text === '>>>') angles = Math.max(0, angles - text.length);
+    if (text === ':' && branches > 0) {
+      branches--;
+      continue;
+    }
+    if (text === ',' || valueSeparators.has(text) || (at > from && endsTypeByLineBreak(tokens, at))) return at;
+    const previous = tokens[at - 1];
+    if (at > from && assertionOperators.has(text) &&
+      (isOperandEnd(previous) || ['>', '>>', '>>>', '}'].includes(previous!.text) || plainTypeNames.has(previous!.text)) &&
+      !(text === '(' && previous!.text === 'import')) return at;
+    if (text === 'extends') conditions++;
+    if (text === '<') {
+      const close = typeAnglesEnd(tokens, from, at);
+      if (close === undefined) return at;
+      at = close;
+      continue;
+    }
     const pair = bracketPairs.get(text);
     if (pair !== undefined) at = findMatching(tokens, at, text, pair) ?? tokens.length;
   }
   return tokens.length;
 }
 
-/** 화살표 함수 본문(`=>` 다음 위치 `from`)의 다음 위치다. 식 본문은 그 안의 삼항까지 지난다. */
+/**
+ * 화살표 함수 본문(`=>` 다음 위치 `from`)의 다음 위치다. 식 본문은 그 안의 삼항까지 지난다. 본문이 반환 타입을 적은 화살표
+ * 함수면(`() => (x): T => y : C`) 그 뒤에 `:`가 또 있을 때만 앞 `:`를 반환 타입으로 읽는다.
+ */
 function arrowBodyEnd(tokens: readonly JsToken[], from: number): number {
   if (tokens[from]?.text === '{') return (findMatching(tokens, from, '{', '}') ?? tokens.length) + 1;
   let ternaries = 0;
+  let typed: number | undefined;
   let at = from;
   for (; at < tokens.length; at++) {
     const { text } = tokens[at]!;
-    if (valueTerminators.has(text) || (text === ':' && ternaries === 0) || endsByLineBreak(tokens, from - 2, at, 0)) break;
+    if (text === ':' && ternaries === 0) {
+      const arrow = returnTypedArrow(tokens, at, false);
+      if (arrow === undefined) return at;
+      typed = at;
+      at = tokens[arrow + 1]?.text === '{' ? (findMatching(tokens, arrow + 1, '{', '}') ?? tokens.length) : arrow;
+      continue;
+    }
+    if (valueTerminators.has(text) || endsByLineBreak(tokens, from - 2, at, 0)) break;
     if (text === '?') ternaries++;
     else if (text === ':') ternaries--;
     else if (isAssertionKeyword(tokens, at)) at = assertionEnd(tokens, at + 1) - 1;
+    else if (text === '<') at = valueTypeArgumentsEnd(tokens, at) ?? at;
     const pair = bracketPairs.get(text);
     if (pair !== undefined) at = findMatching(tokens, at, text, pair) ?? tokens.length;
   }
-  return Math.min(at, tokens.length);
+  return typed ?? Math.min(at, tokens.length);
 }
 
 /** 위치 `at`이 앞 값에 붙은 `as`·`satisfies` 단언인지 본다. */
@@ -1376,8 +1441,10 @@ class ValueFlows {
       for (const { base, members, result } of this.paths(expression)) {
         const path = joinMembers(members, property === undefined ? [] : [property]);
         if (!result || path === undefined) continue;
-        const source = this.#context.tokens[base]!.text;
-        const identity = JSON.stringify([source, this.keysAt(source, base), path]);
+        const { tokens } = this.#context;
+        const source = tokens[base]!.text;
+        // `require('./mock')`와 `require('react-native')`는 이름이 같아도 다른 원천이다.
+        const identity = JSON.stringify([source, readRequireSpecifier(tokens, base) ?? null, this.keysAt(source, base), path]);
         if (!sources.has(identity)) sources.set(identity, { base, members: path });
       }
     }
@@ -3278,6 +3345,7 @@ function patternElementEnd(tokens: readonly JsToken[], from: number, close: numb
       index = assertionEnd(tokens, index + 1);
       continue;
     }
+    index = valueTypeArgumentsEnd(tokens, index) ?? index;
     if (bracketPairs.has(text)) {
       const inner = findMatching(tokens, index, text, bracketPairs.get(text)!);
       if (inner === undefined || inner >= close) return close;
