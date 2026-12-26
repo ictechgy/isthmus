@@ -96,14 +96,14 @@
 
 - `extract-js` reports `skipped-js-sources:` with the number of build-output (`dist`, `build`, `coverage`,
   `out`) or hidden directories it skipped below the project root and the number of symbolic links it did
-  not follow, including links whose target cannot be checked but may be a source file or a directory. The
+  not follow, including every link whose target cannot be checked. The
   same directories directly under the project root, and `node_modules`, VCS and tool-cache
   directories anywhere, stay silent; a skipped directory passed as an input is read.
 
 - `extract-js` fails with exit code 2 instead of writing a document its consumers reject: more than
   100,000 facts, output over the document size limit, or a file path the contract does not accept (a drive
   prefix such as `A:photo.js`, a control character). The fact and size limits apply while facts are collected,
-  before the document is sorted and serialized. Directory traversal stops at 200,000 entries or 64
+  before the document is sorted and serialized, and the size counts indentation, separators and header fields. Directory traversal stops at 200,000 entries or 64
   levels.
 
 - `diff` refuses v2 snapshots whose receiver language or per-transport, per-platform, per-tool document
@@ -128,7 +128,8 @@
   [docs/CI.md](docs/CI.md) and [docs/PREFLIGHT.md](docs/PREFLIGHT.md) for the environment they receive.
   The Action deletes files that the base capture created before it captures head, and fails when that
   capture changed an untracked file it cannot restore. Untracked files that a producer adds to the index are
-  kept, and the original index is restored even after a failure. `capture-preflight` requires the output, its
+  kept, and the original index is restored even after a failure. Tracked files are restored after both captures; a
+  cleanup failure or a change it cannot undo is added to the capture error. `capture-preflight` requires the output, its
   `.sources.json` and the cache to be three different files.
 
 ### Fixed
@@ -145,7 +146,7 @@
   call, as unproven, so neither supports an error. Partial segments keep their specificity rank, trailing
   slashes are honored in suffix matches and in limitation scopes, unreachable declarations no longer fill the
   64-candidate limit, and the result does not depend on document order. Test-source declarations no longer
-  take part in OpenAPI drift or in either side of `diff --http`. A suffix match keeps a regex-constrained
+  take part in OpenAPI drift or in either side of `diff --http`, where their `service` still defines the scope. A suffix match keeps a regex-constrained
   declaration that is more specific than the winner, and a declaration found through both trailing-slash forms
   counts once toward the limit.
 
@@ -156,7 +157,7 @@
 - Persistence relation names decode consecutive `%XX` as UTF-8, so `%C3%A4` joins `ä`. Column names are raw and
   are no longer decoded, so the columns `price%C3%A4` and `priceä` stay distinct. A Dart column use containing
   `%25` or `%2E` may be raw or escaped by older producers; it is never counted as a match, is reported as
-  `column-use-without-decl-unverified`, and is counted in the new `ambiguous-column-encoding:` limitation. The candidates of an
+  `column-use-without-decl-unverified`, and is counted in the new `ambiguous-column-encoding:` limitation, whose `channels` name the relations it affects. The candidates of an
   ambiguous unqualified use are reported as `relation-decl-without-use-unverified`.
 
 - Observations at the same location that differ in optionality, mechanism or handler completeness are no
@@ -164,11 +165,12 @@
   `impact` finds gaps for a selected React Native name or relation. `preflight` narrows a boundary only when
   every attributable handler is complete.
 
-- `extract-js` no longer attributes calls it cannot prove: a shadowed, redeclared, imported or reassigned `require`, a computed
+- `extract-js` no longer attributes calls it cannot prove: a shadowed, redeclared, imported or reassigned `require` (including
+  `TurboModuleRegistry`, `requireNativeModule` and the component APIs taken from it), a computed
   name built from a constant that is reassigned (also through an alias or a closure), a comma expression in a
   computed member, and a method that is overwritten in place (counted in `js-binding-scope:`), also when the overwrite goes through
-  another alias of the same export or happens in the exporting file; the module's other methods stay attributed. Unicode and
-  escaped identifiers are read whole, and every ECMAScript line terminator ends a line comment. Untraced
+  another binding or alias of the same module, or happens in the exporting file or a barrel on the import path; the module's other methods stay attributed. Unicode and
+  escaped identifiers are read whole, `import { type A as B }` is skipped whole, and every ECMAScript line terminator ends a line comment. Untraced
   `import()`/`require()` entries are counted per call.
 
 - `extract-js` decides whether a name is a module object from the declaration that covers each position, in addition

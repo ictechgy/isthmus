@@ -347,7 +347,8 @@ Python 생산자(pythograph)의 문서다. Python에는 이 계약이 다루는 
   접는다. 그래서 컬럼 `price%C3%A4`와 `priceä`는 다른 컬럼이다.
   - `platform: "dart"`의 기존 v1 생산자는 컬럼의 `%`·`.`도 `%25`·`%2E`로 냈고 문서에 그 표시가 없다. dart 사용의 `method`에
     `%25`나 `%2E`가 있으면 원문인지 escape인지 정할 수 없으므로 어느 컬럼 선언과도 match로 세지 않는다. 관계가 맞았으면
-    `column-use-without-decl-unverified`(warning)로 내고, 그 수를 `ambiguous-column-encoding:` 한계로 센다. 두 해석이 같은
+    `column-use-without-decl-unverified`(warning)로 내고, 그 수를 `ambiguous-column-encoding:` 한계로 센다. 한계의 `channels`는 그런
+    사용이 있는 관계 이름이라 다른 관계의 판정에는 닿지 않는다. 두 해석이 같은
     이름(`a.b`, `100%`, `price%C3%A4`)은 원문으로 조인한다.
 - `method`를 가진 사용은 (해석된 관계 키, 접은 컬럼) 쌍으로 조인한다 —
   관계가 맞았어도 그 관계의 해당 컬럼 선언이 없으면 `column-use-without-decl`이다.
@@ -438,7 +439,8 @@ Swift/Kotlin 수신 측의 같은 이름을 (target, `channel`=모듈·컴포넌
 아닌 모듈에서 가져왔거나, react-native가 아닌 값으로 로컬 선언(테스트 shim 등)했으면 레지스트리가 아니다.
 이 파일에 import·선언이 없는 이름은 전역 레지스트리로 읽는다.
 `require('react-native')`는 `require`가 이 파일에서 선언·대입·매개변수로 가려지지 않고, 초기값이 그 호출 하나일 때만 출처의
-증거다(`require('react-native') && other` 같은 복합식은 아니다). `import { NativeModules as NM }` 별칭과
+증거다(`require('react-native') && other` 같은 복합식은 아니다). 증거가 아닌 `require`에서 꺼낸 `TurboModuleRegistry`·Expo 조회
+API·컴포넌트 API의 호출도 사실을 내지 않고 `unattributed-js-native-modules:`로 센다. `import { NativeModules as NM }` 별칭과
 react-native 모듈 객체(`import * as RN`·`import RN`·`const RN = require('react-native')`)를 거친
 `RN.NativeModules.X`와 그 객체에서 구조 분해한 `const { NativeModules } = RN`(별칭 포함)도 같은 사실로 읽고,
 import 절·재수출 절(`export { … } from`·`export * from`)·선언 구조 분해의 이름 자체는 값 사용으로 세지 않는다.
@@ -536,7 +538,7 @@ API(전역 객체 등)와 스캔하지 않은 파일의 사용은 이 계수 밖
 거쳐서든 다시 대입되면 정적 이름이 아니고, 쉼표식(`M['a', b]`)도 이름을 확정하지 않는다.
 파일이 `require`를 import하거나 선언 없이 대입하면(`require = mock`) 그 파일의 `require()` 결과는 react-native·Expo 모듈로 읽지
 않는다. 매개변수나 지역 선언이 가린 범위의 `require`도 같다.
-하위의 빌드·숨김 디렉터리나 심볼릭 링크(대상을 확인하지 못했지만 소스이거나 디렉터리일 수 있는 링크 포함)를 읽지 않았으면 그 수를 `skipped-js-sources:`로 신고한다(`--events` 문서도 같다).
+하위의 빌드·숨김 디렉터리나 심볼릭 링크(이름과 무관하게 대상을 확인하지 못한 링크 포함)를 읽지 않았으면 그 수를 `skipped-js-sources:`로 신고한다(`--events` 문서도 같다).
 읽지 않은 파일은 어떤 호출이든 담을 수 있으므로 소비자는 react-native target의 `handler-without-invocation`·
 `module-export-without-import`·`component-export-without-require`·`event-emit-without-listen`을 `-unverified`로 낸다.
 `js-binding-scope:`는 거의 모든 앱에 있어 이 판정을 바꾸지 않는다.
@@ -1296,7 +1298,7 @@ error 전제는 다음과 같다. "서버 측"은 link의 server member이고, �
 - (d) 이 호출에 적용되는 dynamic 선언이 없다. `dynamicScope`가 없는 dynamic decl은 항상, 있는 decl은 스코프가 이 호출과
   겹칠 수 있을 때만 적용된다([dynamic 선언의 스코프](#dynamic-선언의-스코프-dynamicscope)). contract 측은 dynamic contract가 같은
   방식으로 `route-call-without-contract`의 전제가 된다.
-- (e) 테스트 소스 사실(`testSource`)이 아니다. 테스트 소스 decl은 decl↔contract 드리프트에도 넣지 않고, `diff --http`는 두 시점의 조인 전에 빼므로 표면과 호출 판정 모두 보지 않는다. 마스킹된 호출(`maskedSegments`)과 동사가 동적인
+- (e) 테스트 소스 사실(`testSource`)이 아니다. 테스트 소스 decl은 decl↔contract 드리프트에도 넣지 않고, `diff --http`는 두 시점의 결합에서 모두 빼므로 표면과 호출 판정 모두 보지 않는다(그 decl의 `service`는 scope를 정하는 데 쓴다). 마스킹된 호출(`maskedSegments`)과 동사가 동적인
   호출(`methodDynamic`)도 error 근거가 아니다. method 불일치는 모든 경로 후보가 증명 가능하고
   suffix 후보가 아닐 때만 error다.
 - (f) 서버 측에 route-decl을 스캔한 문서가 하나 이상 있다. platform이 `openapi`가 아니고
