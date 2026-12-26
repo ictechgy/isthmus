@@ -280,6 +280,39 @@ test('마지막 decl이 테스트로 옮겨 간 service도 scope를 지켜 호�
   }
 });
 
+test('workspace link: 테스트 decl의 service는 이름 없는 운영 decl을 밀어내지 않고, 모호한 귀속은 파손을 증명하지 않는다', () => {
+  const tests = { sourceSets: { tests: 'included' }, dispatch: 'specificity' };
+  const api = { service: 'api' };
+  const calls = client(call('GET', '/x', api));
+  const workspace = parseWorkspaceManifest({ format: 'isthmus-workspace', version: 1,
+    members: [{ name: 'api', project: '/work/example', revision: 'r1', documents: ['server.json'] },
+      { name: 'app', project: '/work/example', revision: 'r1', documents: ['client.json'] }],
+    links: [{ name: 'app-api', client: 'app', server: 'api', match: { services: ['api'] } }] });
+  const diff = (before: Array<ReturnType<typeof decl>>, after: Array<ReturnType<typeof decl>>) => {
+    const snapshot = (facts: Array<ReturnType<typeof decl>>) => ({ workspace,
+      documents: new Map([['server.json', server(facts, tests)], ['client.json', calls]]) });
+    const { summary, findings } = createHttpWorkspaceDiff(snapshot(before), snapshot(after));
+    return { counts: [summary.provenBrokenCalls, summary.routesRemoved, summary.routesAdded], codes: findings.map(({ code }) => code),
+      reasons: findings.flatMap((finding) => finding.calls ?? []).flatMap(({ reasons }) => reasons ?? []) };
+  };
+  const x = decl('GET', '/x');
+  const mock = (extra: Record<string, unknown>) => decl('GET', '/mock', { ...api, ...extra });
+  assert.deepEqual(diff([x], [x, mock({ testSource: true })]), { counts: [0, 0, 0], codes: [], reasons: [] });
+  // 유일한 운영 decl이 테스트로 옮겨 가면 이름 없는 운영 decl이 곁에 있어도 파손이다.
+  const named = decl('GET', '/x', api);
+  const moved = decl('GET', '/x', { ...api, testSource: true });
+  assert.deepEqual(diff([named], [moved]).counts, [1, 1, 0]);
+  const beside = diff([named, decl('GET', '/health')], [moved, decl('GET', '/health')]);
+  assert.equal(beside.counts[0], 1);
+  assert.equal(beside.codes.includes('removed-bound-route'), true);
+  // 운영 decl이 service를 밝혀 이름 없는 운영 decl이 빠지면 귀속이 모호하므로 확정하지 않는다.
+  const ambiguous = diff([x], [x, mock({})]);
+  assert.equal(ambiguous.counts[0], 0);
+  assert.equal(ambiguous.codes.includes('link-service-ambiguous'), true);
+  assert.equal(ambiguous.codes.includes('removed-bound-route-unverified'), true);
+  assert.deepEqual(ambiguous.reasons, ['after-service-ambiguous']);
+});
+
 test('suffix 결합도 이긴 decl보다 구체적인 정규식 decl을 대상에 남긴다', () => {
   const base = client(call('GET', '/orders/{}', { pathAnchor: 'base' }));
   const fallback = [decl('GET', '/orders/{}', regex(1)), decl('GET', '/orders/{**}')];

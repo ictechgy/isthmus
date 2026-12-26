@@ -303,7 +303,7 @@ export interface WorkspaceLinkJoin {
  * workspace link 하나의 http 조인이다. 선언 측은 `servers`와 `contracts`, 호출 측은 `clients` 문서다(문서 신원으로 정한다).
  *
  * trace와 `diff --http`가 같은 귀속(`match`)·서비스 범위 규칙을 쓰도록 한 곳에 둔다. diff는 base·head 선언 측을 같은
- * 호출 측과 따로 조인해 결합 결과를 비교한다. `excludeTests`면 테스트 소스 서버 선언은 서비스 범위만 정하고 결합하지 않는다.
+ * 호출 측과 따로 조인해 결합 결과를 비교한다. `excludeTests`면 테스트 소스 서버 선언은 서비스 범위에도 결합에도 쓰지 않는다.
  */
 export function joinWorkspaceLink(link: TraceLink, servers: readonly BridgeFactsDocument[],
   contracts: readonly BridgeFactsDocument[], clients: readonly BridgeFactsDocument[], excludeTests = false): WorkspaceLinkJoin {
@@ -335,7 +335,8 @@ export function joinWorkspaceLink(link: TraceLink, servers: readonly BridgeFacts
  * - `match.services`가 없는데 선언 측 서비스 신원(이름 없는 것 포함)이 둘 이상이면 어느 서비스를 부르는지 모르므로
  *   선언을 하나도 잇지 않고 issue를 남긴다. 다른 서비스의 선언에 조용히 잇지 않기 위해서다.
  *
- * `joins`가 뺀 선언의 서비스는 `match.services`가 고른 것만 센다. 고르지 않은 테스트 전용 서비스가 범위를 흐리지 않게 한다.
+ * `joins`가 뺀 선언(테스트 소스)의 서비스는 세지 않는다. 세면 테스트 선언 하나가 이름 없는 운영 선언을 범위 밖으로 밀어낸다.
+ * 마지막 운영 선언이 테스트로 옮겨 간 서비스도 link scope 자체는 남으므로, 그 호출은 빈 선언과 비교돼 미결합으로 판정된다.
  */
 function linkServiceScope(link: TraceLink, servers: readonly BridgeFactsDocument[],
   joins: (fact: BridgeFact) => boolean): LinkServiceScope {
@@ -345,11 +346,8 @@ function linkServiceScope(link: TraceLink, servers: readonly BridgeFactsDocument
   for (const document of servers) {
     for (const fact of document.facts) {
       if (fact.kind !== 'route-decl' && fact.kind !== 'route-contract') continue;
+      if (!joins(fact)) continue;
       const service = fact.service ?? document.service;
-      if (!joins(fact)) {
-        if (service !== undefined && narrowed?.has(service)) named.add(service);
-        continue;
-      }
       if (service === undefined) unnamed += 1;
       else named.add(service);
     }

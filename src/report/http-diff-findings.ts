@@ -82,7 +82,7 @@ export interface HttpDiffCall {
 /** error 전제 중 증명하지 못한 것이다(docs/HTTP-DIFF.md의 error 전제 표). */
 export type HttpDiffReason =
   | 'before-binding-unproven' | 'base-anchored-call' | 'method-dynamic' | 'test-source' | 'masked-call'
-  | 'after-unattributed' | 'after-not-evaluated' | 'after-outcome-unproven' | 'after-declaration-gap'
+  | 'after-service-ambiguous' | 'after-unattributed' | 'after-not-evaluated' | 'after-outcome-unproven' | 'after-declaration-gap'
   | 'contract-not-authoritative';
 
 /** finding 하나다. 코드에 해당하는 필드만 싣는다. */
@@ -334,7 +334,7 @@ function afterOutcome(afterCall: RouteCallResult | undefined, side: HttpDiffSide
  * 깨진 호출의 error 전제 중 증명하지 못한 것들이다. 비어 있으면 error다.
  *
  * check의 error 전제를 diff에 옮겼다: base 결합이 증명됐고, 호출이 root·확정 동사·비테스트·비마스킹이며, head에서도
- * 같은 scope에 귀속돼 그 측을 스캔한 선언 측과 비교했고, 결과가 증명된 미결합이며, head 그 측에 공백이 없다.
+ * 서비스 범위가 정해진 같은 scope에 귀속돼 그 측을 스캔한 선언 측과 비교했고, 결과가 증명된 미결합이며, head 그 측에 공백이 없다.
  * contract 측은 계약이 authoritative일 때만 error다 — 스펙에서 빠져도 서버가 받을 수 있다.
  */
 function unprovenPremises(pair: HttpDiffScopePair, side: HttpDiffSide, call: RouteCallResult,
@@ -346,6 +346,7 @@ function unprovenPremises(pair: HttpDiffScopePair, side: HttpDiffSide, call: Rou
     ['method-dynamic', call.method === undefined],
     ['test-source', call.testSource],
     ['masked-call', call.masked],
+    ['after-service-ambiguous', pair.serviceIssues?.after !== undefined],
     ['after-unattributed', afterCall === undefined],
     ['after-not-evaluated', afterCall !== undefined && outcome === undefined],
     ['after-outcome-unproven', outcome !== undefined && !provenUnbound(outcome)],
