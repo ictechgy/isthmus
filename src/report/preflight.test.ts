@@ -398,7 +398,9 @@ test('수신자 하나라도 불완전하면 간접 도달한 완전한 수신�
     const other = document.facts.find(({ method }) => method === 'other')!;
     const incomplete = { ...other, location: at('ios/Second.swift', 7), symbol: { qualifiedName: 'Second.handle', usr: 's:second' },
       handlerScope: { start: at('ios/Second.swift', 7), end: at('ios/Second.swift', 9), complete: false } };
-    return { ...document, facts: order === 'first' ? [incomplete, ...document.facts] : [...document.facts, incomplete] };
+    // 등록 사실이 있으면 등록 배선만으로도 경계가 열려 핸들러 배선을 검사하지 못한다.
+    const facts = document.facts.filter(({ kind }) => kind !== 'channel-register');
+    return { ...document, facts: order === 'first' ? [incomplete, ...facts] : [...facts, incomplete] };
   });
   for (const order of ['first', 'last'] as const) {
     const report = createPreflightReport({ ...input, bridges: extra(order) });
