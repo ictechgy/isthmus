@@ -78,6 +78,10 @@ export interface JsFileScan {
    * 다른 파일의 export를 봐야 알 수 있어 문서 단계가 판정한다.
    */
   readonly identifierEscapes: ReadonlyMap<string, number>;
+  /** 이 파일이 제자리에서 바꾼 메서드다(네이티브 모듈 이름 → 메서드). 이 파일의 호출에는 이미 반영했다. */
+  readonly overwrittenMethods: ReadonlyMap<string, ReadonlySet<string>>;
+  /** import한 이름을 거쳐 바꾼 메서드다(로컬 이름 → 메서드). 그 이름이 모듈인지는 문서 단계가 안다. */
+  readonly overwrittenImportMethods: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 /** 스캔이 세는 한계 분류다. */
@@ -392,8 +396,8 @@ interface ScanContext {
    * 판정한다.
    */
   readonly requireSpecifiers: Map<string, string>;
-  /** `requireSpecifiers` 중 초기값 전체가 그 `require` 식 하나인지 증명하지 못한 이름이다. */
-  readonly unprovenRequireNames: Set<string>;
+  /** `requireSpecifiers`의 이름별 `require` 위치와, 초기값 전체가 그 식 하나임을 증명했는지다. */
+  readonly requireEvidence: Map<string, { readonly requireAt: number; readonly proven: boolean }>;
   /** 수집 중 상수로 확정한 계산 이름이다. 동결 뒤 다시 읽는다(validateConstantNames). */
   readonly constantNames: ConstantName[];
   readonly overwritten: OverwrittenModules;
@@ -417,6 +421,10 @@ interface ScanContext {
    * 수집이 끝난 뒤에 만든다(수집 중에는 undefined다).
    */
   moduleObjectScopes?: ScopedBindingTable;
+  /** 선언·재대입 수집이 끝나 `scopes`가 동결됐는지다. */
+  bindingsFrozen: boolean;
+  /** 선언 없는 `require` 대입이 있는지의 판정 결과다(loaderReplaced). 동결 뒤에 한 번 계산한다. */
+  loaderReassigned?: boolean;
   readonly unstableAliasNames: ReadonlySet<string>;
   defaultExport?: BoundName;
 }
@@ -613,7 +621,8 @@ function createBoundContext(source: string): ScanContext {
     localNames: new Set(),
     functionOrClassNames: new Set(),
     requireSpecifiers: new Map(),
-    unprovenRequireNames: new Set(),
+    requireEvidence: new Map(),
+    bindingsFrozen: false,
     constantNames: [],
     overwritten: { registry: false, entries: new Set(), methods: new Map(), importMethods: new Map() },
     requireModules: new Map(),
@@ -630,6 +639,7 @@ function createBoundContext(source: string): ScanContext {
   };
   collectBindings(context);
   context.scopes.freeze();
+  context.bindingsFrozen = true;
   context.moduleObjectScopes = moduleObjectTable(context);
   context.registryScopes = replayRegistryEvents(context);
   const writes = propertyWrites(context);
@@ -695,11 +705,25 @@ function requireProven(context: ScanContext, origin: RegistryOrigin): boolean {
 }
 
 /**
- * 위치의 `require`가 매개변수나 이 파일의 선언인지 본다 — 테스트 대역을 돌려주는 함수일 수 있어 모듈의 증거가 아니다.
- * 뒤에 오는 선언은 수집이 끝나야 보이므로 최종 판정은 동결 뒤에 다시 한다.
+ * 위치의 `require`가 CommonJS 로더가 아닐 수 있는지 본다 — 매개변수·이 파일의 선언·값 import거나, 선언 없이 대입한 이름이다.
+ * 테스트 대역을 돌려주는 함수일 수 있어 모듈의 증거가 아니다. 뒤에 오는 선언·대입은 수집이 끝나야 보이므로 최종 판정은
+ * 동결 뒤에 다시 한다.
  */
 function requireRedeclared(context: ScanContext, index: number): boolean {
-  return isShadowed(context, 'require', index) || declaredLocallyAt(context, 'require', index);
+  return isShadowed(context, 'require', index) || declaredLocallyAt(context, 'require', index) || loaderReplaced(context);
+}
+
+/**
+ * 파일이 `require`를 import하거나, 어떤 선언·매개변수도 차지하지 않은 자리에서 다시 대입하는지 본다. 그 대입은 로더 자체를
+ * 바꾸고 언제 실행되는지 모르므로 위치와 무관하게 파일 전체에 적용한다. 자기 범위의 `require`에 대입한 것은 그 범위의
+ * 일이다. 동결 전에는 대입 대상을 정할 수 없어 import만 본다.
+ */
+function loaderReplaced(context: ScanContext): boolean {
+  if (context.importsByLocalName.has('require') || context.namespaceImports.has('require')) return true;
+  if (!context.bindingsFrozen) return false;
+  context.loaderReassigned ??= (context.bindingEvents.get('require') ?? []).some((event) => event.kind === 'invalidate' &&
+    !isShadowed(context, 'require', event.index) && !declaredLocallyAt(context, 'require', event.index));
+  return context.loaderReassigned;
 }
 
 /**
@@ -918,11 +942,12 @@ function validateConstantNames(context: ScanContext, withdrawnValues: Map<BoundN
   }
 }
 
-/** 거둔 값과 파일이 속성을 바꾼 모듈의 export를 지운다 — 다른 파일은 그 import를 출처 모름으로 센다. */
+/**
+ * 거둔 값의 export를 지운다 — 다른 파일은 그 import를 출처 모름으로 센다. 메서드만 바꾼 모듈은 여전히 그 모듈이므로 export를
+ * 남기고, 바꾼 메서드를 문서 단계에 넘긴다(JsFileScan.overwrittenMethods).
+ */
 function withdrawExports(context: ScanContext, withdrawnValues: ReadonlyMap<BoundName, boolean>): void {
-  const { methods } = context.overwritten;
-  const withdrawn = (value: BoundName) => withdrawnValues.has(value) ||
-    ('name' in value && (methods.has(value.name) || methods.has(ANY_NAME)));
+  const withdrawn = (value: BoundName) => withdrawnValues.has(value);
   for (const [name, value] of context.namedExports) if (withdrawn(value)) context.namedExports.delete(name);
   if (context.defaultExport !== undefined && withdrawn(context.defaultExport)) delete context.defaultExport;
 }
@@ -1066,9 +1091,17 @@ function addOverwritten(target: Map<string, Set<string>>, name: string, method: 
 
 /** 모듈의 그 메서드를 파일 어딘가에서 다른 값으로 바꿨는지 본다. */
 function methodOverwritten(context: ScanContext, bound: BoundName, method: string): boolean {
-  if (!('name' in bound)) return false;
-  return [bound.name, ANY_NAME].some((name) => {
-    const methods = context.overwritten.methods.get(name);
+  return 'name' in bound && overwritesMethod(context.overwritten.methods, bound.name, method);
+}
+
+/** 모듈 이름별 바꾼 메서드 표에 그 모듈의 그 메서드가 있는지 본다. 정하지 못한 모듈·메서드 이름은 모두를 덮는다. */
+export function overwritesMethod(
+  overwritten: ReadonlyMap<string, ReadonlySet<string>>,
+  module: string,
+  method: string,
+): boolean {
+  return [module, ANY_NAME].some((name) => {
+    const methods = overwritten.get(name);
     return methods !== undefined && (methods.has(method) || methods.has(ANY_NAME));
   });
 }
@@ -1101,6 +1134,8 @@ export function scanJsSource(source: string): JsFileScan {
     },
     counts: context.counts,
     identifierEscapes: context.identifierEscapes,
+    overwrittenMethods: context.overwritten.methods,
+    overwrittenImportMethods: context.overwritten.importMethods,
   };
 }
 
@@ -1167,8 +1202,7 @@ export function scanJsEvents(source: string): { facts: ScannedJsEvent[]; unsuppo
   };
   for (const declaration of declarations) {
     const { nameIndex, valueIndex } = declaration;
-    if (!declaration.fileScope || declaredLocallyAt(context, 'require', valueIndex) ||
-      isShadowed(context, 'require', valueIndex) || readRequireSpecifier(tokens, valueIndex) !== 'react-native' ||
+    if (!declaration.fileScope || requireRedeclared(context, valueIndex) || readRequireSpecifier(tokens, valueIndex) !== 'react-native' ||
       !endsExpression(tokens, valueIndex + 3)) continue;
     namespace(tokens[nameIndex]!.text, nameIndex, valueIndex + 4);
   }
@@ -2807,10 +2841,9 @@ function requireOrigin({ specifier, member, proven, requireAt }: RequireInitiali
 }
 
 /** 이름의 가져온 곳 후보를 기록한다. 마지막 선언이 이긴다. */
-function recordRequireSpecifier(context: ScanContext, name: string, { specifier, proven }: RequireInitializer): void {
+function recordRequireSpecifier(context: ScanContext, name: string, { specifier, proven, requireAt }: RequireInitializer): void {
   context.requireSpecifiers.set(name, specifier);
-  if (proven) context.unprovenRequireNames.delete(name);
-  else context.unprovenRequireNames.add(name);
+  context.requireEvidence.set(name, { requireAt, proven });
 }
 
 /**
@@ -3547,7 +3580,7 @@ function propertyBaseSpecifier(context: ScanContext, index: number): string | un
   // 속성 자리 API는 수집이 끝난 뒤(두 번째 순회)에만 읽는다 — 모듈 객체 출처 표가 있다.
   const table = context.moduleObjectScopes!;
   const base = tokens[index - 2];
-  const requireIsLocal = declaredLocallyAt(context, 'require', index);
+  const requireIsLocal = declaredLocallyAt(context, 'require', index) || loaderReplaced(context);
   if (base?.text === ')') {
     const open = openingOf(tokens, index - 2);
     const callee = open === undefined ? undefined : open - 1;
@@ -3821,7 +3854,8 @@ function mechanismOf(
   }
   const required = context.requireSpecifiers.get(localName);
   if (required !== undefined) {
-    if (context.unprovenRequireNames.has(localName)) return undefined;
+    const evidence = context.requireEvidence.get(localName)!;
+    if (!evidence.proven || requireRedeclared(context, evidence.requireAt)) return undefined;
     return expoSpecifierPattern.test(required) ? 'expo' : undefined;
   }
   if (declaredLocallyAt(context, localName, start)) return undefined;
@@ -3915,19 +3949,16 @@ function collectBoundMemberCall(context: ScanContext, start: number): number {
   const bound = binding !== undefined ||
     ((resolution?.claimed === false || uncertain) && context.importsByLocalName.has(token.text));
   /**
-   * 호출 하나를 기록한다. 파일이 그 메서드를 다른 값으로 바꿨으면 네이티브 호출로 귀속하지 않고 센다 — import한 이름은
-   * 모듈인지 문서 단계가 알므로 불확실로 표시한다.
+   * 호출 하나를 기록한다. 파일이 그 메서드를 다른 값으로 바꿨으면 네이티브 호출로 귀속하지 않고 센다. import한 이름을 거친
+   * 변경은 어느 모듈인지 알아야 하므로 문서 단계가 반영한다.
    */
   const record = (method: string, dynamicMethod: boolean, at: JsToken): void => {
     if (binding !== undefined && !dynamicMethod && methodOverwritten(context, binding, method)) {
       context.counts.escapedModuleReferences++;
       return;
     }
-    const replaced = context.overwritten.importMethods.get(token.text);
-    const unsure = uncertain || (binding === undefined && replaced !== undefined && !dynamicMethod &&
-      (replaced.has(method) || replaced.has(ANY_NAME)));
     if (dynamicMethod) context.counts.dynamicMethodNames++;
-    context.memberCalls.push({ ident: token.text, ...(binding !== undefined ? { binding } : unsure ? { uncertain: true as const } : {}),
+    context.memberCalls.push({ ident: token.text, ...(binding !== undefined ? { binding } : uncertain ? { uncertain: true as const } : {}),
       method, dynamicMethod, token: at });
   };
   const accessor = tokens[start + 1];

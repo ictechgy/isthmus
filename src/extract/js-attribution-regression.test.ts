@@ -125,7 +125,60 @@ test('다른 파일의 모듈 바인딩도 어느 쪽 파일이 바꾸든 바꾼
   assert.ok(gaps(importer).includes('js-binding-scope'));
   const exporter = { 'a.ts': `${declared} C.run = mock;`, 'b.ts': `import { C } from './a'; C.run();` };
   assert.deepEqual(staticFacts(exporter), ['module-import C']);
-  assert.ok(gaps(exporter).includes('unattributed-js-relative-calls'));
+  assert.ok(gaps(exporter).includes('js-binding-scope'));
+});
+
+/** JS 문서를 Swift 핸들러와 이어 보존되는 심볼을 돌려준다. */
+function retained(source: string | Record<string, string>, channel: string, methods: readonly string[]): string[] {
+  const swift = parseBridgeFactsDocument({ format: 'bridge-facts', version: 1, tool: { name: 'cartograph', version: '1' },
+    generatedAt: '2026-12-26T00:00:00Z', platform: 'swift', target: 'react-native', project: '/app', limitations: [],
+    facts: methods.map((method, index) => ({ kind: 'method-handle', channel, method, dynamic: false,
+      location: { path: 'ios/Native.swift', line: index + 1, column: 1 },
+      symbol: { qualifiedName: `${channel}.${method}`, usr: `s:${channel}.${method}` } })) });
+  const documents = [parseBridgeFactsDocument(JSON.parse(JSON.stringify(extract(source)))), swift];
+  return createRetentionsDocument(joinBridgeDocuments(documents), '2026-12-26T00:00:00Z', '1')
+    .retentions.map(({ symbol }) => symbol.usr!).sort();
+}
+
+test('같은 export의 별칭 하나로 바꾼 메서드는 다른 별칭의 호출에서도 빼고 나머지 메서드는 보존한다', () => {
+  const declared = 'export const C = NativeModules.C;';
+  const cases: Record<string, Record<string, string>> = {
+    '두 별칭': { 'a.ts': declared, 'b.ts': `import { C as A, C as B } from './a'; A.run = mock; B.run(); B.stop();` },
+    '내보낸 파일이 변경': { 'a.ts': `${declared} C.run = mock;`, 'b.ts': `import { C } from './a'; C.run(); C.stop();` },
+    '별칭 export': { 'a.ts': `const X = NativeModules.C; export { X as C, X as D };`,
+      'b.ts': `import { C, D } from './a'; C.run = mock; D.run(); D.stop();` },
+    '같은 모듈의 직접 접근': { 'a.ts': declared,
+      'b.ts': `import { C } from './a'; const L = NativeModules.C; C.run = mock; L.run(); NativeModules.C.run(); L.stop();` },
+    '배럴이 변경': { 'a.ts': declared, 'index.ts': `export { C } from './a'; import { C as Own } from './a'; Own.run = mock;`,
+      'b.ts': `import { C } from './index'; C.run(); C.stop();` },
+  };
+  for (const [name, files] of Object.entries(cases)) {
+    assert.deepEqual(retained(files, 'C', ['run', 'stop']), ['s:C.stop'], name);
+    assert.ok(gaps(files).includes('js-binding-scope'), name);
+  }
+  // 사슬 밖의 파일(테스트 대역 등)이 바꾼 것은 다른 파일의 호출을 지우지 않는다.
+  assert.deepEqual(retained({ 'a.ts': declared, 'app.ts': `import { C } from './a'; C.run();`,
+    'app.test.ts': `import { C } from './a'; C.run = jest.fn();` }, 'C', ['run', 'stop']), ['s:C.run']);
+});
+
+test('import하거나 선언 없이 대입한 require는 react-native 모듈의 증거가 아니다', () => {
+  const swift = (source: string) => retained(source, 'A', ['run']);
+  assert.deepEqual(swift(`const RN = require('react-native'); ${run}`), ['s:A.run']);
+  for (const loader of [`import require from './shim';`, `import { load as require } from './shim';`, `import * as require from './shim';`,
+    'require = mock;', 'function install() { require = mock; }', '({ require } = mocks);', '[require] = mocks;', 'require ||= mock;']) {
+    for (const use of [`const RN = require('react-native'); ${run}`, `${run} var RN = require('react-native');`,
+      `require('react-native').NativeModules.A.run();`, `const { NativeModules } = require('react-native'); NativeModules.A.run();`,
+      `const RN = _interopRequireWildcard(require('react-native')); ${run}`]) {
+      const source = `${loader} ${use}`;
+      assert.deepEqual(staticFacts(source), [], source);
+      assert.deepEqual(swift(source), [], source);
+      assert.ok(gaps(source).length > 0, source);
+    }
+  }
+  assert.deepEqual(staticFacts(`const RN = require('react-native'); ${run} require = mock;`), []);
+  // 자기 범위의 require에 대입한 것은 로더를 바꾸지 않는다.
+  assert.deepEqual(staticFacts(`const RN = require('react-native'); ${run} function f(require) { require = mock; }`), attributed);
+  assert.deepEqual(staticFacts(`const RN = require('react-native'); ${run} require.cache = {};`), attributed);
 });
 
 test('계산 속성의 쉼표 연산자는 첫 식을 이름으로 확정하지 않는다', () => {

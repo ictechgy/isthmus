@@ -9,7 +9,7 @@
 import { compareStrings } from '../compare.ts';
 import type { BridgeFact, BridgeFactsDocument, BridgeLocation } from '../exchange/parse.ts';
 import type { BoundName, ScannedImport } from './js-scan.ts';
-import { isScannedApiImport, scanJsSource } from './js-scan.ts';
+import { isScannedApiImport, overwritesMethod, scanJsSource } from './js-scan.ts';
 import type { JsFileScan } from './js-scan.ts';
 
 /** 스캔 대상이 되는 JS/TS 확장자다. */
@@ -73,9 +73,16 @@ export function createJsFactsDocument(
     // 모듈 바인딩으로 해석되지 않은 import 이름이다. 스캔이 이름으로 읽는 API가 아니면 값의 출처를 모른다.
     const untracedImports = new Set<string>();
     const importCalls = countImportCalls(scan);
+    const overwrites = new ModuleOverwrites();
     for (const entry of scan.imports) {
-      const bound = resolveImport(scans, file.path, entry);
+      const bound = resolveImport(scans, file.path, entry, overwrites);
       if (bound !== undefined) {
+        const replaced = scan.overwrittenImportMethods.get(entry.localName);
+        if (replaced !== undefined && 'name' in bound) {
+          overwrites.addMethods(bound.name, replaced);
+          // 바꾼 자리도 스캔이 따라가지 않는 값이다 — 바꾼 메서드를 부르지 않는 파일에서도 드러나게 센다.
+          escapedModuleReferences += replaced.size;
+        }
         importBindings.set(entry.localName, bound);
         moduleNames.add(entry.localName);
         continue;
@@ -94,6 +101,10 @@ export function createJsFactsDocument(
       if (moduleNames.has(ident)) escapedModuleReferences += count;
     }
     for (const fact of scan.facts) {
+      if (fact.kind === 'method-invoke' && !fact.dynamic && overwrites.has(fact.channel, fact.method!)) {
+        escapedModuleReferences++;
+        continue;
+      }
       facts.push(toFact(file.path, fact));
     }
     for (const call of scan.memberCalls) {
@@ -105,6 +116,10 @@ export function createJsFactsDocument(
       const bound = call.binding ?? importBindings.get(call.ident);
       if (bound === undefined) continue;
       const name = 'name' in bound ? bound.name : bound.dynamicExpression;
+      if ('name' in bound && !call.dynamicMethod && overwrites.has(bound.name, call.method)) {
+        escapedModuleReferences++;
+        continue;
+      }
       facts.push({
         kind: 'method-invoke',
         channel: name,
@@ -150,7 +165,39 @@ function countImportCalls(scan: JsFileScan): Map<string, number> {
 }
 
 /**
- * `import X from 'spec'`을 스캔 집합 안에서 해석한다.
+ * 한 파일에서 보이는, 모듈 객체를 제자리에서 바꾼 메서드다.
+ *
+ * 같은 파일의 별칭은 모두 같은 객체를 가리키므로 로컬 이름이 아니라 네이티브 모듈 이름으로 합친다. 이 파일이 import를 거쳐
+ * 바꾼 것과, import 사슬에 있는 파일(export한 파일·배럴)이 바꾼 것을 본다. 사슬 밖의 파일이 바꾼 것은 넣지 않는다 — 테스트가
+ * 심은 대역 하나가 앱 전체의 호출을 지우기 때문이다.
+ */
+class ModuleOverwrites {
+  readonly #own = new Map<string, Set<string>>();
+  /** 사슬에 있는 파일의 표다. 여러 import가 같은 파일을 지나도 한 번만 본다. */
+  readonly #foreign = new Set<ReadonlyMap<string, ReadonlySet<string>>>();
+
+  /** 모듈의 바꾼 메서드를 더한다. */
+  addMethods(module: string, methods: ReadonlySet<string>): void {
+    const known = this.#own.get(module) ?? new Set<string>();
+    for (const method of methods) known.add(method);
+    this.#own.set(module, known);
+  }
+
+  /** import 사슬에 있는 파일이 바꾼 메서드 표를 더한다. */
+  addFile(overwritten: ReadonlyMap<string, ReadonlySet<string>>): void {
+    if (overwritten.size > 0) this.#foreign.add(overwritten);
+  }
+
+  /** 그 모듈의 그 메서드가 네이티브 구현이 아닐 수 있는지 본다. */
+  has(module: string, method: string): boolean {
+    if (overwritesMethod(this.#own, module, method)) return true;
+    for (const overwritten of this.#foreign) if (overwritesMethod(overwritten, module, method)) return true;
+    return false;
+  }
+}
+
+/**
+ * `import X from 'spec'`을 스캔 집합 안에서 해석한다. 지나온 파일이 바꾼 메서드는 `overwrites`에 더한다.
  *
  * 상대 specifier만 해석한다 — 패키지 specifier는 스캔 집합(node_modules는
  * 제외됨) 밖이라 귀속 근거가 없다. 배럴 재수출은 순환을 피하기 위해 홉 상한
@@ -160,7 +207,9 @@ function resolveImport(
   scans: ReadonlyMap<string, JsFileScan>,
   fromPath: string,
   entry: ScannedImport,
+  overwrites: ModuleOverwrites,
 ): BoundName | undefined {
+  const barrels: { readonly scan: JsFileScan; readonly specifier: string; readonly exportedName: string }[] = [];
   let specifier = entry.specifier;
   let exportedName: string | 'default' = entry.exportedName;
   let currentDir = dirnameOf(fromPath);
@@ -172,11 +221,25 @@ function resolveImport(
     const bound = exportedName === 'default'
       ? scan.exports.defaultName
       : scan.exports.named.get(exportedName);
-    if (bound !== undefined) return bound;
+    if (bound !== undefined) {
+      overwrites.addFile(scan.overwrittenMethods);
+      for (const barrel of barrels) {
+        overwrites.addFile(barrel.scan.overwrittenMethods);
+        if (!('name' in bound) || barrel.scan.overwrittenImportMethods.size === 0) continue;
+        // 배럴이 다시 내보내는 것과 같은 export를 직접 import해 바꿨을 수도 있다.
+        for (const { localName, specifier: from, exportedName: name } of barrel.scan.imports) {
+          const replaced = from === barrel.specifier && name === barrel.exportedName
+            ? barrel.scan.overwrittenImportMethods.get(localName) : undefined;
+          if (replaced !== undefined) overwrites.addMethods(bound.name, replaced);
+        }
+      }
+      return bound;
+    }
     const reexport = exportedName === 'default'
       ? scan.exports.reexported.get('default')
       : scan.exports.reexported.get(exportedName);
     if (reexport === undefined) return undefined;
+    barrels.push({ scan, specifier: reexport.specifier, exportedName: reexport.exportedName });
     specifier = reexport.specifier;
     exportedName = reexport.exportedName;
     currentDir = dirnameOf(target);
