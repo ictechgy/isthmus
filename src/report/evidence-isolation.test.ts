@@ -10,7 +10,7 @@ import {
 import { joinMessageBridges } from '../join/messages.ts';
 import { createCheckReport } from './check-report.ts';
 import { createBridgeDiff } from './diff.ts';
-import { createBridgeGraph } from './graph.ts';
+import { createBridgeGraph, renderBridgeGraph } from './graph.ts';
 import { createBridgeImpact, hasImpactBlockers } from './impact.ts';
 import { createBridgeQuery, createRelationQuery } from './query.ts';
 import { createRetentionsDocument } from './retentions.ts';
@@ -193,6 +193,30 @@ test('뜻이 갈리는 dart 컬럼은 다른 생산자의 같은 철자와 섞�
   assert.deepEqual(codesOf(missing).map(([code]) => code), ['column-use-without-decl', 'column-use-without-decl-unverified']);
 });
 
+test('뜻이 갈리는 dart 컬럼의 진단과 한계는 impact에서 고른 사용과 관계에만 닿는다', () => {
+  const use = (platform: 'python' | 'dart', channel: string, method?: string) => ({ kind: 'relation-use', channel,
+    location: at(`src/${platform}/${channel}`), ...(method === undefined ? {} : { method }) });
+  const documents = [
+    facts('dart', 'persistence', [use('dart', 'public.users'), use('dart', 'public.users', 'a%2Eb')]),
+    facts('python', 'persistence', [use('python', 'public.users'), use('python', 'public.users', 'a%2Eb'), { ...use('python', 'public.orders'), location: at('src/other') },
+      use('python', 'public.orders', 'id')]),
+    facts('sql', 'persistence', [['public.users'], ['public.users', 'id'], ['public.orders'], ['public.orders', 'id']].map(([channel, method]) => (
+      { ...declaration, channel: channel!, location: at(`db/${channel}.${method ?? ''}`), ...(method === undefined ? {} : { method }) }))),
+  ];
+  const run = (file: string) => createBridgeImpact(documents, parseImpactSelection({ format: 'isthmus-changes', version: 1, files: [file], symbols: [] }));
+  const columnCodes = (file: string) => run(file).issues.flatMap(({ code, method }) => (method === undefined ? [] : [code]));
+  const encoding = (file: string) => run(file).relevantLimitations.filter(({ message }) => message.startsWith('ambiguous-column-encoding: 1 '));
+
+  assert.deepEqual(columnCodes('src/dart/public.users'), ['column-use-without-decl-unverified']);
+  assert.deepEqual(columnCodes('src/python/public.users'), ['column-use-without-decl']);
+  assert.deepEqual(encoding('src/dart/public.users').map(({ channels }) => channels), [['public.users']]);
+  for (const file of ['src/python/public.orders', 'db/public.orders.id']) {
+    const report = run(file);
+    assert.deepEqual([report.selectedFacts.length, report.relevantLimitations, report.issues], [1, [], []], file);
+    assert.equal(hasImpactBlockers(report), false, file);
+  }
+});
+
 test('한 관계로 해석되는 두 철자의 같은 컬럼 누락은 하나로 보고한다', () => {
   const joined = relations([{ channel: 'users', method: 'mail' }, { channel: 'app.users', method: 'MAIL' }],
     [{ channel: 'app.users' }, { channel: 'app.users', method: 'id' }]);
@@ -340,5 +364,14 @@ test('미확정 주소의 한계는 transport별로 세고 graph와 보존 문�
   assert.deepEqual(prefixes(joined.limitations), expected);
   assert.deepEqual(prefixes(createBridgeGraph(emptyBridgeJoinResult(), joined).limitations), expected);
   assert.deepEqual(prefixes(createCheckReport(emptyBridgeJoinResult(), joined).limitations), expected);
+  // 텍스트 그래프의 주석도 같은 문장을 transport로 가른다.
+  const same = joinMessageBridges([
+    messages('basic-message-channel', 'dart', [], ['merged: 1']), messages('basic-message-channel', 'swift', []),
+    messages('event-channel', 'dart', [], ['merged: 1']), messages('event-channel', 'swift', [])], '/app');
+  const graph = createBridgeGraph(emptyBridgeJoinResult(), same);
+  for (const format of ['dot', 'mermaid'] as const) {
+    const comments = renderBridgeGraph(graph, format).split('\n').filter((text) => text.includes('merged: 1'));
+    assert.deepEqual(comments.map((text) => / \[transport: ([a-z-]+)\]$/u.exec(text)?.[1]), ['basic-message-channel', 'event-channel'], format);
+  }
   assert.deepEqual(prefixes(createRetentionsDocument(emptyBridgeJoinResult(), generatedAt, '1', joined).provenance!.limitations), expected);
 });

@@ -3,7 +3,7 @@ import type { BridgeFact, BridgeFactsDocument, BridgeTarget } from '../exchange/
 import { isBridgeDomainDocument } from '../exchange/parse.ts';
 import type { ImpactSelection } from '../exchange/impact-selection.ts';
 import { parseImpactSelection } from '../exchange/impact-selection.ts';
-import { BridgeJoinValidationError, createRelationResolver, joinBridgeDocuments, RelationNameScope } from '../join/join.ts';
+import { BridgeJoinValidationError, createRelationResolver, isAmbiguousColumnName, joinBridgeDocuments, RelationNameScope } from '../join/join.ts';
 import type { BridgeEndpoint, JoinLimitation, MatchedChannel, MatchedMethod, RelationResolver } from '../join/join.ts';
 import { createCheckReport, persistenceIssueKeys } from './check-report.ts';
 import type { CheckIssue } from './check-report.ts';
@@ -252,6 +252,8 @@ interface PersistenceSelection {
   readonly resolver: RelationResolver;
   readonly relations: ReadonlySet<string>;
   readonly columns: ReadonlySet<string>;
+  /** 뜻이 갈리는 이름의 사용으로 고른 (관계, 컬럼) 키다. 선언으로 고른 컬럼은 `columns`와 양쪽에 있다. */
+  readonly ambiguousColumns: ReadonlySet<string>;
 }
 
 /**
@@ -265,12 +267,17 @@ function collectPersistenceSelection(
   const resolver = createRelationResolver(documents);
   const relations = new Set<string>();
   const columns = new Set<string>();
+  const ambiguousColumns = new Set<string>();
   for (const fact of facts) {
     const key = fact.kind === 'relation-decl' ? resolver.declKey : resolver.useKey;
     relations.add(key(fact.channel));
-    if (fact.method !== undefined) columns.add(key(fact.channel, fact.method));
+    if (fact.method === undefined) continue;
+    const column = key(fact.channel, fact.method);
+    const ambiguous = isAmbiguousColumnName(fact.platform, fact.method);
+    if (!ambiguous) columns.add(column);
+    if (ambiguous || fact.kind === 'relation-decl') ambiguousColumns.add(column);
   }
-  return { resolver, relations, columns };
+  return { resolver, relations, columns, ambiguousColumns };
 }
 
 /**
@@ -278,14 +285,15 @@ function collectPersistenceSelection(
  *
  * 원문 문자열을 비교하면 비한정 사용('users')이 닿는 한정 선언 이름('public.users')을
  * 싣는 컬럼 진단이 빠진다. 관계 수준 진단은 관계가 선택되면, 컬럼 진단은 같은
- * (관계, 컬럼)이 선택되면 싣는다 — bridge의 채널·메서드 규칙과 같다. 모호한 사용은
+ * (관계, 컬럼)이 선택되면 싣는다 — bridge의 채널·메서드 규칙과 같다. 뜻이 갈리는 컬럼 이름의 진단과 같은 철자를 쓴
+ * 다른 생산자의 진단은 서로 다른 컬럼일 수 있어 따로 대조한다. 모호한 사용은
  * 후보 선언 중 하나가 선택돼도 관련 진단이다.
  */
 function isSelectedPersistenceIssue(issue: CheckIssue, selection: PersistenceSelection | undefined): boolean {
   if (selection === undefined) return false;
   const keys = persistenceIssueKeys(issue, selection.resolver);
   return keys.relations.some((key) => selection.relations.has(key)) &&
-    (keys.column === undefined || selection.columns.has(keys.column));
+    (keys.column === undefined || (keys.ambiguousColumn === true ? selection.ambiguousColumns : selection.columns).has(keys.column));
 }
 
 /** 한계가 선택한 채널·모듈·컴포넌트 이름 중 하나에 적용되는지다. */

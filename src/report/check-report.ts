@@ -9,6 +9,7 @@ import type {
   RelationResolver,
 } from '../join/join.ts';
 import {
+  isAmbiguousColumnName,
   compareLimitations, isBridgeJoinDeferred, platformUnhandledInvocations, RelationNameScope,
 } from '../join/join.ts';
 import { MessageAddressIndex } from '../join/message-address.ts';
@@ -160,6 +161,8 @@ export interface PersistenceIssueKeys {
   /** 진단 채널의 관계 키. 모호한 사용이면 후보 선언들의 키도 뒤에 붙는다. */
   readonly relations: readonly string[];
   readonly column?: string;
+  /** 컬럼 이름의 뜻이 갈리는 사용의 진단인지다. 같은 철자를 쓴 다른 생산자의 진단과 구분한다. */
+  readonly ambiguousColumn?: true;
 }
 
 /**
@@ -177,6 +180,9 @@ export function persistenceIssueKeys(
   return {
     relations: [key(issue.channel), ...(issue.candidates ?? []).map((candidate) => resolver.declKey(candidate))],
     ...(issue.method === undefined ? {} : { column: key(issue.channel, issue.method) }),
+    // 조인이 뜻이 갈리는 사용을 따로 묶으므로 증거 하나로 정해진다.
+    ...(issue.method !== undefined && issue.evidence.some(({ platform }) => isAmbiguousColumnName(platform, issue.method!))
+      ? { ambiguousColumn: true as const } : {}),
   };
 }
 

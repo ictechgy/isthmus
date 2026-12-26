@@ -156,6 +156,7 @@ function limitationComment(limitation: JoinLimitation): string {
     `${limitation.platform}/${limitation.target}/${limitation.tool}: `
     + limitation.message
     + (limitation.origin === undefined ? '' : ' [origin: consumer]')
+    + (limitation.transport === undefined ? '' : ` [transport: ${limitation.transport}]`)
     + (limitation.channels === undefined ? '' : ` [channels: ${JSON.stringify(limitation.channels)}]`);
   return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/gu, ' ');
 }

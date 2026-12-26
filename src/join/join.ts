@@ -804,7 +804,7 @@ function unjoinedFactLimitations(
       isAmbiguousDartColumnUse,
       'ambiguous-column-encoding',
       'column use facts whose name may be raw or percent-escaped',
-    ),
+    ).map((limitation) => ({ ...limitation, channels: ambiguousColumnRelations(documents, limitation) })),
     ...unjoinedLimitations(
       documents,
       isUnjoinedDynamicExport,
@@ -976,6 +976,16 @@ function isUnjoinedDynamicExport(fact: BridgeFact): boolean {
     fact.dynamic &&
     (fact.kind === 'module-export' || fact.kind === 'component-export')
   );
+}
+
+/** 뜻이 갈리는 컬럼을 쓴 관계 이름이다. 한계가 다른 관계의 판정에 닿지 않게 범위로 싣는다. */
+function ambiguousColumnRelations(
+  documents: readonly BridgeFactsDocument[],
+  { platform, target }: Pick<JoinLimitation, 'platform' | 'target'>,
+): string[] {
+  const relations = new Set(documents.filter((document) => document.platform === platform && limitationTarget(document) === target)
+    .flatMap(({ facts }) => facts.flatMap((fact) => (isAmbiguousDartColumnUse(fact) && fact.channel !== null ? [fact.channel] : []))));
+  return [...relations].sort(compareStrings);
 }
 
 /** 관계 이름이 리터럴이 아니어서 조인하지 못한 코드 참조 사실인지 확인한다. */
