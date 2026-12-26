@@ -311,6 +311,21 @@ test('workspace link: 테스트 decl의 service는 이름 없는 운영 decl을 
   assert.equal(ambiguous.codes.includes('link-service-ambiguous'), true);
   assert.equal(ambiguous.codes.includes('removed-bound-route-unverified'), true);
   assert.deepEqual(ambiguous.reasons, ['after-service-ambiguous']);
+  const billing = decl('GET', '/health', { service: 'billing' });
+  const ping = decl('GET', '/ping', api);
+  // 범위 밖 서비스의 경고는 service 없는 호출에만 해당한다. service를 밝힌 호출의 삭제는 증명된 파손이다.
+  const outside = diff([named, ping, billing], [ping, billing]);
+  assert.deepEqual(outside, { counts: [1, 1, 0], codes: outside.codes, reasons: [] });
+  assert.equal(outside.codes.includes('link-service-ambiguous'), true);
+  assert.equal(outside.codes.includes('removed-bound-route'), true);
+  assert.equal(outside.codes.includes('removed-bound-route-unverified'), false);
+  // 뺀 이름 없는 선언이 그 호출을 받을 수 있을 때만 확정하지 않는다.
+  for (const [excluded, proven] of [[[x], 0], [[decl('GET', '/{}')], 0], [[decl('GET', 'path', { dynamic: true })], 0],
+    [[decl('GET', '/health')], 1], [[decl('POST', '/x')], 1]] as const) {
+    const mixed = diff([named, ping], [ping, ...excluded]);
+    assert.equal(mixed.counts[0], proven, JSON.stringify(excluded));
+    assert.deepEqual(mixed.reasons, proven === 1 ? [] : ['after-service-ambiguous'], JSON.stringify(excluded));
+  }
 });
 
 test('suffix 결합도 이긴 decl보다 구체적인 정규식 decl을 대상에 남긴다', () => {

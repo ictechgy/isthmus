@@ -114,6 +114,8 @@ export interface HttpDiffScopePair {
   readonly contractAuthoritative: boolean;
   /** 서비스 범위를 정하지 못한 시점별 설명이다(workspace link). */
   readonly serviceIssues?: { readonly before?: string; readonly after?: string };
+  /** head에서 서비스를 정하지 못해 뺀 선언과 같은 호출의 조인이다(workspace link). 뺀 선언이 없으면 없다. */
+  readonly afterExcluded?: RouteScope;
 }
 
 /** 증명된 결합으로 보는 base 매칭 품질이다. suffix·param-to-literal 계열은 증명된 결합이 아니다. */
@@ -251,12 +253,13 @@ function impactFindings(pair: HttpDiffScopePair, side: HttpDiffSide): HttpDiffFi
   if (pair.before === undefined) return [];
   const afterKeys = new Set(sideFacts(pair.after, side).map(({ declaration }) => keyString(declarationKey(declaration))));
   const afterCalls = new Map((pair.after?.calls ?? []).map((call) => [callIdentity(call), call]));
+  const excludedCalls = new Map((pair.afterExcluded?.calls ?? []).map((call) => [callIdentity(call), call]));
   const groups = new Map<string, ImpactGroup>();
   for (const call of pair.before.calls) {
     const bound = boundRoutes(call[side]);
     if (bound === undefined) continue;
     const afterCall = afterCalls.get(callIdentity(call));
-    const verdict = judgeCall(pair, side, call, bound, afterCall);
+    const verdict = judgeCall(pair, side, call, bound, afterCall, excludedCalls);
     if (verdict !== undefined) addImpact(groups, verdict, bound.routes, afterKeys);
   }
   return [...groups.values()].map(({ code, route, calls }) => finding(code, {
@@ -295,14 +298,15 @@ interface CallVerdict {
 
 /** base에 결합하던 호출이 head에서 어떻게 되었는지 판정한다. */
 function judgeCall(pair: HttpDiffScopePair, side: HttpDiffSide, call: RouteCallResult,
-  bound: { routes: HttpRouteKey[]; outcome: HttpDiffCallOutcome }, afterCall: RouteCallResult | undefined): CallVerdict | undefined {
+  bound: { routes: HttpRouteKey[]; outcome: HttpDiffCallOutcome }, afterCall: RouteCallResult | undefined,
+  excludedCalls: ReadonlyMap<string, RouteCallResult>): CallVerdict | undefined {
   const after = afterOutcome(afterCall, side);
   if (after.status === 'matched') {
     const beforeKeys = new Set(bound.routes.map(keyString));
     if (after.routes!.some((key) => beforeKeys.has(keyString(key)))) return undefined;
     return { kind: 'rebound', call: { call: call.endpoint, before: bound.outcome, after }, afterRoutes: after.routes! };
   }
-  const reasons = unprovenPremises(pair, side, call, bound.outcome, afterCall);
+  const reasons = unprovenPremises(pair, side, call, bound.outcome, afterCall, excludedCalls);
   return {
     kind: 'broken',
     call: { call: call.endpoint, before: bound.outcome, after, ...(reasons.length === 0 ? {} : { reasons }) },
@@ -338,7 +342,8 @@ function afterOutcome(afterCall: RouteCallResult | undefined, side: HttpDiffSide
  * contract 측은 계약이 authoritative일 때만 error다 — 스펙에서 빠져도 서버가 받을 수 있다.
  */
 function unprovenPremises(pair: HttpDiffScopePair, side: HttpDiffSide, call: RouteCallResult,
-  before: HttpDiffCallOutcome, afterCall: RouteCallResult | undefined): HttpDiffReason[] {
+  before: HttpDiffCallOutcome, afterCall: RouteCallResult | undefined,
+  excludedCalls: ReadonlyMap<string, RouteCallResult>): HttpDiffReason[] {
   const outcome = afterCall?.[side];
   const checks: ReadonlyArray<[HttpDiffReason, boolean]> = [
     ['before-binding-unproven', before.status !== 'matched' || !provenQualities.has(before.quality!)],
@@ -346,7 +351,7 @@ function unprovenPremises(pair: HttpDiffScopePair, side: HttpDiffSide, call: Rou
     ['method-dynamic', call.method === undefined],
     ['test-source', call.testSource],
     ['masked-call', call.masked],
-    ['after-service-ambiguous', pair.serviceIssues?.after !== undefined],
+    ['after-service-ambiguous', serviceAmbiguous(pair, side, call, afterCall, excludedCalls)],
     ['after-unattributed', afterCall === undefined],
     ['after-not-evaluated', afterCall !== undefined && outcome === undefined],
     ['after-outcome-unproven', outcome !== undefined && !provenUnbound(outcome)],
@@ -354,6 +359,20 @@ function unprovenPremises(pair: HttpDiffScopePair, side: HttpDiffSide, call: Rou
     ['contract-not-authoritative', side === 'contract' && !pair.contractAuthoritative],
   ];
   return checks.filter(([, failed]) => failed).map(([reason]) => reason);
+}
+
+/**
+ * head에서 이 호출이 어느 서비스의 선언에 닿는지 정하지 못했는지다. 귀속하지 않은 호출은 link에 서비스 issue가 있으면
+ * 그렇다(범위 밖 서비스가 있어 뺀 service 없는 호출). 귀속한 호출은 서비스를 몰라 뺀 선언이 받았을 수 있을 때만 그렇다 —
+ * 범위 밖 서비스가 있다는 issue는 service를 밝힌 호출의 증명을 막지 않는다.
+ */
+function serviceAmbiguous(pair: HttpDiffScopePair, side: HttpDiffSide, call: RouteCallResult,
+  afterCall: RouteCallResult | undefined, excludedCalls: ReadonlyMap<string, RouteCallResult>): boolean {
+  if (afterCall === undefined) return pair.serviceIssues?.after !== undefined;
+  if (pair.afterExcluded === undefined) return false;
+  const excluded = excludedCalls.get(callIdentity(call));
+  const outcome = excluded?.[side];
+  return outcome !== undefined && (!provenUnbound(outcome) || sideGap(pair.afterExcluded, side, excluded));
 }
 
 /** head 결과가 증명된 미결합인지다: 선언 없음, 또는 모든 경로 후보가 증명 가능한 method 불일치. */
