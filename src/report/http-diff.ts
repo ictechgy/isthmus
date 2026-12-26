@@ -1,6 +1,6 @@
 import { compareStrings } from '../compare.ts';
 import type { ImportedHttpSurface } from '../exchange/http-surface.ts';
-import type { BridgeFact, BridgeFactsDocument } from '../exchange/parse.ts';
+import type { BridgeFactsDocument } from '../exchange/parse.ts';
 import type { TraceLink, TraceLinkMatch, TraceMember, TraceWorkspace } from '../exchange/trace-context.ts';
 import {
   BridgeJoinValidationError,
@@ -164,7 +164,7 @@ export function createHttpSurfaceDiff(inputs: HttpSurfaceInputs): HttpDiffDocume
   // (호출 측이 없으면 그대로 둔다 — 두 시점 모두 같은 surface 이름이라 내부 값도 같다).
   const project = inputs.artifacts === undefined ? undefined : inputs.clients[0]?.project;
   const declarations = (documents: readonly BridgeFactsDocument[]) => documents.map((document) =>
-    asProductionDeclarations(project === undefined ? document : { ...document, project }));
+    asDeclarationDocument(project === undefined ? document : { ...document, project }));
   const beforeJoin = joinHttp([...declarations(inputs.before), ...clients]);
   const afterJoin = joinHttp([...declarations(inputs.after), ...clients]);
   const joined: JoinedPairs = {
@@ -252,21 +252,6 @@ function inventory(documents: readonly BridgeFactsDocument[]): string {
     .sort(compareStrings));
 }
 
-/**
- * 선언 측 문서에서 운영 선언만 남긴다. 테스트 소스 decl은 운영 표면이 아니라, 결합에 남기면 사라진 운영 route로 가는 호출을
- * 받거나 그 decl의 삭제를 운영 호출의 파손으로 만든다.
- */
-function asProductionDeclarations(document: BridgeFactsDocument): BridgeFactsDocument {
-  const projected = asDeclarationDocument(document);
-  return projected.facts.some(isTestDeclaration)
-    ? { ...projected, facts: projected.facts.filter((fact) => !isTestDeclaration(fact)) } : projected;
-}
-
-/** 테스트 소스에서 온 서버 선언인지다. */
-function isTestDeclaration(fact: BridgeFact): boolean {
-  return fact.kind === 'route-decl' && fact.testSource === true;
-}
-
 /** 서버·클라이언트를 겸하는 문서를 선언 측으로만 투영한다. 순수 선언 문서는 그대로다. */
 function asDeclarationDocument(document: BridgeFactsDocument): BridgeFactsDocument {
   if (!isClientDocument(document)) return document;
@@ -280,9 +265,14 @@ function asClientDocument(document: BridgeFactsDocument): BridgeFactsDocument {
   return { ...rest, roles: ['client'], facts: document.facts.filter(({ kind }) => kind === 'route-call') };
 }
 
-/** http 문서를 trace 구성(한쪽 측만 있어도 조인)으로 조인한다. mixed-targets 보류는 입력 오류다. */
+/**
+ * http 문서를 trace 구성(한쪽 측만 있어도 조인)으로 조인한다. mixed-targets 보류는 입력 오류다.
+ *
+ * 테스트 소스 decl은 결합하지 않는다. 운영 표면이 아니라, 결합하면 사라진 운영 route로 가는 호출을 받거나 그 decl의 삭제를
+ * 운영 호출의 파손으로 만든다. 문서에서 미리 지우지 않는 것은 그 decl만 밝힌 service의 scope를 잃지 않기 위해서다.
+ */
 function joinHttp(documents: readonly BridgeFactsDocument[]): BridgeJoinResult {
-  const joined = joinBridgeDocuments(documents, { composition: 'trace' });
+  const joined = joinBridgeDocuments(documents, { composition: 'trace', excludeTestDeclarations: true });
   if (isBridgeJoinDeferred(joined)) {
     throw new BridgeJoinValidationError('diff --http cannot compare documents with mixed targets; split them by target.');
   }
@@ -332,8 +322,8 @@ function joinWorkspacePair(link: TraceLink, before: HttpWorkspaceSnapshot, after
     throw new HttpDiffInputError('The before and after server and contract documents of a workspace link must come from the '
       + 'same producers (platform and tool per document); regenerate both snapshots with the same settings.');
   }
-  const beforeJoin = joinWorkspaceLink(link, base.servers.map(asProductionDeclarations), base.contracts, clients);
-  const afterJoin = joinWorkspaceLink(link, head.servers.map(asProductionDeclarations), head.contracts, clients);
+  const beforeJoin = joinWorkspaceLink(link, base.servers.map(asDeclarationDocument), base.contracts, clients, true);
+  const afterJoin = joinWorkspaceLink(link, head.servers.map(asDeclarationDocument), head.contracts, clients, true);
   joined.pairs.push({
     scope: link.name,
     ...optional('before', beforeJoin.joined.routes?.scopes[0]),

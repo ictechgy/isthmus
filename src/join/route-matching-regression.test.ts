@@ -245,6 +245,41 @@ test('http diff는 두 조인 모두에서 테스트 소스 decl을 뺀다(surfa
   }
 });
 
+test('마지막 decl이 테스트로 옮겨 간 service도 scope를 지켜 호출의 파손을 증명한다', () => {
+  const tests = { sourceSets: { tests: 'included' } };
+  const api = { service: 'api' };
+  const x = (extra: Record<string, unknown>) => server([decl('GET', '/x', extra)], tests);
+  const calls = client(call('GET', '/x', { ...api, authority: 'api.example.com' }));
+  const health = (extra: Record<string, unknown>) => server([decl('GET', '/health', extra)], tests);
+  const diff = (before: BridgeFactsDocument[], after: BridgeFactsDocument[]) => {
+    const { summary } = createHttpSurfaceDiff({ before, after, clients: [calls] });
+    return [summary.provenBrokenCalls, summary.routesRemoved, summary.routesAdded];
+  };
+  const moved = [x(api), x({ ...api, testSource: true })] as const;
+  assert.deepEqual(diff([moved[0]], [moved[1]]), [1, 1, 0]);
+  assert.deepEqual(diff([moved[0], health(api)], [moved[1], health(api)]), [1, 1, 0]);
+  // 문서 service만 있어도, 다른 service의 운영 decl이 남아도 같다.
+  const named = (extra: Record<string, unknown>) => server([decl('GET', '/x', extra)], { ...tests, ...api });
+  assert.deepEqual(diff([named({})], [named({ testSource: true })]), [1, 1, 0]);
+  assert.deepEqual(diff([moved[0], health({ service: 'web' })], [moved[1], health({ service: 'web' })]), [1, 1, 0]);
+  // 이름 없는 운영 decl 옆의 테스트 전용 service는 입력을 혼합으로 만들지 않는다.
+  const unnamed = client(call('GET', '/health'));
+  const mock = decl('GET', '/mock', { service: 'mock', testSource: true });
+  const single = createHttpSurfaceDiff({ before: [server([decl('GET', '/health'), mock], tests)], after: [server([], tests)], clients: [unnamed] });
+  assert.equal(single.summary.provenBrokenCalls, 1);
+
+  for (const match of [{ hosts: ['api.example.com'] }, { services: ['api'] }]) {
+    const workspace = parseWorkspaceManifest({ format: 'isthmus-workspace', version: 1,
+      members: [{ name: 'api', project: '/work/example', revision: 'r1', documents: ['server.json', 'health.json'] },
+        { name: 'app', project: '/work/example', revision: 'r1', documents: ['client.json'] }],
+      links: [{ name: 'app-api', client: 'app', server: 'api', match }] });
+    const snapshot = (side: BridgeFactsDocument) => ({ workspace,
+      documents: new Map([['server.json', side], ['health.json', health(api)], ['client.json', calls]]) });
+    const { summary } = createHttpWorkspaceDiff(snapshot(moved[0]), snapshot(moved[1]));
+    assert.deepEqual([summary.provenBrokenCalls, summary.routesRemoved, summary.routesAdded], [1, 1, 0], JSON.stringify(match));
+  }
+});
+
 test('suffix 결합도 이긴 decl보다 구체적인 정규식 decl을 대상에 남긴다', () => {
   const base = client(call('GET', '/orders/{}', { pathAnchor: 'base' }));
   const fallback = [decl('GET', '/orders/{}', regex(1)), decl('GET', '/orders/{**}')];

@@ -344,6 +344,11 @@ export interface JoinOptions {
    * 호출자가 member 단위로 project를 검사한다 — http 귀속은 link 규칙이 정한다.
    */
   readonly link?: RouteLinkRule;
+  /**
+   * 테스트 소스 서버 선언(`testSource`)을 결합하지 않는다. 그 선언의 service는 여전히 scope를 정한다. `link`가 있으면
+   * 쓰지 않는다(link 규칙의 `includesDeclaration`이 정한다).
+   */
+  readonly excludeTestDeclarations?: boolean;
 }
 
 /** 위치가 아니라 문자열 키로 검증된 교환 문서를 조인한다. */
@@ -373,7 +378,7 @@ export function joinBridgeDocuments(
   if (documents.some(hasMixedTargets)) {
     return emptyJoinResult(collectLimitations(documents, []), observedFacts);
   }
-  const routes = joinRoutes(documents, options.link);
+  const routes = joinRoutes(documents, options);
   const limitations = collectLimitations(documents, routes?.limitations ?? []);
   const groups = collectChannelGroups(documents);
   const matchedChannels = [...groups.values()]
@@ -450,10 +455,13 @@ export function joinBridgeDocuments(
  * mixed-targets 보류는 호출자가 결과를 버리므로 여기서 따로 막지 않는다. 귀속 규칙 위반과
  * suffix·정확 매칭·가림·한계 스코프 예산 초과는 원인과 해결 방향을 담은 입력 오류로 바꾼다.
  */
-function joinRoutes(documents: readonly BridgeFactsDocument[], link: RouteLinkRule | undefined): RouteJoinResult | undefined {
+function joinRoutes(documents: readonly BridgeFactsDocument[], options: JoinOptions): RouteJoinResult | undefined {
   if (!documents.some(({ target }) => target === 'http')) return undefined;
   try {
-    return link === undefined ? joinRouteFacts(documents, compareEndpoints) : joinLinkRouteFacts(documents, link, compareEndpoints);
+    const { link, excludeTestDeclarations = false } = options;
+    return link === undefined
+      ? joinRouteFacts(documents, compareEndpoints, excludeTestDeclarations)
+      : joinLinkRouteFacts(documents, link, compareEndpoints);
   } catch (error) {
     if (error instanceof RouteJoinInputError) throw new BridgeJoinValidationError(error.message);
     if (error instanceof RouteSuffixBudgetError) {

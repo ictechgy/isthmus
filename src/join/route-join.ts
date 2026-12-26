@@ -174,27 +174,29 @@ type CompareEndpoints = (left: BridgeEndpoint, right: BridgeEndpoint) => number;
  *
  * 선언 측 문서는 route-decl·route-contract 사실이 있거나 roles에 server가 있는 문서, 호출 측
  * 문서는 roles에 client가 있는 문서다. 선언 측이 service를 선언한 문서·사실과 선언하지 않은
- * 것이 섞이면 scope를 정할 수 없어 입력 오류다.
+ * 것이 섞이면 scope를 정할 수 없어 입력 오류다. `excludeTests`면 테스트 소스 선언은 scope만 정하고 결합하지 않는다.
  */
 export function joinRouteFacts(
   documents: readonly BridgeFactsDocument[],
   compareEndpoints: CompareEndpoints,
+  excludeTests = false,
 ): RouteJoinResult {
   const http = documents.filter(({ target }) => target === 'http');
-  const services = declarationServices(http);
+  const joins = (fact: BridgeFact) => !excludeTests || !isTestDeclaration(fact);
+  const services = declarationServices(http, joins);
   const scopeNames = services === undefined ? [DEFAULT_ROUTE_SCOPE] : [...services].sort(compareStrings);
   const budget = { remaining: MAX_ROUTE_SUFFIX_COMPARISONS };
   const exactBudget = { remaining: MAX_ROUTE_EXACT_STEPS };
   const scopeBudget = { remaining: MAX_ROUTE_SCOPE_COMPARISONS };
   const shadowBudget = { remaining: MAX_ROUTE_SHADOW_COMPARISONS };
-  const inputs = partitionScopes(http, services, scopeNames);
+  const inputs = partitionScopes(http, services, scopeNames, joins);
   const scopes = scopeNames.map((scope) =>
     buildScope(scope, inputs.get(scope)!, { budget, exactBudget, scopeBudget, shadowBudget }, compareEndpoints));
   return {
     driftOnly: !http.some(isClientDocument),
     scopes,
     limitations: routeConsumerLimitations(http, {
-      countsDeclarations: () => true,
+      countsDeclarations: (_document, fact) => joins(fact),
       countsCalls: () => true,
       isAttributed: (document, fact) => attributedScope(effectiveService(document, fact), services) !== undefined,
     }),
@@ -353,6 +355,11 @@ function effectiveService(document: BridgeFactsDocument, fact: BridgeFact): stri
   return fact.service ?? document.service;
 }
 
+/** 테스트 소스에서 온 서버 선언인지다. */
+export function isTestDeclaration(fact: BridgeFact): boolean {
+  return fact.kind === 'route-decl' && fact.testSource === true;
+}
+
 /** 선언 측 사실인지 확인한다. */
 function isDeclarationFact(fact: BridgeFact): boolean {
   return fact.kind === 'route-decl' || fact.kind === 'route-contract';
@@ -363,15 +370,26 @@ function isDeclarationFact(fact: BridgeFact): boolean {
  *
  * 선언 측 문서·사실 중 일부만 service를 가지면 이름 없는 선언을 어느 scope에 둘지 정할 수
  * 없다. 추측하지 않고 입력 오류로 거부한다.
+ *
+ * `joins`가 뺀 선언도 그 문서가 스캔한 service를 밝히므로 집합에 넣는다. 빼면 마지막 선언이 테스트로 옮겨 간 service의
+ * 호출이 미매치가 아니라 미귀속이 된다. 다만 결합하는 선언이 모두 이름이 없으면 단일 서비스 입력이다.
  */
-function declarationServices(documents: readonly BridgeFactsDocument[]): Set<string> | undefined {
+function declarationServices(
+  documents: readonly BridgeFactsDocument[],
+  joins: (fact: BridgeFact) => boolean,
+): Set<string> | undefined {
   const declared = new Set<string>();
+  const scanned = new Set<string>();
   let undeclared = false;
   for (const document of documents.filter(isDeclarationDocument)) {
-    const facts = document.facts.filter(isDeclarationFact);
+    const declarations = document.facts.filter(isDeclarationFact);
+    const facts = declarations.filter(joins);
+    const excluded = declarations.filter((fact) => !joins(fact))
+      .flatMap((fact) => effectiveService(document, fact) ?? []);
+    for (const service of excluded) scanned.add(service);
     if (facts.length === 0) {
-      if (document.service === undefined) undeclared = true;
-      else declared.add(document.service);
+      if (document.service !== undefined) declared.add(document.service);
+      else if (excluded.length === 0) undeclared = true;
     }
     for (const fact of facts) {
       const service = effectiveService(document, fact);
@@ -385,7 +403,9 @@ function declarationServices(documents: readonly BridgeFactsDocument[]): Set<str
       + 'set service on every route-decl/route-contract document (or fact) or remove it from all.',
     );
   }
-  return declared.size === 0 ? undefined : declared;
+  if (undeclared) return undefined;
+  const services = new Set([...declared, ...scanned]);
+  return services.size === 0 ? undefined : services;
 }
 
 /** 호출 하나가 귀속되는 scope 이름이다. 귀속되지 않으면 undefined다. */
@@ -439,12 +459,14 @@ interface ScopeInputs {
  *
  * scope마다 입력 전체를 다시 거르면 비용이 service 수 × 사실 수가 된다(service가 수백 개인 모노레포 문서). 귀속 규칙은
  * scope마다 거르던 것과 같아서 각 scope가 받는 문서·사실 집합과 입력 순서가 그대로다. 단일 서비스 입력(`services`
- * 없음)은 scope가 `default` 하나이고 모든 선언 측 문서·사실과 client 문서가 그 scope다.
+ * 없음)은 scope가 `default` 하나이고 모든 선언 측 문서·사실과 client 문서가 그 scope다. `joins`가 뺀 선언은 문서를 그
+ * scope의 서버 측 문서로 두기만 한다.
  */
 function partitionScopes(
   documents: readonly BridgeFactsDocument[],
   services: Set<string> | undefined,
   scopeNames: readonly string[],
+  joins: (fact: BridgeFact) => boolean,
 ): Map<string, ScopeInputs> {
   const inputs = new Map(scopeNames.map((scope): [string, ScopeInputs] =>
     [scope, { serverDocuments: [], clientDocuments: [], declarations: [], calls: [], unboundCalls: 0 }]));
@@ -464,7 +486,7 @@ function partitionScopes(
       if (isDeclarationFact(fact)) {
         declares = true;
         const owner = ownerOf(service);
-        owner?.declarations.push({ documentIndex, document, fact });
+        if (joins(fact)) owner?.declarations.push({ documentIndex, document, fact });
         if (owner !== undefined) owners.add(owner);
       } else if (fact.kind === 'route-call') {
         const scope = attributedScope(service, services);

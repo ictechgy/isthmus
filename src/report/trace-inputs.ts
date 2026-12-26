@@ -18,6 +18,7 @@ import {
   type RouteDeclarationFact,
   type RouteLinkRule,
   type RouteScope,
+  isTestDeclaration,
 } from '../join/route-join.ts';
 
 /**
@@ -302,23 +303,24 @@ export interface WorkspaceLinkJoin {
  * workspace link 하나의 http 조인이다. 선언 측은 `servers`와 `contracts`, 호출 측은 `clients` 문서다(문서 신원으로 정한다).
  *
  * trace와 `diff --http`가 같은 귀속(`match`)·서비스 범위 규칙을 쓰도록 한 곳에 둔다. diff는 base·head 선언 측을 같은
- * 호출 측과 따로 조인해 결합 결과를 비교한다.
+ * 호출 측과 따로 조인해 결합 결과를 비교한다. `excludeTests`면 테스트 소스 서버 선언은 서비스 범위만 정하고 결합하지 않는다.
  */
 export function joinWorkspaceLink(link: TraceLink, servers: readonly BridgeFactsDocument[],
-  contracts: readonly BridgeFactsDocument[], clients: readonly BridgeFactsDocument[]): WorkspaceLinkJoin {
+  contracts: readonly BridgeFactsDocument[], clients: readonly BridgeFactsDocument[], excludeTests = false): WorkspaceLinkJoin {
   if (contracts.some(({ platform }) => platform !== 'openapi')) {
     throw new TraceInputError('Workspace link contract documents must be openapi documents; list other documents in a member.');
   }
   const serverSet = new Set([...servers, ...contracts]);
   const clientSet = new Set(clients);
-  const scope = linkServiceScope(link, [...serverSet]);
+  const joins = (fact: BridgeFact) => !excludeTests || !isTestDeclaration(fact);
+  const scope = linkServiceScope(link, [...serverSet], joins);
   const attributed = linkAttribution(link.match);
   const rule: RouteLinkRule = {
     scope: link.name,
     isServerDocument: (document) => serverSet.has(document),
     isClientDocument: (document) => clientSet.has(document),
     attributes: (document, fact) => attributed(document, fact) && scope.admitsCall(fact.service ?? document.service),
-    includesDeclaration: scope.includes,
+    includesDeclaration: (document, fact) => joins(fact) && scope.includes(document, fact),
   };
   const joined = joinTrace([...new Set([...servers, ...contracts, ...clients])], rule);
   return { joined, ...(scope.issue === undefined ? {} : { serviceIssue: scope.issue }) };
@@ -332,19 +334,26 @@ export function joinWorkspaceLink(link: TraceLink, servers: readonly BridgeFacts
  *   이름 없는 선언도 잇는다. 이름 있는 선언과 섞인 이름 없는 선언은 어느 서비스인지 모르므로 빼고 issue를 남긴다.
  * - `match.services`가 없는데 선언 측 서비스 신원(이름 없는 것 포함)이 둘 이상이면 어느 서비스를 부르는지 모르므로
  *   선언을 하나도 잇지 않고 issue를 남긴다. 다른 서비스의 선언에 조용히 잇지 않기 위해서다.
+ *
+ * `joins`가 뺀 선언의 서비스는 `match.services`가 고른 것만 센다. 고르지 않은 테스트 전용 서비스가 범위를 흐리지 않게 한다.
  */
-function linkServiceScope(link: TraceLink, servers: readonly BridgeFactsDocument[]): LinkServiceScope {
+function linkServiceScope(link: TraceLink, servers: readonly BridgeFactsDocument[],
+  joins: (fact: BridgeFact) => boolean): LinkServiceScope {
+  const narrowed = link.match.services === undefined ? undefined : new Set(link.match.services);
   const named = new Set<string>();
   let unnamed = 0;
   for (const document of servers) {
     for (const fact of document.facts) {
       if (fact.kind !== 'route-decl' && fact.kind !== 'route-contract') continue;
       const service = fact.service ?? document.service;
+      if (!joins(fact)) {
+        if (service !== undefined && narrowed?.has(service)) named.add(service);
+        continue;
+      }
       if (service === undefined) unnamed += 1;
       else named.add(service);
     }
   }
-  const narrowed = link.match.services === undefined ? undefined : new Set(link.match.services);
   if (narrowed !== undefined) return narrowedScope(narrowed, named, unnamed);
   if (named.size + (unnamed > 0 ? 1 : 0) < 2) return { includes: () => true, admitsCall: () => true };
   const identities = [...named].sort(compareStrings).concat(unnamed > 0 ? ['(no service)'] : []);
