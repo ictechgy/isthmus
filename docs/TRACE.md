@@ -166,7 +166,8 @@ tsograph 역방향 명령에 `--entry-points`를 더하면 사용할 수 있다.
     때만 host·baseRef로 귀속하고, 그런 서비스가 있으면 귀속하지 않고 `link-service-ambiguous`를 남긴다. 선언 측이
     서비스를 하나도 밝히지 않았으면(단일 서비스) 이름 없는 선언도 잇고, 이름 있는 선언과 섞인 이름 없는 선언은 빼고
     `link-service-ambiguous`를 남긴다. `match.services`가 없는데 선언 측 서비스 신원(이름 없음 포함)이 둘 이상이면
-    다른 서비스의 선언에 조용히 잇지 않도록 선언을 하나도 잇지 않고 `link-service-ambiguous`를 남긴다.
+    다른 서비스의 선언에 조용히 잇지 않도록 선언을 하나도 잇지 않고 `link-service-ambiguous`를 남긴다. `diff --http`는
+    테스트 소스 선언을 뺀 뒤 이 규칙을 적용하므로 테스트 전용 서비스는 범위를 바꾸지 않는다.
   - `contract: {member, documents, authoritative?}`: `documents`는 그 member의 문서 중 openapi 문서다(아니면
     종료 코드 2). contract가 있으면 server member의 openapi 문서는 그 link에서 빼고 계약 끝점은 contract
     member에서만 온다. contract가 없으면 server member의 openapi 문서가 계약이다. `authoritative`는 되싣기만

@@ -284,6 +284,7 @@ registration-order 문서([GRAPH-EXCHANGE 디스패치 모델](GRAPH-EXCHANGE.md
 | `method-dynamic` | 호출 동사가 확정됐다 |
 | `test-source` | 테스트 소스 호출이 아니다 |
 | `masked-call` | 마스킹된 세그먼트가 없다 |
+| `after-service-ambiguous` | head의 workspace link에 `link-service-ambiguous`가 없다. 서비스 범위를 정하지 못하면 잇지 않은 선언이 그 호출을 받을 수 있다 |
 | `after-unattributed` | head 조인에서도 같은 scope에 귀속됐다 |
 | `after-not-evaluated` | head scope에 그 측의 선언 문서가 있다(decl 측은 route-decl을 스캔한 문서) |
 | `after-outcome-unproven` | head 결과가 `missing`이거나 모든 경로 후보가 증명 가능한 `method-mismatch`다(끝 슬래시·대소문자 불일치와 모호함은 증명된 미결합이 아니다) |

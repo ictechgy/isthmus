@@ -146,7 +146,9 @@
   call, as unproven, so neither supports an error. Partial segments keep their specificity rank, trailing
   slashes are honored in suffix matches and in limitation scopes, unreachable declarations no longer fill the
   64-candidate limit, and the result does not depend on document order. Test-source declarations no longer
-  take part in OpenAPI drift or in either side of `diff --http`, where their `service` still defines the scope. A suffix match keeps a regex-constrained
+  take part in OpenAPI drift or in either side of `diff --http`, where their `service` still defines the scope of a surface comparison. In a workspace link
+  a test-only service does not push out production declarations without a service, and a call is never a proven break while the head
+  side of its link is `link-service-ambiguous` (new reason `after-service-ambiguous`). A suffix match keeps a regex-constrained
   declaration that is more specific than the winner, and a declaration found through both trailing-slash forms
   counts once toward the limit.
 
@@ -169,7 +171,10 @@
   `TurboModuleRegistry`, `requireNativeModule` and the component APIs taken from it), a computed
   name built from a constant that is reassigned (also through an alias or a closure), a comma expression in a
   computed member, and a method that is overwritten in place (counted in `js-binding-scope:`), also when the overwrite goes through
-  another binding or alias of the same module, or happens in the exporting file or a barrel on the import path; the module's other methods stay attributed. Unicode and
+  another binding or alias of the same module (including a local alias of an import and a namespace import), or happens in the
+  exporting file or a barrel on the import path; the module's other methods stay attributed. A rejected `require` affects only the
+  bindings that hold its result, not the same name in another function. The document size limit counts the whole serialized
+  document, including the `target` value and `limitations`, before sorting. Unicode and
   escaped identifiers are read whole, `import { type A as B }` is skipped whole, and every ECMAScript line terminator ends a line comment. Untraced
   `import()`/`require()` entries are counted per call.
 
