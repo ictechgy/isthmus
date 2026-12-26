@@ -36,6 +36,8 @@ export interface BridgeQuerySubject {
   readonly name: string;
   readonly qualifiedName: string;
   readonly kind: 'channel' | 'method' | 'module' | 'component' | 'message' | 'stream' | 'event' | 'relation' | 'route';
+  /** v2 주체에만 있다. `prefix`면 이름이 확정된 주소가 아니라 동적 주소의 증명된 접두사다. */
+  readonly matching?: 'literal' | 'prefix';
 }
 
 /** relation 주체의 컬럼 하나에서 본 사용·선언 증거다. 사용이 관찰된 컬럼만 싣는다. */
@@ -292,15 +294,21 @@ function ambiguousQuery(
   };
 }
 
-/** v2 메시지·스트림 경계를 query result로 만든다. 양쪽 증거를 그대로 보존한다. */
+/**
+ * v2 메시지·스트림 경계를 query result로 만든다. 양쪽 증거를 그대로 보존한다.
+ *
+ * 같은 문자열의 literal 주소와 접두사는 다른 주체다. 접두사는 kind 세그먼트를 `<kind>-prefix`로 나눠, 모호한 이름이
+ * 돌려준 후보를 다시 질의하면 언제나 하나만 나오게 한다. literal의 식별자는 그대로다.
+ */
 function messageResults(messages: MessageBridgeJoin): BridgeQueryResult[] {
   return messages.routes.map((route) => {
     const kind = route.transport === 'react-native-event' ? 'event' : route.transport === 'event-channel' ? 'stream' : 'message';
     return {
       subject: {
         name: route.channel,
-        qualifiedName: `${messageTarget(route.transport)}:${kind}:${encodeSubjectComponent(route.channel)}`,
+        qualifiedName: `${messageTarget(route.transport)}:${kind}${route.matching === 'prefix' ? '-prefix' : ''}:${encodeSubjectComponent(route.channel)}`,
         kind,
+        matching: route.matching,
       },
       usedBy: route.senders,
       dependsOn: route.handlers,

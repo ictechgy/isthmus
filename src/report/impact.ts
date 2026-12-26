@@ -3,7 +3,7 @@ import type { BridgeFact, BridgeFactsDocument, BridgeTarget } from '../exchange/
 import { isBridgeDomainDocument } from '../exchange/parse.ts';
 import type { ImpactSelection } from '../exchange/impact-selection.ts';
 import { parseImpactSelection } from '../exchange/impact-selection.ts';
-import { BridgeJoinValidationError, createRelationResolver, joinBridgeDocuments } from '../join/join.ts';
+import { BridgeJoinValidationError, createRelationResolver, joinBridgeDocuments, RelationNameScope } from '../join/join.ts';
 import type { BridgeEndpoint, JoinLimitation, MatchedChannel, MatchedMethod, RelationResolver } from '../join/join.ts';
 import { createCheckReport, persistenceIssueKeys } from './check-report.ts';
 import type { CheckIssue } from './check-report.ts';
@@ -163,10 +163,14 @@ export function createBridgeImpact(
     ...(runtime?.reviewFiles ?? []).map((path) => ({ location: { path } })),
   ].flatMap(({ location }) => location === undefined ? [] : [location.path]))].sort(compareStrings);
   const unmatchedCount = unmatchedSelectors.files.length + unmatchedSelectors.symbols.length;
+  // 선택한 정적 사실의 이름과 runtime이 더한 채널이다. 표시용 `channels`에는 RN 모듈·컴포넌트 이름이 없으므로
+  // 그 목록으로 판단하면 선택이 성공했는데도 해당 target의 공백을 놓친다.
+  const names = new Map([...channels, ...selectedFacts].flatMap(({ target, channel }) =>
+    target === null || channel === null || target === 'persistence' ? [] : [[channelKey(target, channel), { target, channel }]]));
+  const relations = persistenceFacts.map(({ channel }) => channel);
   const relevantLimitations = joined.limitations.filter((limitation) =>
-    unresolvedSelectedFacts > 0 || unmatchedCount > 0 || channels.some(({ target, channel }) =>
-      (limitation.target === null || limitation.target === target) &&
-      (limitation.channels === undefined || limitation.channels.includes(channel))));
+    unresolvedSelectedFacts > 0 || unmatchedCount > 0 || limitsSelectedName(limitation, [...names.values()]) ||
+    limitsSelectedRelation(limitation, relations, persistence?.resolver));
   return {
     // 조인이 호출·수신 문서의 존재와 동일 project를 이미 검증했다.
     format: 'isthmus-impact', version: 1, project: documents[0]!.project,
@@ -282,6 +286,31 @@ function isSelectedPersistenceIssue(issue: CheckIssue, selection: PersistenceSel
   const keys = persistenceIssueKeys(issue, selection.resolver);
   return keys.relations.some((key) => selection.relations.has(key)) &&
     (keys.column === undefined || selection.columns.has(keys.column));
+}
+
+/** 한계가 선택한 채널·모듈·컴포넌트 이름 중 하나에 적용되는지다. */
+function limitsSelectedName(
+  limitation: JoinLimitation, names: ReadonlyArray<{ readonly target: BridgeTarget; readonly channel: string }>,
+): boolean {
+  return names.some(({ target, channel }) => (limitation.target === null || limitation.target === target) &&
+    (limitation.channels === undefined || limitation.channels.includes(channel)));
+}
+
+/**
+ * 한계가 선택한 관계 중 하나에 적용되는지다. 이름은 조인과 같은 정규화로 비교하고, 비한정 사용은 해석된 선언 이름으로도
+ * 비교한다.
+ */
+function limitsSelectedRelation(
+  limitation: JoinLimitation, relations: readonly string[], resolver: RelationResolver | undefined,
+): boolean {
+  if (relations.length === 0 || (limitation.target !== null && limitation.target !== 'persistence')) return false;
+  if (limitation.channels === undefined) return true;
+  const scope = new RelationNameScope();
+  for (const channel of limitation.channels) scope.add(channel);
+  return relations.some((channel) => {
+    const resolution = resolver?.resolveUse(channel);
+    return scope.covers(resolution?.status === 'resolved' ? resolution.channel : channel);
+  });
 }
 
 /** 구분 문자 포함 이름도 서로 충돌하지 않는 채널 키다. */

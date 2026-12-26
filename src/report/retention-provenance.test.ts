@@ -159,7 +159,7 @@ test('source와 limitation 개수의 정확한 상한을 중복 제거 없이 �
 
 test('v1과 v2 한계는 하나의 문서 개수 예산을 공유한다', () => {
   const joined = { ...emptyBridgeJoinResult(), limitations: Array(4095).fill(warning('v1')) };
-  const messageJoin = { routes: [], unresolved: [], observedFacts: 0, limitations: [warning('v2')] };
+  const messageJoin = { routes: [], unresolved: [], observedFacts: 0, limitationsByTransport: new Map(), prefixes: [], limitations: [warning('v2')] };
   const exact = createRetentionsDocument(joined, convertedAt, 'test', messageJoin);
   assert.equal((context(exact).limitations as unknown[]).length, 4096);
   assert.throws(() => createRetentionsDocument(joined, convertedAt, 'test', {

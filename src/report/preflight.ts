@@ -91,6 +91,8 @@ const MAX_RELATIONS = 1_000_000;
 export function createPreflightReport(context: PreflightContext): PreflightReport {
   const joined = joinBridgeDocuments(context.bridges);
   const messages = joinMessageBridges(context.messages ?? [], context.project);
+  // 확정하지 못한 주소의 소비자 한계는 아래에서 선택과 관련된 경계마다 따로 낸다. 전체 목록을 싣면 무관한 접두사가 공백이 된다.
+  const producerMessageLimitations = messages.limitations.filter(({ origin }) => origin !== 'consumer');
   if (joined.deferred) throw new PreflightGraphError('Preflight cannot use mixed-target bridge documents.');
   const nodes = new Map<string, PreflightSubject>();
   const roots = new Set<string>();
@@ -215,7 +217,9 @@ export function createPreflightReport(context: PreflightContext): PreflightRepor
       if (handlerScope?.complete === true && dependencies !== undefined) {
         // 공통 등록·디스패치 선언은 직접 선택했을 때 전체 배선을 검토한다. 다른 분기의
         // 호출로 선언에 도달한 경우에는 발생 위치로 구분한 사용 관계만 해당 boundary로 전파한다.
-        if (roots.has(receiver)) {
+        // 좁히는 것은 귀속 가능한 핸들러가 모두 완전할 때뿐이다 — 하나라도 불완전하면 이 경계를 빼도 된다는
+        // 근거가 없으므로 완전한 핸들러의 선언도 넓게 잇는다.
+        if (!routeScoped || roots.has(receiver)) {
           route.receiverKeys.push(receiver);
           link(receiver, key, { kind: handlerKind, evidence });
         }
@@ -330,7 +334,7 @@ export function createPreflightReport(context: PreflightContext): PreflightRepor
     for (const limit of joined.limitations) limits.push({ code: 'bridge-limitation', message: limit.message });
   }
   if (relevant.some(({ subject }) => subject.transport === 'basic-message-channel' || subject.transport === 'event-channel')) {
-    for (const limit of messages.limitations) limits.push({ code: 'message-producer-limitation', message: limit.message });
+    for (const limit of producerMessageLimitations) limits.push({ code: 'message-producer-limitation', message: limit.message });
   }
   const uniqueLimits = uniqueByCanonicalJson(limits);
   const routeKeys = new Set(relevant.filter(({ subject }) => subject.transport === undefined)
@@ -349,7 +353,7 @@ export function createPreflightReport(context: PreflightContext): PreflightRepor
     boundaries: relevant.sort((a, b) => compareStrings(a.subject.key, b.subject.key)).map((route) => ({
       subject: route.subject, relationship: depths.has(route.subject.key) ? 'consumer' : 'dependency', callers: route.callers, receivers: route.receivers,
     })), reviewFiles, issues, limitations: uniqueLimits, bridgeLimitations: joined.limitations,
-    ...(context.messages === undefined ? {} : { messageLimitations: messages.limitations }),
+    ...(context.messages === undefined ? {} : { messageLimitations: producerMessageLimitations }),
     producers: analyses.map(({ id, platform, tool, truncated }) => ({ analysis: id, platform, tool, truncated })),
     summary: { selectedSymbols: roots.size, affectedSymbols: affected.filter(({ subject }) => subject.kind === 'symbol').length,
       bridgeBoundaries: affected.filter(({ subject }) => subject.kind === 'bridge').length, reviewFiles: reviewFiles.length,

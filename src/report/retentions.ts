@@ -7,6 +7,7 @@ import type {
 import { isBridgeReceiverDocument, isBridgeTimestamp } from '../exchange/parse.ts';
 import type { BridgeMessageDocument } from '../exchange/messages.ts';
 import {
+  compareEndpoints,
   isBridgeJoinDeferred,
   type BridgeEndpoint,
   type BridgeJoinResult,
@@ -350,54 +351,40 @@ function rejectUnresolvedHandlers(
   );
 }
 
-/** 매치별 Dart 호출자와 Swift 심볼을 cartograph 근거로 결합한다. */
+/** 보존 근거 하나를 만들 호출자 증거 묶음이다. */
+interface RetentionCallers {
+  readonly shown: readonly RetentionCaller[];
+  readonly omitted: number;
+}
+
+/** 조립 중인 보존 근거다. `sources`는 같은 핸들러·이름에 모인 매치별 호출자 목록이다. */
+interface RetentionGroup {
+  readonly symbol: BridgeSymbol;
+  readonly channel: string;
+  readonly method?: string;
+  readonly sources: Array<readonly BridgeEndpoint[]>;
+}
+
+/**
+ * 매치별 호출자와 네이티브 심볼을 보존 근거로 결합한다.
+ *
+ * 문서의 근거 키에는 target이 없다. 같은 핸들러와 이름에 두 target(Flutter·React Native)의 매치가 있으면 어느 쪽 호출자도
+ * 버리지 않고 합친 뒤에 상한을 적용한다.
+ */
 function collectRetentions(
   joined: BridgeJoinResult,
   platform: 'swift' | 'kotlin',
 ): ExternalRetention[] {
-  const retentions: ExternalRetention[] = [];
-  const seen = new Set<string>();
-  let callerEntries = 0;
+  const groups = new Map<string, RetentionGroup>();
   for (const method of joined.matchedMethods) {
-    if (method.invocations.length === 0) continue;
-    // 결정적 순서(플랫폼·경로·줄·열)의 첫 호출이 대표 증거다. 상한 밖 호출까지
-    // 객체로 만들지 않도록 먼저 자른다.
-    const callers = method.invocations
-      .filter(hasLocation)
-      .slice(0, MAX_RETENTION_CALLERS)
-      .map(toRetentionCaller);
-    const callersOmitted = method.invocations.length - callers.length;
-    const representative = callers[0];
-    if (representative === undefined) continue;
+    if (!method.invocations.some(hasLocation)) continue;
     for (const handler of method.handlers) {
       if (handler.platform !== platform || handler.symbol === undefined) continue;
-      const symbolKey = handler.symbol.usr === undefined
-        ? `name:${handler.symbol.qualifiedName}`
-        : `usr:${handler.symbol.usr}`;
-      const retentionKey = `${symbolKey}\u0000${method.channel}\u0000${method.method}`;
-      if (seen.has(retentionKey)) continue;
-      seen.add(retentionKey);
-      callerEntries += callers.length;
-      if (callerEntries > MAX_RETENTION_CALLER_ENTRIES) {
-        throw new RetentionValidationError(
-          `Cannot produce retention evidence with more than `
-            + `${MAX_RETENTION_CALLER_ENTRIES} caller entries; narrow the join inputs.`,
-        );
-      }
-      retentions.push({
-        symbol: handler.symbol,
-        reason: 'bridge',
-        evidence: {
-          channel: method.channel,
-          method: method.method,
-          caller: representative,
-          ...(callers.length > 1 ? { callers } : {}),
-          ...(callersOmitted > 0 ? { callersOmitted } : {}),
-        },
-      });
+      addRetention(groups, `${retentionSymbolKey(handler.symbol)}\u0000${method.channel}\u0000${method.method}`,
+        { symbol: handler.symbol, channel: method.channel, method: method.method }, method.invocations);
     }
   }
-  return retentions;
+  return createRetentions(groups);
 }
 
 /** literal로 확정되고 호출자가 있는 v2 경계만 보존 후보로 돌려준다. */
@@ -411,45 +398,74 @@ function collectMessageRetentions(
   messages: MessageBridgeJoin,
   platform: 'swift' | 'kotlin',
 ): ExternalRetention[] {
-  const retentions: ExternalRetention[] = [];
-  const seen = new Set<string>();
-  let callerEntries = 0;
+  const groups = new Map<string, RetentionGroup>();
   for (const route of retainedMessageRoutes(messages)) {
-    const callers = route.senders
-      .slice(0, MAX_RETENTION_CALLERS)
-      .map(toRetentionCaller);
-    const callersOmitted = route.senders.length - callers.length;
-    const representative = callers[0];
-    if (representative === undefined) continue;
     for (const handler of route.handlers) {
       if (handler.platform !== platform || handler.symbol === undefined) continue;
-      const symbolKey = handler.symbol.usr === undefined
-        ? `name:${handler.symbol.qualifiedName}`
-        : `usr:${handler.symbol.usr}`;
       // transport까지 키에 넣어 같은 이름의 MethodChannel 보존과 섞이지 않게 한다.
-      const retentionKey = `${symbolKey}\u0000${route.transport}\u0000${route.channel}`;
-      if (seen.has(retentionKey)) continue;
-      seen.add(retentionKey);
-      callerEntries += callers.length;
-      if (callerEntries > MAX_RETENTION_CALLER_ENTRIES) {
-        throw new RetentionValidationError(
-          `Cannot produce retention evidence with more than `
-            + `${MAX_RETENTION_CALLER_ENTRIES} caller entries; narrow the join inputs.`,
-        );
-      }
-      retentions.push({
-        symbol: handler.symbol,
-        reason: 'bridge',
-        evidence: {
-          channel: route.channel,
-          caller: representative,
-          ...(callers.length > 1 ? { callers } : {}),
-          ...(callersOmitted > 0 ? { callersOmitted } : {}),
-        },
-      });
+      addRetention(groups, `${retentionSymbolKey(handler.symbol)}\u0000${route.transport}\u0000${route.channel}`,
+        { symbol: handler.symbol, channel: route.channel }, route.senders);
     }
   }
-  return retentions;
+  return createRetentions(groups);
+}
+
+/** 보존할 심볼의 신원이다. 컴파일러 식별자가 없으면 이름을 쓴다. */
+function retentionSymbolKey(symbol: BridgeSymbol): string {
+  return symbol.usr === undefined ? `name:${symbol.qualifiedName}` : `usr:${symbol.usr}`;
+}
+
+/** 근거 묶음에 매치 하나의 호출자 목록을 더한다. 한 매치의 여러 핸들러 위치가 같은 심볼이면 한 번만 더한다. */
+function addRetention(
+  groups: Map<string, RetentionGroup>,
+  key: string,
+  identity: Omit<RetentionGroup, 'sources'>,
+  callers: readonly BridgeEndpoint[],
+): void {
+  const group = groups.get(key);
+  if (group === undefined) groups.set(key, { ...identity, sources: [callers] });
+  else if (!group.sources.includes(callers)) group.sources.push(callers);
+}
+
+/** 묶음마다 호출자를 상한까지 싣고, 문서 전체의 호출자 항목 예산을 지킨다. */
+function createRetentions(groups: ReadonlyMap<string, RetentionGroup>): ExternalRetention[] {
+  // 한 매치의 핸들러가 많아도 호출자 목록을 한 번만 정리한다.
+  const single = new Map<readonly BridgeEndpoint[], RetentionCallers>();
+  let callerEntries = 0;
+  return [...groups.values()].map(({ symbol, channel, method, sources }): ExternalRetention => {
+    const known = sources.length === 1 ? single.get(sources[0]!) : undefined;
+    const callers = known ?? retentionCallers(sources);
+    if (sources.length === 1) single.set(sources[0]!, callers);
+    callerEntries += callers.shown.length;
+    if (callerEntries > MAX_RETENTION_CALLER_ENTRIES) {
+      throw new RetentionValidationError(
+        `Cannot produce retention evidence with more than `
+          + `${MAX_RETENTION_CALLER_ENTRIES} caller entries; narrow the join inputs.`,
+      );
+    }
+    return {
+      symbol,
+      reason: 'bridge',
+      evidence: {
+        channel,
+        ...(method === undefined ? {} : { method }),
+        caller: callers.shown[0]!,
+        ...(callers.shown.length > 1 ? { callers: callers.shown } : {}),
+        ...(callers.omitted > 0 ? { callersOmitted: callers.omitted } : {}),
+      },
+    };
+  });
+}
+
+/**
+ * 여러 매치의 호출자를 결정적 순서(플랫폼·경로·줄·열)로 합쳐 중복을 없앤 뒤 상한까지 자른다. 첫 호출이 대표 증거다.
+ * 위치 없는 호출은 증거로 만들 수 없어 빠진 수에만 센다.
+ */
+function retentionCallers(sources: ReadonlyArray<readonly BridgeEndpoint[]>): RetentionCallers {
+  const sorted = sources.flat().sort(compareEndpoints);
+  const unique = sorted.filter((endpoint, index) => index === 0 || compareEndpoints(sorted[index - 1]!, endpoint) !== 0);
+  const shown = unique.filter(hasLocation).slice(0, MAX_RETENTION_CALLERS).map(toRetentionCaller);
+  return { shown, omitted: unique.length - shown.length };
 }
 
 /** 위치 없는 끝점은 호출자 증거를 만들 수 없다 — 브리지 사실만 호출자가 된다. */

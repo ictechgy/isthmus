@@ -244,6 +244,10 @@ export interface RelationDeclWithoutUse {
   readonly target: BridgeTarget;
   readonly channel: string;
   readonly decls: readonly BridgeEndpoint[];
+  /**
+   * 모호한 비한정 사용의 후보라 실제로 쓰일 수 있는 선언이면 있다. 사용됨으로 세지는 않지만 미참조로 확정할 수도 없다.
+   */
+  readonly ambiguouslyUsed?: true;
 }
 
 /**
@@ -1070,9 +1074,23 @@ export function platformUnhandledInvocations(
 /** 플랫폼별 핸들러 누락 항목 하나에 싣는 빠진 플랫폼의 채널 등록 증거 상한이다. */
 export const MAX_PLATFORM_REGISTRATION_EVIDENCE = 3;
 
-/** 증거 위치와 심볼을 정렬하고 같은 증거를 한 번만 남긴다. */
+/**
+ * 끝점의 판정에 쓰는 값이다. 위치·심볼이 같아도 이 값이 다르면 다른 관찰이다 — 필수 호출을 선택 호출의 중복으로,
+ * 불완전한 핸들러를 완전한 핸들러의 중복으로 지우면 남는 쪽이 입력 순서로 정해진다. 의존 목록의 순서는 뜻이 없다.
+ */
+function endpointSemantics(endpoint: BridgeEndpoint): string {
+  return JSON.stringify([endpoint.optional ?? false, endpoint.mechanism ?? 'core', endpoint.handlerScope ?? null,
+    endpoint.dependencies?.map((dependency) => JSON.stringify(dependency)).sort(compareStrings) ?? null]);
+}
+
+/** 표시 순서로 비교하고, 같으면 판정 값으로 비교한다. 0이면 완전히 같은 관찰이다. */
+function compareObservations(left: BridgeEndpoint, right: BridgeEndpoint): number {
+  return compareEndpoints(left, right) || compareStrings(endpointSemantics(left), endpointSemantics(right));
+}
+
+/** 증거 위치와 심볼을 정렬하고 완전히 같은 관찰을 한 번만 남긴다. */
 function sortUniqueEndpoints(endpoints: BridgeEndpoint[]): void {
-  endpoints.sort(compareEndpoints);
+  endpoints.sort(compareObservations);
   if (endpoints.length < 2) return;
   let writeIndex = 1;
   for (let readIndex = 1; readIndex < endpoints.length; readIndex++) {
@@ -1081,7 +1099,7 @@ function sortUniqueEndpoints(endpoints: BridgeEndpoint[]): void {
     if (
       previous !== undefined &&
       current !== undefined &&
-      compareEndpoints(previous, current) !== 0
+      compareObservations(previous, current) !== 0
     ) {
       endpoints[writeIndex] = current;
       writeIndex++;
@@ -1355,9 +1373,9 @@ function endpointMechanisms(endpoints: readonly BridgeEndpoint[]): BridgeMechani
  * `TurboModuleRegistry` 폴백이 있어 `expo` 호출자는 어느 mechanism의 export도
  * 만족시킨다. 코어 호출자는 코어 export만 도달한다.
  * `component-require`: `requireNativeViewManager`에는 그런 폴백이 없어
- * 같은 mechanism끼리만 잇는다. 생략된 mechanism은 `core`로 읽는다.
+ * 같은 mechanism끼리만 잇는다. 생략된 mechanism은 `core`로 읽는다. graph 간선도 이 규칙으로 쌍을 고른다.
  */
-function boundaryCompatible(
+export function boundaryCompatible(
   callerKind: 'module-import' | 'component-require',
   callerMechanism: BridgeMechanism,
   receiverMechanism: BridgeMechanism,
@@ -1505,12 +1523,14 @@ function joinRelationFacts(
   const relationUsesWithoutDecls: RelationUseWithoutDecl[] = [];
   const ambiguousRelationUses: AmbiguousRelationUse[] = [];
   const usedDeclKeys = new Set<string>();
+  const possiblyUsedDeclKeys = new Set<string>();
   for (const [bucketKey, { channel, uses }] of relationUses) {
     sortUniqueEndpoints(uses);
     const outcome = resolveUse(bucketKey);
     if (outcome.status === 'missing') {
       relationUsesWithoutDecls.push({ target: 'persistence', channel, uses });
     } else if (outcome.status === 'ambiguous') {
+      for (const key of outcome.keys) possiblyUsedDeclKeys.add(key);
       ambiguousRelationUses.push({
         target: 'persistence',
         channel,
@@ -1529,20 +1549,14 @@ function joinRelationFacts(
     }
   }
 
-  const relationDeclsWithoutUses: RelationDeclWithoutUse[] = [...objectDecls.entries()]
-    .filter(([key]) => !usedDeclKeys.has(key))
-    .map(([, group]) => ({
-      target: 'persistence' as const,
-      channel: group.channel,
-      decls: group.decls,
-    }));
-
   const matchedColumns: MatchedColumn[] = [];
   const columnUsesWithoutDecls: ColumnUseWithoutDecl[] = [];
   // 관계 수준 사용이 없는 버킷(컬럼 참조만 관측)이 미해석·모호로 끝나면
   // 관계 진단이 아무것도 없어 사실이 조용히 사라진다 — 컬럼 증거로 관계
   // 수준 진단을 채운다.
   const columnOnlyUses = new Map<string, { channel: string; uses: BridgeEndpoint[] }>();
+  // 비한정·한정 철자가 한 관계로 해석되면 같은 논리 컬럼의 누락은 하나다.
+  const missingColumns = new Map<string, { channel: string; column: string; uses: BridgeEndpoint[] }>();
   for (const [columnKey, { channel, column, uses }] of columnUses) {
     sortUniqueEndpoints(uses);
     const separator = columnKey.lastIndexOf(COLUMN_KEY_SEPARATOR);
@@ -1569,10 +1583,16 @@ function joinRelationFacts(
         target: 'persistence', channel: declChannel, column, uses, decls,
       });
     } else {
-      columnUsesWithoutDecls.push({
-        target: 'persistence', channel: declChannel, column, uses,
-      });
+      const key = relationDeclKey(declChannel, column);
+      const entry = missingColumns.get(key) ?? { channel: declChannel, column, uses: [] };
+      if (compareStrings(column, entry.column) < 0) entry.column = column;
+      for (const use of uses) entry.uses.push(use);
+      missingColumns.set(key, entry);
     }
+  }
+  for (const { channel, column, uses } of missingColumns.values()) {
+    sortUniqueEndpoints(uses);
+    columnUsesWithoutDecls.push({ target: 'persistence', channel, column, uses });
   }
   for (const [bucketKey, { channel, uses }] of columnOnlyUses) {
     sortUniqueEndpoints(uses);
@@ -1580,6 +1600,7 @@ function joinRelationFacts(
     if (outcome.status === 'missing') {
       relationUsesWithoutDecls.push({ target: 'persistence', channel, uses });
     } else if (outcome.status === 'ambiguous') {
+      for (const key of outcome.keys) possiblyUsedDeclKeys.add(key);
       ambiguousRelationUses.push({
         target: 'persistence',
         channel,
@@ -1588,6 +1609,14 @@ function joinRelationFacts(
       });
     }
   }
+  const relationDeclsWithoutUses: RelationDeclWithoutUse[] = [...objectDecls.entries()]
+    .filter(([key]) => !usedDeclKeys.has(key))
+    .map(([key, group]) => ({
+      target: 'persistence' as const,
+      channel: group.channel,
+      decls: group.decls,
+      ...(possiblyUsedDeclKeys.has(key) ? { ambiguouslyUsed: true as const } : {}),
+    }));
 
   return {
     matchedRelations: matchedRelations.sort(compareRelationKeys),
@@ -1643,9 +1672,10 @@ export function createRelationResolver(
   return {
     resolveUse: (channel) => {
       const outcome = resolveBucket(relationUseBucketKey(channel));
+      if (outcome.status === 'missing') return outcome;
       return outcome.status === 'resolved'
         ? { status: 'resolved', channel: index.objectDecls.get(outcome.key)!.channel }
-        : outcome;
+        : { status: 'ambiguous', candidates: outcome.candidates };
     },
     useKey: (channel, column) => {
       const bucketKey = relationUseBucketKey(channel);
@@ -1671,6 +1701,32 @@ export function relationDeclKey(channel: string, column?: string): string {
   return JSON.stringify(column === undefined ? identity : [...identity, normalizeIdentifier(column)]);
 }
 
+/**
+ * 한계의 채널 범위가 가리키는 관계 이름 집합이다. 조인과 같은 정규화로 비교한다.
+ *
+ * 한쪽이라도 비한정 이름이면 어느 스키마인지 알 수 없으므로 마지막 세그먼트가 같으면 덮는다고 본다. 넓게 보면 error
+ * 하나가 `-unverified`로 내려가지만, 놓치면 신고된 공백 위에서 거짓 error가 난다.
+ */
+export class RelationNameScope {
+  readonly #qualified = new Set<string>();
+  readonly #unqualified = new Set<string>();
+  readonly #lastSegments = new Set<string>();
+
+  /** 범위에 관계 이름 하나를 더한다. */
+  add(channel: string): void {
+    const key = normalizeRelationKey(channel);
+    (channel.includes('.') ? this.#qualified : this.#unqualified).add(key);
+    this.#lastSegments.add(lastRelationSegment(key));
+  }
+
+  /** 관계 이름이 범위 안일 수 있는지 확인한다. */
+  covers(channel: string): boolean {
+    const key = normalizeRelationKey(channel);
+    const last = lastRelationSegment(key);
+    return channel.includes('.') ? this.#qualified.has(key) || this.#unqualified.has(last) : this.#lastSegments.has(last);
+  }
+}
+
 /** persistence 선언 측 인덱스다 — 조인과 관계 해석기가 같은 규칙을 공유한다. */
 interface RelationDeclIndex {
   /** 정규화된 한정 키별 관계 수준 선언 그룹이다. */
@@ -1688,7 +1744,7 @@ interface RelationDeclIndex {
 type RelationBucketOutcome =
   | { readonly status: 'resolved'; readonly key: string }
   | { readonly status: 'missing' }
-  | { readonly status: 'ambiguous'; readonly candidates: readonly string[] };
+  | { readonly status: 'ambiguous'; readonly keys: readonly string[]; readonly candidates: readonly string[] };
 
 /** persistence 문서의 정적 선언을 관계·컬럼 인덱스로 모으고 증거를 정렬·중복 제거한다. */
 function collectRelationDecls(documents: readonly BridgeFactsDocument[]): RelationDeclIndex {
@@ -1732,6 +1788,7 @@ function resolveRelationBucket(index: RelationDeclIndex, bucketKey: string): Rel
   // 키 순과 철자 순이 어긋날 수 있으므로 매핑 뒤에 다시 정렬한다.
   return {
     status: 'ambiguous',
+    keys: candidates,
     candidates: candidates.map((key) => index.objectDecls.get(key)!.channel).sort(compareStrings),
   };
 }
@@ -1794,17 +1851,51 @@ function normalizeIdentifier(segment: string): string {
   return unescapeIdentifier(segment).toLowerCase();
 }
 
-/** 생산자가 `%XX`로 escape한 식별자 세그먼트를 원래 문자로 되돌린다. */
+/**
+ * 생산자가 `%XX`로 escape한 식별자 세그먼트를 원래 문자로 되돌린다.
+ *
+ * 이어진 `%XX`는 UTF-8 바이트열이다. 바이트마다 문자 하나로 바꾸면 `%C3%A4`가 원문 `ä`와 다른 키가 된다. UTF-8이 아닌
+ * 바이트는 어떤 문자인지 알 수 없으므로 escape 그대로 둔다.
+ */
 function unescapeIdentifier(segment: string): string {
-  return segment.replace(/%([0-9A-Fa-f]{2})/g, (_, hex: string) => {
-    const code = Number.parseInt(hex, 16);
-    // %00·%01은 디코딩하면 조인 키의 구조 구분자(SEGMENT/COLUMN)와 같은
-    // 문자가 되어 키 경계를 오염시킨다 — 식별자가 담을 수 없는 문자라
-    // escape 그대로 둔다.
-    if (code <= 1) return `%${hex}`;
-    return String.fromCharCode(code);
+  return segment.replace(/(?:%[0-9A-Fa-f]{2})+/g, (run) => {
+    const bytes = Uint8Array.from(run.slice(1).split('%'), (hex) => Number.parseInt(hex, 16));
+    let text = '';
+    for (let index = 0; index < bytes.length;) {
+      const length = utf8SequenceLength(bytes[index]!);
+      const character = decodeUtf8(bytes.subarray(index, index + length));
+      // %00·%01은 디코딩하면 조인 키의 구조 구분자(SEGMENT/COLUMN)와 같은 문자가 되어 키 경계를 오염시킨다 —
+      // 식별자가 담을 수 없는 문자라 escape 그대로 둔다.
+      if (character === undefined || character <= '\u0001') {
+        text += run.slice(index * 3, index * 3 + 3);
+        index += 1;
+      } else {
+        text += character;
+        index += length;
+      }
+    }
+    return text;
   });
 }
+
+/** UTF-8 첫 바이트가 말하는 문자 길이다. 첫 바이트가 될 수 없는 값은 1이고 디코딩이 거부한다. */
+function utf8SequenceLength(lead: number): number {
+  if (lead >= 0xf0) return 4;
+  if (lead >= 0xe0) return 3;
+  return lead >= 0xc0 ? 2 : 1;
+}
+
+/** 문자 하나의 바이트열을 엄격하게 읽는다. 잘렸거나 UTF-8이 아니면 undefined다. */
+function decodeUtf8(bytes: Uint8Array): string | undefined {
+  try {
+    return strictUtf8.decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
+/** 바이트 순서 표시도 이름의 일부로 남기는 엄격한 UTF-8 해석기다. */
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /** 정규화된 한정 키의 마지막 세그먼트다 — 비한정 사용이 여기로 잇는다. */
 function lastRelationSegment(key: string): string {

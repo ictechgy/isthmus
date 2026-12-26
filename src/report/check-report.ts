@@ -8,7 +8,10 @@ import type {
   JoinLimitation,
   RelationResolver,
 } from '../join/join.ts';
-import { compareLimitations, isBridgeJoinDeferred, platformUnhandledInvocations } from '../join/join.ts';
+import {
+  compareLimitations, isBridgeJoinDeferred, platformUnhandledInvocations, RelationNameScope,
+} from '../join/join.ts';
+import { MessageAddressIndex } from '../join/message-address.ts';
 import type { MessageBridgeJoin } from '../join/messages.ts';
 import { countMatchedRoutes, createRouteIssues } from './route-issues.ts';
 import { encodeSortedJson } from './sorted-json.ts';
@@ -243,8 +246,9 @@ export function createCheckReport(
   const limitations = messages === undefined
     ? joined.limitations
     : [...joined.limitations, ...messages.limitations,
-        ...messageConsumerLimitations(messages)].sort(compareLimitations);
-  const gaps = receiverCoverageGaps(limitations);
+        ...unmatchedPrefixLimitations(messages)].sort(compareLimitations);
+  const gaps = receiverCoverageGaps([...joined.limitations,
+    ...(messages?.limitations ?? []).filter(hidesWholeSource)]);
   const issues: CheckIssue[] = [
     ...joined.unhandledInvocations.map<CheckIssue>((item) => ({
       severity: gaps.hidesHandlers(item.target, item.channel) ? 'warning' : 'error',
@@ -365,8 +369,8 @@ export function createCheckReport(
       evidence: [...item.receivers, ...(item.incompatibleCallers ?? [])],
     })),
     ...joined.relationUsesWithoutDecls.map<CheckIssue>((item) => ({
-      severity: gaps.hidesDecls(item.target) ? 'warning' : 'error',
-      code: gaps.hidesDecls(item.target)
+      severity: gaps.hidesDecls(item.target, item.channel) ? 'warning' : 'error',
+      code: gaps.hidesDecls(item.target, item.channel)
         ? 'relation-use-without-decl-unverified'
         : 'relation-use-without-decl',
       target: item.target,
@@ -374,8 +378,8 @@ export function createCheckReport(
       evidence: item.uses,
     })),
     ...joined.columnUsesWithoutDecls.map<CheckIssue>((item) => ({
-      severity: gaps.hidesDecls(item.target) ? 'warning' : 'error',
-      code: gaps.hidesDecls(item.target)
+      severity: gaps.hidesDecls(item.target, item.channel) ? 'warning' : 'error',
+      code: gaps.hidesDecls(item.target, item.channel)
         ? 'column-use-without-decl-unverified'
         : 'column-use-without-decl',
       target: item.target,
@@ -393,7 +397,7 @@ export function createCheckReport(
     })),
     ...joined.relationDeclsWithoutUses.map<CheckIssue>((item) => ({
       severity: 'warning',
-      code: gaps.hidesRelationUses(item.target)
+      code: gaps.hidesRelationUses(item.target) || item.ambiguouslyUsed === true
         ? 'relation-decl-without-use-unverified'
         : 'relation-decl-without-use',
       target: item.target,
@@ -401,7 +405,7 @@ export function createCheckReport(
       evidence: item.decls,
     })),
     ...(joined.routes === undefined ? [] : createRouteIssues(joined.routes)),
-    ...(messages === undefined ? [] : createMessageIssues(messages, gaps)),
+    ...(messages === undefined ? [] : createMessageIssues(messages, joined.limitations)),
   ];
   return {
     format: 'isthmus-check',
@@ -448,7 +452,6 @@ const messageTransportPolicies = {
     sendUnverified: 'unhandled-message-send-unverified',
     handler: 'message-handler-without-send',
     gap: 'unattributed-message-handles:',
-    dynamic: 'dynamic-message-address',
     unmatched: 'unmatched-message-boundary',
     subject: 'message',
   },
@@ -457,7 +460,6 @@ const messageTransportPolicies = {
     sendUnverified: 'unhandled-stream-listen-unverified',
     handler: 'stream-handler-without-listen',
     gap: 'unattributed-stream-handles:',
-    dynamic: 'dynamic-stream-address',
     unmatched: 'unmatched-stream-boundary',
     subject: 'stream',
   },
@@ -466,7 +468,6 @@ const messageTransportPolicies = {
     sendUnverified: 'event-listen-without-emit-unverified',
     handler: 'event-emit-without-listen',
     gap: 'unattributed-event-emits:',
-    dynamic: 'dynamic-event-address',
     unmatched: 'unmatched-event-boundary',
     subject: 'event',
   },
@@ -475,28 +476,54 @@ const messageTransportPolicies = {
   sendUnverified: CheckIssueCode;
   handler: CheckIssueCode;
   gap: string;
-  dynamic: string;
   unmatched: string;
   subject: string;
 }>;
 
-/** 같은 transport에서 literal channel을 덮는 prefix 후보를 찾는다. */
-function coveredByPrefix(
-  messages: MessageBridgeJoin,
-  route: { readonly channel: string; readonly transport: BridgeMessageTransport },
-  side: 'senders' | 'handlers',
-): boolean {
-  return messages.routes.some((candidate) =>
-    candidate.matching === 'prefix' && candidate.transport === route.transport &&
-    route.channel.startsWith(candidate.channel) && candidate[side].length > 0);
+/**
+ * literal channel을 그 방향에서 관찰한 prefix가 덮는지 찾는다.
+ *
+ * prefix 경계의 `senders`·`handlers`에는 literal 상대편도 투영되므로 그 목록으로 판단하면, 발신 측 접두사 하나가 형제
+ * literal 핸들러를 끌어와 모든 literal 발신을 덮는다. 생산자가 신고한 방향(`prefixes`)만 근거로 쓴다.
+ */
+function prefixCoverage(messages: MessageBridgeJoin):
+  (route: { readonly channel: string; readonly transport: BridgeMessageTransport }, side: 'senders' | 'handlers') => boolean {
+  const indexes = new Map<string, MessageAddressIndex<true>>();
+  for (const { transport, side, channel } of messages.prefixes) {
+    const key = JSON.stringify([transport, side]);
+    const index = indexes.get(key) ?? new MessageAddressIndex<true>();
+    index.add(channel, 'prefix', true);
+    indexes.set(key, index);
+  }
+  return (route, side) => (indexes.get(JSON.stringify([route.transport, side]))?.matching(route.channel).length ?? 0) > 0;
 }
 
-/** v1과 같은 짝 규칙으로 v2 메시지·스트림 경계 진단을 만든다. */
+/**
+ * v1과 같은 짝 규칙으로 v2 메시지·스트림 경계 진단을 만든다.
+ *
+ * 수신 공백은 같은 transport의 문서가 신고한 것과, 소스 전체를 가려 transport를 가리지 않는 것만 본다. v1 MethodChannel의
+ * 공백이나 카탈로그 문서의 한계는 v2 핸들러를 가리지 못한다.
+ */
 function createMessageIssues(
   messages: MessageBridgeJoin,
-  gaps: ReceiverCoverageGaps,
+  methodLimitations: readonly JoinLimitation[],
 ): CheckIssue[] {
   const issues: CheckIssue[] = [];
+  const coveredByPrefix = prefixCoverage(messages);
+  const shared = [...methodLimitations, ...messages.limitations].filter(hidesWholeSource);
+  const transportGaps = new Map<BridgeMessageTransport, { gaps: ReceiverCoverageGaps; unattributed: boolean }>();
+  const gapsOf = (transport: BridgeMessageTransport) => {
+    const known = transportGaps.get(transport);
+    if (known !== undefined) return known;
+    const own = messages.limitationsByTransport.get(transport) ?? [];
+    const created = {
+      gaps: receiverCoverageGaps([...own, ...shared]),
+      unattributed: own.some(({ platform, message }) =>
+        isReceiverPlatform(platform) && message.startsWith(messageTransportPolicies[transport].gap)),
+    };
+    transportGaps.set(transport, created);
+    return created;
+  };
   for (const route of messages.routes) {
     const policy = messageTransportPolicies[route.transport];
     const target = messageTarget(route.transport);
@@ -506,12 +533,11 @@ function createMessageIssues(
     // prefix 후보의 미대응은 아래 소비자 한계로 남긴다. literal 경계라도
     // 그 prefix 후보가 빠진 쪽을 채우면 후보로 강등해 오탐을 만들지 않는다.
     if ((hasSenders && hasHandlers) || route.matching === 'prefix') continue;
-    if (hasSenders && coveredByPrefix(messages, route, 'handlers')) continue;
-    if (hasHandlers && coveredByPrefix(messages, route, 'senders')) continue;
+    if (hasSenders && coveredByPrefix(route, 'handlers')) continue;
+    if (hasHandlers && coveredByPrefix(route, 'senders')) continue;
     if (hasSenders) {
-      const hidden = gaps.hidesHandlers(target, route.channel) ||
-        messages.limitations.some(({ platform, message }) =>
-          isReceiverPlatform(platform) && message.startsWith(policy.gap)) ||
+      const { gaps, unattributed } = gapsOf(route.transport);
+      const hidden = gaps.hidesHandlers(target, route.channel) || unattributed ||
         (route.transport === 'react-native-event' && messages.unresolved.some((endpoint) =>
           endpoint.transport === 'react-native-event' && isReceiverPlatform(endpoint.platform)));
       issues.push({
@@ -546,28 +572,18 @@ function matchedMessageRoutes(
 }
 
 /**
- * 이음매 없는 v2 입력에서 소비자가 직접 센 한계를 만든다.
+ * 상대편이 관찰되지 않은 prefix 후보를 check의 한계로 남긴다.
  *
- * literal로 확정되지 않은 dynamic prefix 후보와, literal도 prefix도 없는
- * 미해석 주소를 관찰량으로 남긴다. 이들은 error가 아니라 한계다 —
- * 실제 suffix/instance가 맞는지는 정적 사실로 확정할 수 없다.
+ * error가 아니라 한계다 — 실제 suffix/instance가 맞는지는 정적 사실로 확정할 수 없다. 확정하지 못한 주소 자체의 한계는
+ * 조인이 이미 세어 `messages.limitations`에 싣는다.
  */
-function messageConsumerLimitations(
+function unmatchedPrefixLimitations(
   messages: MessageBridgeJoin,
 ): JoinLimitation[] {
   const limitations: JoinLimitation[] = [];
   for (const route of messages.routes) {
     if (route.matching !== 'prefix') continue;
     const policy = messageTransportPolicies[route.transport];
-    limitations.push({
-      platform: 'cross-platform',
-      target: messageTarget(route.transport),
-      tool: 'isthmus',
-      origin: 'consumer',
-      message: `${policy.dynamic}: ${policy.subject} channel prefix ${route.channel} `
-        + 'describes possible routes; suffix and instance wiring are not resolved',
-      channels: [route.channel],
-    });
     if (route.senders.length > 0 && route.handlers.length > 0) continue;
     limitations.push({
       platform: 'cross-platform',
@@ -577,20 +593,6 @@ function messageConsumerLimitations(
       message: `${policy.unmatched}: a related ${policy.subject} boundary has no observed `
         + `counterpart for the proven prefix ${route.channel}`,
       channels: [route.channel],
-    });
-  }
-  for (const target of ['flutter', 'react-native'] as const) {
-    const count = messages.unresolved.filter(({ transport }) =>
-      (transport === 'react-native-event' ? 'react-native' : 'flutter') === target).length;
-    if (count === 0) continue;
-    limitations.push({
-      platform: 'cross-platform',
-      target,
-      tool: 'isthmus',
-      origin: 'consumer',
-      message: target === 'react-native'
-        ? `unresolved-event-names: ${count} event facts have no literal name and were not joined`
-        : `unresolved-message-addresses: ${count} message facts have no literal or proven prefix and were not joined`,
     });
   }
   return limitations;
@@ -612,9 +614,10 @@ interface ReceiverCoverageGaps {
   hidesExports(target: BridgeTarget): boolean;
   /**
    * persistence 수신 측(sql 문서)이 카탈로그 커버리지 공백을 신고했는지다.
-   * 스캔 범위를 벗어난 스키마를 못 봤을 수 있으면 미선언 진단은 판정 불가다.
+   * 스캔 범위를 벗어난 스키마를 못 봤을 수 있으면 미선언 진단은 판정 불가다. 공백에 채널 범위가 있으면 그
+   * 관계일 수 있는 이름에만 적용한다.
    */
-  hidesDecls(target: BridgeTarget): boolean;
+  hidesDecls(target: BridgeTarget, channel: string): boolean;
   /**
    * 호출 측이 관계 사용을 동적으로 숨겼는지다 — 소비자가 직접 센
    * `unjoined-dynamic-relations` 한계다. 미참조 선언 진단을 무른다.
@@ -656,7 +659,7 @@ function receiverCoverageGaps(
   const memoized = new Map<BridgeTarget, {
     allHandlers: boolean; allRegistrations: boolean; allExports: boolean;
     allDecls: boolean; allRelationUses: boolean;
-    handlerChannels: Set<string>; registrationChannels: Set<string>;
+    handlerChannels: Set<string>; registrationChannels: Set<string>; declChannels: RelationNameScope;
   }>();
   const isHandlerGap = ({ tool, message, origin }: JoinLimitation) =>
     startsWithAny(producerHandlerGapPrefixes)(message) ||
@@ -683,15 +686,17 @@ function receiverCoverageGaps(
     const gaps = {
       allHandlers: false, allRegistrations: false, allExports: false,
       allDecls: false, allRelationUses: false,
-      handlerChannels: new Set<string>(), registrationChannels: new Set<string>(),
+      handlerChannels: new Set<string>(), registrationChannels: new Set<string>(), declChannels: new RelationNameScope(),
     };
     for (const limitation of receiverLimitations) {
       const { platform, target: gapTarget, tool, message, channels, origin } = limitation;
       if (gapTarget !== null && gapTarget !== target) continue;
-      const handlers = isHandlerGap(limitation);
-      const registrations = startsWithAny(sourceCoverageGapPrefixes)(message) ||
-        (origin === 'consumer' && tool === 'isthmus' && startsWithAny(isthmusRegistrationGapPrefixes)(message));
-      const exports = origin === 'consumer' && tool === 'isthmus' &&
+      // sql 문서는 카탈로그 판정에만 근거가 된다. 같은 접두사를 달아도 bridge 핸들러·등록을 가리지 못한다.
+      const bridge = platform !== 'sql';
+      const handlers = bridge && isHandlerGap(limitation);
+      const registrations = bridge && (startsWithAny(sourceCoverageGapPrefixes)(message) ||
+        (origin === 'consumer' && tool === 'isthmus' && startsWithAny(isthmusRegistrationGapPrefixes)(message)));
+      const exports = bridge && origin === 'consumer' && tool === 'isthmus' &&
         startsWithAny(isthmusExportGapPrefixes)(message);
       // 카탈로그 커버리지 공백은 sql 문서의 자기 신고만 인정한다 — 다른
       // 플랫폼 문서가 같은 접두사를 달아도 스키마 스캔 범위의 근거가 아니다.
@@ -706,6 +711,7 @@ function receiverCoverageGaps(
         for (const channel of channels) {
           if (handlers) gaps.handlerChannels.add(channel);
           if (registrations) gaps.registrationChannels.add(channel);
+          if (decls) gaps.declChannels.add(channel);
         }
       }
     }
@@ -735,7 +741,10 @@ function receiverCoverageGaps(
       return gaps.allRegistrations || gaps.registrationChannels.has(channel);
     },
     hidesExports: (target) => gapsFor(target).allExports,
-    hidesDecls: (target) => gapsFor(target).allDecls,
+    hidesDecls: (target, channel) => {
+      const gaps = gapsFor(target);
+      return gaps.allDecls || gaps.declChannels.covers(channel);
+    },
     hidesRelationUses: (target) => gapsFor(target).allRelationUses,
   };
 }
@@ -757,6 +766,16 @@ const sourceCoverageGapPrefixes = [
   'objective-c-sources:',
   'shadowed-flutter-method-channel:',
 ];
+
+/**
+ * 소스 파일 전체를 못 읽었다는 신고라 그 문서가 다룬 전송 방식과 무관하게 핸들러를 가리는 한계인지다.
+ *
+ * MethodChannel 문서와 Basic·Event 문서는 같은 소스를 전송 방식별로 나눠 신고하므로, 이 한계만 서로 공유한다. 나머지
+ * (동적 메서드 이름, 핸들러 본문, 가려진 타입 이름)는 신고한 전송 방식의 사실에만 뜻이 있다.
+ */
+function hidesWholeSource(limitation: JoinLimitation): boolean {
+  return isBridgeReceiverDocument(limitation) && limitation.message.startsWith('objective-c-sources:');
+}
 
 /** 생산자가 신고하는, 핸들러 본문만 가리는 한계다. */
 const handlerBodyCoverageGapPrefixes = ['opaque-handler-bodies:'];

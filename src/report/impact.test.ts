@@ -203,7 +203,7 @@ test('모호한 비한정 사용과 미사용 선언 경고도 선택되면 --st
   const candidate = createBridgeImpact([repository, catalog], select([], ['audit.events']));
   assert.deepEqual(issueKeys(candidate), [
     ['ambiguous-relation-use', 'events', null],
-    ['relation-decl-without-use', 'audit.events', null],
+    ['relation-decl-without-use-unverified', 'audit.events', null],
   ]);
   assert.equal(hasImpactBlockers(candidate), true);
 });
