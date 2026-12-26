@@ -517,7 +517,7 @@ function templateTargets(
     .map(({ declaration }) => declaration.template));
   const eligible = new Set([...tier, ...compatible.filter(isConstrainedDirect)]);
   return uniqueDeclarations(compatible.filter((candidate) => eligible.has(candidate) &&
-    templates.has(candidate.declaration.template) && 
+    templates.has(candidate.declaration.template) &&
     !(candidate.declaration.catchAllPrefix && explicit.has(candidate.declaration.template)))
     .map(({ declaration }) => declaration));
 }
