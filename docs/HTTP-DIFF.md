@@ -284,7 +284,7 @@ registration-order 문서([GRAPH-EXCHANGE 디스패치 모델](GRAPH-EXCHANGE.md
 | `method-dynamic` | 호출 동사가 확정됐다 |
 | `test-source` | 테스트 소스 호출이 아니다 |
 | `masked-call` | 마스킹된 세그먼트가 없다 |
-| `after-service-ambiguous` | head에서 이 호출이 닿는 서비스가 정해졌다. service 없는 호출은 `match.services` 밖의 서비스가 있으면 정해지지 않는다. 귀속된 호출은 서비스를 정하지 못해 뺀 선언(이름 있는 선언과 섞인 이름 없는 선언, `match.services` 없이 여러 서비스인 선언)이 그 호출을 받을 수 있을 때만 정해지지 않는다. 뺀 선언은 서비스마다 따로 비교하며, 한 서비스라도 미결합을 증명하지 못하면(끝 슬래시·대소문자 불일치 등) 정해지지 않은 것으로 본다. `link-service-ambiguous`가 있어도 service를 밝힌 호출과 무관하면 깨짐을 증명한다 |
+| `after-service-ambiguous` | head에서 이 호출이 닿는 서비스가 정해졌다. service 없는 호출은 `match.services` 밖의 서비스가 있으면 정해지지 않는다. 귀속된 호출은 서비스를 정하지 못해 뺀 선언(이름 있는 선언과 섞인 이름 없는 선언, `match.services` 없이 여러 서비스인 선언)이 그 호출을 받을 수 있을 때만 정해지지 않는다. 뺀 선언은 서비스마다 따로 비교하며, 한 서비스라도 미결합을 증명하지 못하면(끝 슬래시·대소문자 불일치 등) 정해지지 않은 것으로 본다. base에서 결합하다 head에서 결합하지 않은 호출만 비교하고, link의 모든 뺀 서비스가 조인 비교 상한 하나를 나눠 쓴다. 넘으면 부분 결과 없이 입력 오류다. `link-service-ambiguous`가 있어도 service를 밝힌 호출과 무관하면 깨짐을 증명한다 |
 | `after-unattributed` | head 조인에서도 같은 scope에 귀속됐다 |
 | `after-not-evaluated` | head scope에 그 측의 선언 문서가 있다(decl 측은 route-decl을 스캔한 문서) |
 | `after-outcome-unproven` | head 결과가 `missing`이거나 모든 경로 후보가 증명 가능한 `method-mismatch`다(끝 슬래시·대소문자 불일치와 모호함은 증명된 미결합이 아니다) |
@@ -301,7 +301,7 @@ registration-order 문서([GRAPH-EXCHANGE 디스패치 모델](GRAPH-EXCHANGE.md
 |---|---|
 | `0` | 보고서 생성. `--fail-on`·`--strict`에 걸린 finding 없음(깨짐이 없다는 뜻이 아니다) |
 | `1` | 걸린 finding이 하나 이상. 보고서는 stdout에 그대로이고 stderr에 걸린 코드와 개수만 싣는다 |
-| `2` | 입력·계약·읽기 오류, project·인벤토리·link 정의 불일치, 한쪽만 매니페스트, 출력 상한. stdout은 비운다 |
+| `2` | 입력·계약·읽기 오류, project·인벤토리·link 정의 불일치, 한쪽만 매니페스트, 조인 비교 상한, 출력 상한. stdout은 비운다 |
 | `64` | 사용 오류(모드 인수 위치, 빈 목록, 모르는 플래그·토큰, 문서 256개 초과) |
 
 ## 범위와 남은 일
