@@ -14,7 +14,7 @@ isthmus 0.8.0·cartograph 0.20.0·kartograph 0.11.0의 `bridge-facts` v2 확장�
   네이티브 모듈 이름을 추측하지 않는다. Expo의 모듈별 이벤트와 코어 전역 버스를 섞지 않는다.
 
 `check`는 `event-listen-without-emit`, `event-listen-without-emit-unverified`,
-`event-emit-without-listen`을 warning으로 보고한다. 이벤트를 관찰하지 못했다는 것이
+`event-emit-without-listen`(JS 문서가 `skipped-js-sources:`를 신고했으면 `-unverified`)을 warning으로 보고한다. 이벤트를 관찰하지 못했다는 것이
 즉시 실행 오류를 뜻하지 않으므로 error로 올리지 않는다. 동적 이름은 불일치가 아니라
 관찰 한계다. `query`의 kind는 `event`, qualifiedName은 `react-native:event:<이름>`이며,
 `graph`·`diff`는 이 전송 형식을 독립된 키로 보존한다.

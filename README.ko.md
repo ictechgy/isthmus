@@ -249,6 +249,12 @@ isthmus check js-bridges.json ios-bridges.json android-bridges.json
 출력은 자매 도구가 만드는 것과 같은 `bridge-facts` 버전 1 문서라 모든 소비
 명령이 그대로 받는다.
 
+디렉터리 입력에서 `node_modules`·VCS·도구 캐시 디렉터리는 어디서나, `dist`·`build`·`coverage`·`out`과
+숨김 디렉터리는 프로젝트 루트 바로 아래에서만 조용히 건너뛴다. 더 깊은 곳의 같은 이름은 소스 폴더일 수
+있으므로, 건너뛰면 심볼릭 링크와 함께 `skipped-js-sources:` 한계로 알리고 `check`는 쓰이지 않은 네이티브
+핸들러·export·이벤트를 `-unverified`로 낸다. 읽게 하려면 그 디렉터리를 입력으로 함께 넘긴다. 파일
+10,000개, 디렉터리 항목 200,000개, 깊이 64, 사실 100,000개를 넘으면 종료 코드 2다.
+
 ### SARIF 출력
 
 check 결과를 GitHub code scanning(또는 그 밖의 SARIF 2.1.0 소비자)에 올리려면
@@ -506,7 +512,8 @@ isthmus graph dart-bridges.json swift-bridges.json --format mermaid
 - `unhandled-invocation` (error): 호출은 있지만 네이티브 핸들러가 없음
 - `unregistered-channel-creation` (error): 호출 측 채널 생성은 있지만 네이티브 등록이 없음
 - `registration-without-creation` (warning): 네이티브 채널 등록은 있지만 호출 측 생성이 없음
-- `handler-without-invocation` (warning): 네이티브 핸들러는 있지만 호출 측 사용이 없음
+- `handler-without-invocation` (warning): 네이티브 핸들러는 있지만 호출 측 사용이 없음. JS 문서가
+  `skipped-js-sources:`를 신고했으면 `-unverified` (warning)
 - `unhandled-invocation-unverified` (warning): 위 첫 항목과 같은 사실이지만, 수신 측이
   핸들러를 놓쳤을 수 있다고 스스로 신고해 없는 것인지 못 본 것인지 판정할 수 없음
 - `unregistered-channel-creation-unverified` (warning): 같은 이유로 등록 여부를 판정할 수 없음
@@ -525,9 +532,9 @@ React Native 이름 경계도 같은 방향으로 보고한다 — `require`/`im
 - `module-import-without-export` (error) / `-unverified` (warning)
 - `module-import-without-export-optional` (warning): 호출자가 전부 부재 허용
   API를 썼으므로 수출 부재가 크래시가 아니라 기능 저하임
-- `module-export-without-import` (warning)
+- `module-export-without-import` / `-unverified` (warning)
 - `component-require-without-export` (error) / `-unverified` (warning)
-- `component-export-without-require` (warning)
+- `component-export-without-require` / `-unverified` (warning)
 - `module-import-mechanism-mismatch`, `module-export-mechanism-mismatch`,
   `component-require-mechanism-mismatch`, `component-export-mechanism-mismatch`
   (warning): 이름이 상대편에 있지만 호환되지 않는 core/Expo 해석 경로로만
@@ -551,7 +558,7 @@ dynamic `channelPrefix` 경로는 판정이 아니라 후보다 — 항상
 증명된 prefix가 없는 동적 주소는 `unresolved-message-addresses` 한계에 포함된다.
 빠진 쪽을 prefix 후보가 덮는 literal 경계도 error 대신 같은 후보 한계로 내린다.
 `summary`는 v2 입력이 있을 때만 `matchedMessages`·`matchedStreams`(literal 매치만)를
-더한다. `query`는 v2 경계를 `message`·`stream` kind 주체로, `graph`는 literal v2 경계를
+더한다. `query`는 v2 경계를 `message`·`stream` kind 주체(동적 prefix는 `message-prefix`·`stream-prefix`)로, `graph`는 literal v2 경계를
 `message`·`stream` 간선으로, `diff`는 literal v2 경계의 추가·삭제와 v2 진단을 생산한다.
 `retentions --for cartograph`는 literal v2 Swift 핸들러를 method 없는 근거로 보존하고,
 `impact`는 여전히 v1 입력만 받고 version 2를 거부한다.
@@ -666,8 +673,8 @@ JSON으로 출력한다. 연결에는 호출자와 핸들러 위치가 포함된
 함께 확인해야 한다. `--strict`은 인자 위치와 무관하게 인식하며 두 번 이상 줄 수 없다.
 
 `diff`는 호출 문서(Flutter Dart 또는 React Native JS)와 수신 문서(Swift
-또는 Kotlin)를 받는다. 한 비교에는 네이티브 언어 하나만 사용하며 각 시점에 호출/수신 문서가 모두 필요하다.
-양 시점의 `project`와 플랫폼·도구별 문서 개수가 같아야 한다. 한 checkout의 같은
+또는 Kotlin)를 받는다. 한 비교에는 v1·v2 문서를 통틀어 네이티브 언어 하나만 사용하며 각 시점에 호출/수신 문서가 모두 필요하다.
+양 시점의 `project`와 플랫폼·도구별 문서 개수(v2는 transport별로도)가 같아야 한다. 한 checkout의 같은
 경로에서 각 revision을 빌드해 JSON을 보관한다. 일부 파일만 추출한 결과와 전체 결과를
 비교하지 말고 같은 분석 설정을 사용한다. 입력 파일은 합계 256개, 텍스트 길이 제한은
 기존 CLI와 동일하다. 혼합 target이나 비교 불가능한 입력은 종료 코드 2로 거부한다.

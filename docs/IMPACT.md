@@ -53,7 +53,8 @@ isthmus impact --changes changes.json dart.json swift.json --strict
   컬럼 진단은 같은 (관계, 컬럼)을 고르면 싣고, 모호한 비한정 사용은 후보 선언 중 하나를
   골라도 관련 진단이다. persistence 선택은 `channels`·`methods`를 넓히지 않는다.
 - `limitations` / `relevantLimitations`: 전체 한계와 선택에 관련된 한계. 스코프 없는 한계는
-  해당 target 전체에 적용한다. 미관찰·미해석 선택은 범위를 좁힐 수 없어 전체 한계를 보존한다.
+  해당 target 전체에 적용한다. 채널 없이 React Native 모듈·컴포넌트 이름이나 관계만 선택해도 그
+  이름에 적용되는 한계를 싣는다. 미관찰·미해석 선택은 범위를 좁힐 수 없어 전체 한계를 보존한다.
 - `inputs`: 생산 도구·버전·플랫폼·target·생성 시각. 파일 입력 순서와 무관하게 정렬한다.
 
 `summary.observedFacts`는 전체 입력 fact 수, `selectedFacts`는 중복 제거한 선택 근거 수다.

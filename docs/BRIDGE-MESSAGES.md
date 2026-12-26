@@ -43,10 +43,13 @@ v2 문서를 출력한다. 공개 호환 버전(cartograph 0.18.0·kartograph 0.
   `message-handler-without-send` warning이다. dynamic prefix 후보는 항상
   `dynamic-message-address` 소비자 한계로 실리고, 상대가 없으면
   `unmatched-message-boundary`가 더해진다. prefix 없는 미해석 주소는
-  `unresolved-message-addresses` 한계로 남긴다. literal 경계도 상대편을 prefix
-  후보가 덮으면 error 대신 후보 한계로 내린다. `--format sarif`·`codequality`와
+  `unresolved-message-addresses` 한계로 남긴다. 이 한계들은 조인이 만들어 `check`·`query`·`graph`·
+  `retentions`가 같은 것을 싣는다. literal 경계도 **반대 방향에서 관찰한** 같은 transport의 prefix
+  후보가 덮으면 error 대신 후보 한계로 내린다 — 발신 측 prefix는 다른 literal 발신의 근거가 아니다.
+  수신 공백도 신고한 transport에만 적용하고, 소스 전체를 가리는 `objective-c-sources:`만 공유한다. `--format sarif`·`codequality`와
   `--baseline`도 이 코드를 그대로 싣는다.
-- `query`는 v2 경계를 `message` kind 주체(EventChannel은 `stream`)로, `graph`는
+- `query`는 v2 경계를 `message` kind 주체(EventChannel은 `stream`)로 내고 동적 prefix는 `message-prefix`(`stream-prefix`)
+  주체로 literal과 나누며(`subject.matching`), `graph`는
   literal v2 경계를 `message`·`stream` 간선으로, `diff`는 literal v2 경계의 추가·삭제와
   v2 진단의 introduced/resolved를 낸다. dynamic prefix 후보는 graph·diff의 확정
   경계가 아니다.
@@ -100,7 +103,7 @@ reference handler는 false 또는 근거 부재로 남긴다. 모든 런타임 �
 전파한다. 등록 선언 자체를 직접 변경 대상으로 선택하면 그 선언의 모든 handler를 포함한다.
 감싸는 선언이 다른 handler의 호출 때문에 영향받았다는 이유만으로 모든 boundary로 다시
 전파하지 않는다. 근거가 없거나 불완전하면 기존 넓은 후보를 보존하고 정밀도 공백을 알린다.
-같은 boundary에 완전한 관찰과 불완전한 관찰이 함께 있으면 넓은 후보와 공백을 유지한다.
+같은 boundary에 완전한 관찰과 불완전한 관찰이 함께 있으면 완전한 쪽의 선언까지 넓은 후보로 잇고 공백을 유지한다.
 영향 숲에 없는, 변경과 무관한 dependency도 관련 boundary의 receiver 원문에는 남긴다.
 
 이 문서만으로 producer/consumer 지원이 완료됐거나 Pigeon의 모든 생성 형태가 해석됐다는
