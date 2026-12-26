@@ -82,6 +82,13 @@ export interface JsFileScan {
   readonly overwrittenMethods: ReadonlyMap<string, ReadonlySet<string>>;
   /** import한 이름을 거쳐 바꾼 메서드다(로컬 이름 → 메서드). 그 이름이 모듈인지는 문서 단계가 안다. */
   readonly overwrittenImportMethods: ReadonlyMap<string, ReadonlySet<string>>;
+  /** 네임스페이스 import를 거쳐 바꾼 메서드다(`import * as NS from './a'; NS.C.run = mock`). */
+  readonly overwrittenNamespaceMethods: readonly NamespaceMethodWrite[];
+}
+
+/** 네임스페이스 import를 거친 메서드 쓰기 하나다. */
+export interface NamespaceMethodWrite extends Pick<ScannedImport, 'specifier' | 'exportedName'> {
+  readonly method: string;
 }
 
 /** 스캔이 세는 한계 분류다. */
@@ -218,8 +225,8 @@ type BindingEvent =
     readonly kind: 'declare';
     readonly input: ScopedDeclarationInput;
     readonly requireAt?: number;
-    /** 선언 값의 출처다(rejectedApiTable이 읽는다). */
-    readonly origin?: RegistryOrigin;
+    /** 선언이 담은 값이다(ValueFlows가 읽는다). */
+    readonly flow?: ValueFlow;
   }
   | { readonly kind: 'invalidate'; readonly index: number; readonly floor: number; readonly certainFloor: number };
 
@@ -303,6 +310,8 @@ interface OverwrittenModules {
   readonly methods: Map<string, Set<string>>;
   /** import한 이름 → 바꾼 메서드 이름이다. 그 import가 모듈인지는 문서 단계가 안다. */
   readonly importMethods: Map<string, Set<string>>;
+  /** 네임스페이스 import를 거쳐 바꾼 메서드다. */
+  readonly namespaceMethods: NamespaceMethodWrite[];
 }
 
 /** 이름을 모르는 모듈·메서드의 표지다. 빈 이름은 사실이 될 수 없어 실제 이름과 겹치지 않는다. */
@@ -427,13 +436,10 @@ interface ScanContext {
    * 수집이 끝난 뒤에 만든다(수집 중에는 undefined다).
    */
   moduleObjectScopes?: ScopedBindingTable;
-  /**
-   * 모듈의 증거가 아닌 `require(…)`에서 꺼낸 브리지 API 이름의 표다. 그 값이 차지한 위치에만 문자열 값이 있다.
-   * 수집이 끝난 뒤에 만든다.
-   */
-  rejectedApiScopes?: ScopedBindingTable;
-  /** 그런 `require(…)`의 값을 선언 밖에서 대입받은 브리지 API 이름이다. 파일 전체에서 거부한다. */
-  readonly rejectedApiNames: Set<string>;
+  /** 바인딩마다 들어온 값의 색인이다. 수집이 끝난 뒤에 만든다. */
+  valueFlows?: ValueFlows;
+  /** 모듈의 증거가 아닌 `require(…)`에서 온 값을 담은 바인딩이다(bindingNode). 수집이 끝난 뒤에 만든다. */
+  rejectedApis?: ReadonlySet<string>;
   /** 수집 중 이름으로 읽은 브리지 API 호출이 만든 모듈 값과 그 API 이름의 위치다. 동결 뒤 다시 읽는다(validateApiReads). */
   readonly apiReads: { readonly value: BoundName; readonly index: number }[];
   /** 선언·재대입 수집이 끝나 `scopes`가 동결됐는지다. */
@@ -640,8 +646,7 @@ function createBoundContext(source: string): ScanContext {
     bindingsFrozen: false,
     constantNames: [],
     apiReads: [],
-    rejectedApiNames: new Set(),
-    overwritten: { registry: false, entries: new Set(), methods: new Map(), importMethods: new Map() },
+    overwritten: { registry: false, entries: new Set(), methods: new Map(), importMethods: new Map(), namespaceMethods: [] },
     requireModules: new Map(),
     interopDefaultModules: new Map(),
     namespaceImports,
@@ -659,8 +664,10 @@ function createBoundContext(source: string): ScanContext {
   context.bindingsFrozen = true;
   context.moduleObjectScopes = moduleObjectTable(context);
   context.registryScopes = replayRegistryEvents(context);
-  context.rejectedApiScopes = rejectedApiTable(context);
-  const writes = propertyWrites(context);
+  const flows = new ValueFlows(context);
+  context.valueFlows = flows;
+  context.rejectedApis = rejectedApiBindings(context, flows);
+  const writes = withAliasWrites(context, flows, propertyWrites(context));
   const bindingWrites = writes.filter((write) => !noteRegistryWrite(context, write));
   const withdrawn = new Map<BoundName, boolean>();
   validateConstantNames(context, withdrawn);
@@ -976,75 +983,294 @@ const namedApis = new Set(['TurboModuleRegistry', ...moduleImportCalls, ...compo
 
 /**
  * 위치 `index`의 브리지 API 이름이 모듈의 증거가 아닌 `require(…)`에서 꺼낸 값인지 본다(수집이 끝난 뒤에만 부른다). 그
- * 값은 테스트 대역일 수 있어 네이티브 모듈 조회로 읽지 않는다.
+ * 값은 테스트 대역일 수 있어 네이티브 모듈 조회로 읽지 않는다. 그 위치를 차지한 바인딩만 본다 — 다른 함수의 같은 이름은
+ * 상관없다.
  */
 function apiFromRejectedRequire(context: ScanContext, index: number): boolean {
   const name = context.tokens[index]!.text;
-  if (context.rejectedApiNames.has(name)) return true;
-  const resolution = resolveIn(context, context.rejectedApiScopes!, name, index);
-  return resolution.claimed && resolution.literal !== undefined;
+  return context.valueFlows!.keysAt(name, index).some((key) => context.rejectedApis!.has(bindingNode(name, key)));
+}
+
+/** 식이 가리키는 값의 경로다 — 첫 식별자나 `require(…)`에서 멤버를 따라간다. */
+interface ValuePath {
+  /** 첫 식별자(또는 `require`) 위치다. */
+  readonly base: number;
+  /** 경로의 속성 이름이다. 호출·import 변환을 거쳐 속성 경로로 적을 수 없으면 없다. */
+  readonly members?: readonly string[];
+  /** 식 전체가 이 경로 하나인지다. 아니면 다른 값일 수도 있다(`require('spec') && mock`). */
+  readonly proven: boolean;
+  /** 식의 값이 이 경로의 값일 수 있는지다(`C`, `C || {}`, `L = C`). */
+  readonly aliases: boolean;
 }
 
 /**
- * 모듈의 증거가 아닌 `require(…)`에서 온 브리지 API 이름의 표를 만든다. 다시 선언했거나 대입한 `require`, 초기값 전체가
- * 아닌 `require('spec') && mock`이 그런 출처다. 그런 모듈 객체를 한 번 거쳐 꺼낸 이름(`const { TurboModuleRegistry } = RN`)도
- * 넣는다.
+ * 위치 `start`에서 시작하는 식의 값 경로를 읽는다. 괄호, `await`, 정적 대괄호 접근(`RN['X']`), TS 단언과 non-null, Babel·TS의
+ * import 변환 호출을 지난다. 식별자나 `require(…)`로 시작하지 않으면 undefined다.
  */
-function rejectedApiTable(context: ScanContext): ScopedBindingTable {
-  const declarations = (names: Iterable<string>) => [...names].flatMap((name) => (context.bindingEvents.get(name) ?? [])
-    .flatMap((event) => (event.kind === 'declare' ? [event] : [])));
-  const rejectedAt = (requireAt: number): boolean =>
-    requireRedeclared(context, requireAt) || !readRequireInitializer(context.tokens, requireAt)!.proven;
-  const rejectedRequire = (origin: RegistryOrigin | undefined): boolean =>
-    origin?.requireAt !== undefined && rejectedAt(origin.requireAt);
-  for (const name of namedApis) {
-    for (const event of context.bindingEvents.get(name) ?? []) {
-      const requireAt = event.kind === 'invalidate' ? assignedRequire(context.tokens, event.index) : undefined;
-      if (requireAt !== undefined && rejectedAt(requireAt)) context.rejectedApiNames.add(name);
+function readValuePath(context: ScanContext, start: number): ValuePath | undefined {
+  const { tokens } = context;
+  const groups: { readonly close: number; readonly opaque: boolean }[] = [];
+  let base = start;
+  for (;; base++) {
+    const text = tokens[base]?.text;
+    if (text === '(') {
+      const close = findMatching(tokens, base, '(', ')');
+      if (close === undefined || tokens[close + 1]?.text === '=>') return undefined;
+      groups.push({ close, opaque: false });
+    } else if (interopHelpers.has(text ?? '') && tokens[base + 1]?.text === '(') {
+      const close = findMatching(tokens, base + 1, '(', ')');
+      if (close === undefined) return undefined;
+      groups.push({ close, opaque: interopHelpers.get(text!) === 'default' });
+      base++;
+    } else if (text !== 'await') {
+      break;
     }
   }
-  const apis = declarations(namedApis);
-  const sources = rejectedTable(
-    declarations(new Set(apis.flatMap(({ origin }) => (origin?.source === undefined ? [] : [origin.source.name])))),
-    ({ origin }) => rejectedRequire(origin));
-  return rejectedTable(apis, ({ origin }) => {
-    if (rejectedRequire(origin)) return true;
-    if (origin?.source === undefined) return false;
-    const source = resolveIn(context, sources, origin.source.name, origin.source.index);
-    return source.claimed && source.literal !== undefined;
-  });
+  if (tokens[base]?.kind !== 'identifier' || tokens[base + 1]?.text === '=>') return undefined;
+  const required = readRequireSpecifier(tokens, base) !== undefined;
+  let end = required ? base + 3 : base;
+  let members: string[] | undefined = [];
+  let proven = true;
+  for (;;) {
+    const next = tokens[end + 1]?.text;
+    const member = tokens[end + 2];
+    if ((next === '.' || next === '?.') && (member?.kind === 'identifier' || member?.kind === 'keyword')) {
+      members?.push(member.text);
+      end += 2;
+    } else if (next === '[' || (next === '?.' && member?.text === '[')) {
+      const open = next === '[' ? end + 1 : end + 2;
+      const close = findMatching(tokens, open, '[', ']');
+      if (close === undefined) break;
+      members?.push(elementName(context, open, close));
+      end = close;
+    } else if (next === '(' || (next === '?.' && member?.text === '(')) {
+      const close = findMatching(tokens, next === '(' ? end + 1 : end + 2, '(', ')');
+      if (close === undefined) break;
+      members = undefined;
+      proven = false;
+      end = close;
+    } else if (next === '!') {
+      end++;
+    } else {
+      const group = groups.pop();
+      if (group === undefined) break;
+      if (end + 1 !== group.close && !endsWithAssertion(tokens, end)) proven = false;
+      if (group.opaque) members = undefined;
+      end = group.close;
+    }
+  }
+  const whole = endsExpression(tokens, end) || endsWithAssertion(tokens, end);
+  return { base, proven: proven && whole, aliases: proven && (whole || ['||', '??', '='].includes(tokens[end + 1]?.text ?? '')),
+    ...(members === undefined ? {} : { members }) };
 }
 
-/** 이름 위치 `index`가 `NAME = require('spec')…`나 `({ NAME } = require('spec'))`의 대입 대상이면 그 `require`의 위치다. */
-function assignedRequire(tokens: readonly JsToken[], index: number): number | undefined {
-  let end = index;
-  if (tokens[index + 1]?.text !== '=' || readRequireInitializer(tokens, index + 2) === undefined) {
-    const open = enclosingOpen(tokens, index);
-    const close = open === undefined || tokens[open]!.text !== '{' ? undefined : findMatching(tokens, open, '{', '}');
-    if (close === undefined) return undefined;
-    end = close;
-  }
-  return tokens[end + 1]?.text === '=' && readRequireInitializer(tokens, end + 2) !== undefined ? end + 2 : undefined;
+/** 바인딩 하나에 들어온 값이다: 식의 시작 위치와, 구조 분해로 꺼냈으면 그 속성이다(정하지 못했으면 null). */
+interface ValueFlow {
+  readonly expression: number;
+  readonly property?: string | null;
+}
+
+/** 이 파일의 어떤 선언·매개변수도 차지하지 않은 이름(import·전역)의 바인딩 키다. */
+const OUTER_KEY = 'outer';
+/** 어느 바인딩인지 정하지 못한 자리의 키다. */
+const UNDECIDED_KEY = 'undecided';
+
+/** 이름과 바인딩 키를 합친 신원이다. */
+function bindingNode(name: string, key: string): string {
+  return `${name}|${key}`;
 }
 
 /**
- * 거부한 출처의 선언에만 문자열 값을 준 표다. 같은 가림 구간에 그런 선언이 하나라도 있으면 어느 값일 때 읽는지 몰라 구간
- * 전체를 거부한다. 재대입해도 네이티브 모듈이 되지 않으므로 재대입은 넣지 않는다.
+ * 바인딩마다 선언 초기값과 대입으로 들어온 값의 색인이다. 이름이 아니라 그 이름을 차지한 선언(가림 구간)이나 매개변수
+ * 목록을 단위로 해, 한 함수의 대입이 다른 함수의 같은 이름에 닿지 않는다. 실행 순서는 보지 않는다. 이름마다 처음 물을 때 만든다.
  */
-function rejectedTable(
-  declarations: readonly Extract<BindingEvent, { kind: 'declare' }>[],
-  rejected: (declaration: Extract<BindingEvent, { kind: 'declare' }>) => boolean,
-): ScopedBindingTable {
-  const keyOf = ({ name, shadow }: ScopedDeclarationInput) => `${name}:${shadow.from}:${shadow.to}`;
-  const ranges = new Set(declarations.filter(rejected).map(({ input }) => keyOf(input)));
-  const table = new ScopedBindingTable();
-  for (const { input } of declarations) {
-    table.declare(ranges.has(keyOf(input))
-      ? { name: input.name, shadow: input.shadow, bind: input.shadow, literal: 'rejected' }
-      : { name: input.name, shadow: input.shadow, bind: input.shadow });
+class ValueFlows {
+  readonly #context: ScanContext;
+  readonly #tables = new Map<string, ScopedBindingTable>();
+  readonly #flows = new Map<string, ReadonlyMap<string, readonly ValueFlow[]>>();
+  readonly #paths = new Map<number, ValuePath | undefined>();
+  readonly #patterns = new Map<number, ReadonlyMap<number, string | null>>();
+
+  constructor(context: ScanContext) {
+    this.#context = context;
   }
-  table.freeze();
-  return table;
+
+  /** 위치 `index`의 이름이 가리킬 수 있는 바인딩 키다. 함수 머리인지 정하지 못한 목록이 가렸으면 둘 이상이다. */
+  keysAt(name: string, index: number): string[] {
+    const { paramShadows } = this.#context;
+    const table = this.#table(name);
+    const keyFrom = (floor: number | undefined): string => {
+      const resolution = table.resolve(name, index, floor ?? -Infinity);
+      if (!resolution.claimed) return OUTER_KEY;
+      return resolution.parameter === true ? `parameter:${floor}` : resolution.literal ?? UNDECIDED_KEY;
+    };
+    return [...new Set([keyFrom(paramShadows.innermostFrom(name, index)), keyFrom(paramShadows.innermostCertainFrom(name, index))])];
+  }
+
+  /** 이름의 바인딩 키마다 들어온 값이다. */
+  of(name: string): ReadonlyMap<string, readonly ValueFlow[]> {
+    const known = this.#flows.get(name);
+    if (known !== undefined) return known;
+    const flows = new Map<string, ValueFlow[]>();
+    const add = (key: string, flow: ValueFlow): void => {
+      const list = flows.get(key);
+      if (list === undefined) flows.set(key, [flow]);
+      else list.push(flow);
+    };
+    for (const event of this.#context.bindingEvents.get(name) ?? []) {
+      if (event.kind === 'declare') {
+        if (event.flow !== undefined) add(shadowKey(event.input), event.flow);
+        continue;
+      }
+      const flow = this.#assigned(event.index);
+      if (flow !== undefined) for (const key of this.keysAt(name, event.index)) add(key, flow);
+    }
+    this.#flows.set(name, flows);
+    return flows;
+  }
+
+  /** 식의 값 경로다. */
+  path(expression: number): ValuePath | undefined {
+    if (!this.#paths.has(expression)) this.#paths.set(expression, readValuePath(this.#context, expression));
+    return this.#paths.get(expression);
+  }
+
+  /** 이름의 선언마다 가림 구간을 문자열 값으로 답하는 표다. */
+  #table(name: string): ScopedBindingTable {
+    const known = this.#tables.get(name);
+    if (known !== undefined) return known;
+    const table = new ScopedBindingTable();
+    for (const event of this.#context.bindingEvents.get(name) ?? []) {
+      if (event.kind !== 'declare') continue;
+      const { shadow } = event.input;
+      table.declare({ name, shadow, bind: shadow, literal: shadowKey(event.input) });
+    }
+    table.freeze();
+    this.#tables.set(name, table);
+    return table;
+  }
+
+  /** 대입 대상 위치 `index`에 들어온 값이다(`NAME = 식`, `(NAME) = 식`, `({ NAME } = 식)`). 증감 등이면 undefined다. */
+  #assigned(index: number): ValueFlow | undefined {
+    const { tokens } = this.#context;
+    let after = index + 1;
+    while ([')', '!'].includes(tokens[after]?.text ?? '')) after++;
+    if (valueAssignments.has(tokens[after]?.text ?? '')) return { expression: after + 1 };
+    let open = enclosingOpen(tokens, index);
+    for (let steps = 0; open !== undefined && steps < UNSHADOWED_WALK_LIMIT; steps++) {
+      const text = tokens[open]!.text;
+      const close = text === '(' ? undefined : findMatching(tokens, open, text, bracketPairs.get(text)!);
+      if (close === undefined) return undefined;
+      if (tokens[close + 1]?.text === '=') return { expression: close + 2, property: this.#properties(open, close).get(index) ?? null };
+      open = enclosingOpen(tokens, open);
+    }
+    return undefined;
+  }
+
+  /** 대입 패턴의 대상 위치마다 꺼낸 최상위 속성 이름이다(모르면 null). */
+  #properties(open: number, close: number): ReadonlyMap<number, string | null> {
+    let properties = this.#patterns.get(open);
+    if (properties === undefined) {
+      properties = new Map(patternBindingNames(this.#context.tokens, open, close).map(({ index, property }) => [index, property ?? null]));
+      this.#patterns.set(open, properties);
+    }
+    return properties;
+  }
+}
+
+/** 오른쪽 식의 값을 그대로 담는 대입 연산자다. */
+const valueAssignments = new Set(['=', '||=', '&&=', '??=']);
+
+/** 선언의 가림 구간을 바인딩 키로 바꾼다. */
+function shadowKey({ shadow }: ScopedDeclarationInput): string {
+  return `${shadow.from}:${shadow.to}`;
+}
+
+/**
+ * 모듈의 증거가 아닌 `require(…)`에서 온 값을 담은 바인딩이다. 다시 선언했거나 대입한 `require`, 초기값 전체가 아닌
+ * `require('spec') && mock`이 그런 출처다. 브리지 API 이름에서 값이 온 길을 거슬러 모으고, 그 출처에서 다시 앞으로 퍼뜨린다.
+ */
+function rejectedApiBindings(context: ScanContext, flows: ValueFlows): Set<string> {
+  const { tokens } = context;
+  const rejected = new Set<string>();
+  const dependents = new Map<string, string[]>();
+  const link = (from: string, to: string): void => {
+    const known = dependents.get(from);
+    if (known === undefined) dependents.set(from, [to]);
+    else known.push(to);
+  };
+  const names = new Set<string>(namedApis);
+  // 순회 중에 더한 이름도 이어서 본다.
+  for (const name of names) {
+    const byKey = flows.of(name);
+    for (const [key, values] of byKey) {
+      const node = bindingNode(name, key);
+      if (key !== UNDECIDED_KEY) link(node, bindingNode(name, UNDECIDED_KEY));
+      for (const { expression } of values) {
+        const path = flows.path(expression);
+        if (path === undefined) continue;
+        const source = tokens[path.base]!.text;
+        if (source === 'require') {
+          const called = readRequireSpecifier(tokens, path.base) !== undefined;
+          if (requireRedeclared(context, path.base) || (called && !path.proven)) rejected.add(node);
+          continue;
+        }
+        names.add(source);
+        for (const from of flows.keysAt(source, path.base)) link(bindingNode(source, from), node);
+      }
+    }
+    // 대상을 정하지 못한 대입은 그 이름의 어느 바인딩에도 닿을 수 있다.
+    if (byKey.has(UNDECIDED_KEY)) {
+      for (const event of context.bindingEvents.get(name) ?? []) {
+        if (event.kind === 'declare') link(bindingNode(name, UNDECIDED_KEY), bindingNode(name, shadowKey(event.input)));
+      }
+    }
+  }
+  // 순회 중에 더한 바인딩도 이어서 본다.
+  for (const node of rejected) for (const dependent of dependents.get(node) ?? []) rejected.add(dependent);
+  return rejected;
+}
+
+/** 쓰기 하나의 별칭을 거슬러 볼 바인딩·값 수 상한이다. 넘으면 어느 모듈의 쓰기인지 모르는 것으로 본다. */
+const ALIAS_WALK_LIMIT = 256;
+
+/**
+ * 별칭을 거친 쓰기를 원천의 쓰기로도 적는다. `const L = C; L.run = mock`은 `C.run = mock`과 같은 객체를 바꾼다. C가 import한
+ * 이름이면 문서 단계가 모듈로 해석한다. 같은 바인딩의 같은 쓰기는 한 번만 본다.
+ */
+function withAliasWrites(context: ScanContext, flows: ValueFlows, writes: readonly PropertyWrite[]): PropertyWrite[] {
+  const { tokens, overwritten } = context;
+  const result = [...writes];
+  const done = new Set<string>();
+  for (const write of writes) {
+    const visited = new Set<string>();
+    const pending = [write];
+    let steps = 0;
+    for (let item = pending.pop(); item !== undefined; item = pending.pop()) {
+      const name = tokens[item.base]!.text;
+      if (item !== write) result.push(item);
+      if (name === 'require') continue;
+      for (const key of flows.keysAt(name, item.base)) {
+        const node = JSON.stringify([bindingNode(name, key), item.path]);
+        if (visited.has(node) || (item === write && done.has(node))) continue;
+        visited.add(node);
+        if (item === write) done.add(node);
+        for (const { expression, property } of flows.of(name).get(key) ?? []) {
+          if (++steps > ALIAS_WALK_LIMIT) break;
+          const source = flows.path(expression);
+          if (source?.members === undefined || !source.aliases || property === null) continue;
+          const path = [...source.members, ...(property === undefined ? [] : [property]), ...item.path];
+          // `NativeModules.모듈.메서드`에 모듈 객체와 `default`를 더한 것보다 긴 경로는 메서드를 바꾸지 않는다.
+          if (path.length <= 4) pending.push({ base: source.base, path });
+        }
+      }
+      if (steps > ALIAS_WALK_LIMIT) {
+        addOverwritten(overwritten.methods, ANY_NAME, write.path.at(-1)!);
+        break;
+      }
+    }
+  }
+  return result;
 }
 
 /**
@@ -1175,14 +1401,19 @@ function moduleObjectPath(context: ScanContext, base: number, path: readonly str
 
 /** 모듈 값을 담은 이름이나 import한 이름을 거친 메서드 쓰기를 기록한다. */
 function noteBindingWrite(context: ScanContext, { base, path }: PropertyWrite): void {
-  if (path.length !== 1) return;
   const name = context.tokens[base]!.text;
   const resolution = resolveLocal(context, name, base);
+  const imported = !resolution.claimed || resolution.hidesOuter === true;
+  const specifier = context.namespaceImports.get(name);
+  if (path.length === 2 && imported && specifier !== undefined) {
+    context.overwritten.namespaceMethods.push({ specifier, exportedName: path[0]!, method: path[1]! });
+  }
+  if (path.length !== 1) return;
   if (resolution.claimed && resolution.value !== undefined) {
     if ('name' in resolution.value) addOverwritten(context.overwritten.methods, resolution.value.name, path[0]!);
     return;
   }
-  if ((!resolution.claimed || resolution.hidesOuter === true) && context.importsByLocalName.has(name)) {
+  if (imported && context.importsByLocalName.has(name)) {
     addOverwritten(context.overwritten.importMethods, name, path[0]!);
   }
 }
@@ -1241,6 +1472,7 @@ export function scanJsSource(source: string): JsFileScan {
     identifierEscapes: context.identifierEscapes,
     overwrittenMethods: context.overwritten.methods,
     overwrittenImportMethods: context.overwritten.importMethods,
+    overwrittenNamespaceMethods: context.overwritten.namespaceMethods,
   };
 }
 
@@ -2017,6 +2249,7 @@ function collectDeclaration(
       }
       // `const X = require('spec')…`의 specifier다 — 이 선언의 레지스트리·모듈 객체 출처로도 싣는다.
       let origin: RegistryOrigin | undefined;
+      const flow = declarator && tokens[cursor]?.text === '=' ? { expression: cursor + 1 } : undefined;
       if (declarator && tokens[cursor]?.text === '=') {
         const required = readRequireInitializer(tokens, cursor + 1);
         if (required !== undefined) {
@@ -2029,15 +2262,9 @@ function collectDeclaration(
         }
         const interop = recordInteropRequire(context, token.text, cursor + 1);
         if (interop !== undefined) origin = { ...origin, ...interop };
-        // `const TurboModuleRegistry = RN.TurboModuleRegistry`는 구조 분해와 같다.
-        const object = tokens[cursor + 1];
-        if (origin === undefined && namedApis.has(token.text) && object?.kind === 'identifier' &&
-          ['.', '?.'].includes(tokens[cursor + 2]?.text ?? '')) {
-          origin = { source: { name: object.text, index: cursor + 1 } };
-        }
         const bound = readModuleExpression(context, cursor + 1);
         if (bound !== undefined && endsExpression(tokens, bound.endIndex)) {
-          declareName(context, token.text, scope, { value: bound.value, initializerStart: cursor + 1 }, origin);
+          declareName(context, token.text, scope, { value: bound.value, initializerStart: cursor + 1 }, origin, flow);
           if (exported) context.namedExports.set(token.text, bound.value);
           // 초기값 식 내부의 괄호는 depth에 반영되지 않았으니 마지막 토큰까지
           // 건너뛴다 — `)`를 다시 처리하면 depth가 음수로 내려간다.
@@ -2046,12 +2273,12 @@ function collectDeclaration(
         }
         const literal = readLiteralExpression(context, cursor + 1);
         if (literal !== undefined && endsExpression(tokens, literal.endIndex)) {
-          declareName(context, token.text, scope, { literal: literal.value }, origin);
+          declareName(context, token.text, scope, { literal: literal.value }, origin, flow);
           index = literal.endIndex + 1;
           continue;
         }
       }
-      if (declarator && !isAmbientRequire(tokens, start, token)) declareName(context, token.text, scope, {}, origin);
+      if (declarator && !isAmbientRequire(tokens, start, token)) declareName(context, token.text, scope, {}, origin, flow);
       // 타입 주석은 이름 자리가 아니다 — 그 안의 `{`·`,`를 패턴·선언자로 읽지 않게 주석 뒤로 건너뛴다.
       index = declarator && cursor > index + 1 ? cursor : index + 1;
       continue;
@@ -2096,6 +2323,7 @@ function declareName(
   scope: DeclarationScope,
   extra: { readonly value?: BoundName; readonly literal?: string; readonly initializerStart?: number } = {},
   origin?: RegistryOrigin,
+  flow?: ValueFlow,
 ): void {
   const { shadow, bind, uncertainExtent, undecidedAt, varAt } = scope;
   const redeclared = varAt !== undefined && redeclaresParameter(context, name, varAt, shadow);
@@ -2113,7 +2341,7 @@ function declareName(
     kind: 'declare',
     input: moduleObject === undefined ? input : { ...input, literal: moduleObject },
     ...(moduleObject === undefined || origin?.requireAt === undefined ? {} : { requireAt: origin.requireAt }),
-    ...(origin === undefined ? {} : { origin }),
+    ...(flow === undefined ? {} : { flow }),
   });
   // 레지스트리 출처 표에는 범위와 출처만 넣는다 — 수집 중에는 그때까지 본 import로 출처를 정한다(replayRegistryEvents).
   if (context.registryCandidates.has(name)) {
@@ -2508,11 +2736,10 @@ function recordInteropRequire(
   const shape = interopHelpers.get(tokens[start]?.text ?? '');
   const specifier = readRequireSpecifier(tokens, start + 2);
   if (shape === undefined || tokens[start]!.kind !== 'identifier' || tokens[start + 1]?.text !== '(' ||
-    specifier === undefined || tokens[start + 6]?.text !== ')' || !endsExpression(tokens, start + 6)) {
+    specifier === undefined || tokens[start + 6]?.text !== ')' || !endsExpression(tokens, start + 6) ||
+    isShadowed(context, 'require', start + 2)) {
     return undefined;
   }
-  // 매개변수가 가린 require의 결과는 모듈 객체가 아니지만, 거기서 꺼낸 API를 거부하도록 위치는 남긴다.
-  if (isShadowed(context, 'require', start + 2)) return { requireAt: start + 2 };
   (shape === 'namespace' ? context.requireModules : context.interopDefaultModules).set(name, specifier);
   return { ...(shape === 'namespace' ? { module: specifier } : { interopDefault: specifier }), requireAt: start + 2 };
 }
@@ -2637,7 +2864,7 @@ function collectPattern(context: ScanContext, open: number, scope: DeclarationSc
   // 판정에 쓰고, `const { … } = SOURCE;`처럼 식별자 하나가 원천이면 그 식별자를 남긴다(모듈 객체 판정용).
   const required = sourceIndex === undefined ? undefined : readRequireInitializer(tokens, sourceIndex);
   const traced = source?.kind === 'identifier' && endsExpression(tokens, sourceIndex!) ? sourceIndex : undefined;
-  recordDestructuredLocals(context, open, close, scope, required, traced);
+  recordDestructuredLocals(context, open, close, scope, required, traced, sourceIndex);
   return after;
 }
 
@@ -2972,6 +3199,7 @@ function recordDestructuredLocals(
   scope: DeclarationScope,
   required: RequireInitializer | undefined,
   sourceIndex?: number,
+  expression?: number,
 ): void {
   const { tokens } = context;
   for (const { index, property } of patternBindingNames(tokens, open, close)) {
@@ -2984,7 +3212,7 @@ function recordDestructuredLocals(
       // `= require('spec').NAME`에서 꺼낸 이름은 모듈의 속성이 아니라 그 속성의 속성이다.
       ...(required === undefined ? {} : requireOrigin({ ...required, proven: required.proven && required.member === undefined })),
       ...(sourceIndex === undefined ? {} : { source: { name: tokens[sourceIndex]!.text, index: sourceIndex } }),
-    });
+    }, expression === undefined ? undefined : { expression, property: property ?? null });
     if (property !== undefined && required !== undefined) recordRequireSpecifier(context, localName, required);
   }
 }

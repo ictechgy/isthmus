@@ -4,6 +4,7 @@ import { parseMessageBridgeDocument } from '../exchange/messages.ts';
 import { parseBridgeFactsDocument } from '../exchange/parse.ts';
 import { FactBudgetError } from '../extract/fact-budget.ts';
 import { createJsFactsDocument } from '../extract/js-document.ts';
+import type { SkippedJsSources } from '../extract/js-document.ts';
 import { createJsEventFactsDocument } from '../extract/js-events.ts';
 import { encodeSortedJson } from '../report/sorted-json.ts';
 import { BoundedTextReadError } from './bounded-text-file.ts';
@@ -436,31 +437,37 @@ test('문서 상한을 넘는 결과는 정렬·직렬화하기 전에 멈춘다
   assert.throws(() => buildEvents({ facts: 200, characters: 2_000 }), FactBudgetError);
 });
 
-test('들여쓰기와 머리를 더해야 상한을 넘는 결과도 모으는 중에 멈추고, 상한과 같은 문서는 받는다', () => {
-  const build = (calls: number, characters: number, channel = 'M'.repeat(2048)) => createJsFactsDocument(
-    [{ path: 'app.ts', text: `const C = NativeModules['${channel}'];${' C.run();'.repeat(calls)}` }],
-    '1', '2026-01-01T00:00:00Z', '/proj', undefined, { facts: Infinity, characters });
+test('문서 상한은 target 값과 한계 문장까지 더한 직렬화 길이와 정확히 같다', () => {
+  const build = (calls: number, characters: number, channel = 'M'.repeat(2048), rest = '', skipped?: SkippedJsSources) => createJsFactsDocument(
+    [{ path: 'app.ts', text: `const C = NativeModules['${channel}'];${' C.run();'.repeat(calls)}${rest}` }],
+    '1', '2026-01-01T00:00:00Z', '/proj', skipped, { facts: Infinity, characters });
   const limit = 16 * 1024 * 1024;
   const document = build(7_600, Infinity);
   assert.ok(encodeSortedJson(document, true).length < limit);
   assert.ok(encodeSortedJson(document).length > limit);
   assert.throws(() => build(7_600, limit), FactBudgetError);
-  for (const calls of [0, 1, 2, 30]) {
-    const small = build(calls, Infinity, '모듈"A');
-    assert.deepEqual(small.limitations, []);
-    assert.deepEqual(build(calls, encodeSortedJson(small).length, '모듈"A'), small);
-    // 수집 중에는 `target`을 null로 재므로 그만큼만 짧다.
-    const counted = encodeSortedJson({ ...small, target: null }).length;
-    assert.throws(() => build(calls, counted - 1, '모듈"A'), FactBudgetError);
+  /** 상한이 결과 길이와 같으면 같은 문서를 내고, 한 글자라도 모자라면 문서를 내지 않는다. */
+  const exact = <T extends { limitations: readonly string[] }>(create: (characters: number) => T, limitations: number) => {
+    const full = create(Infinity);
+    assert.equal(full.limitations.length, limitations);
+    const { length } = encodeSortedJson(full);
+    assert.deepEqual(create(length), full);
+    assert.throws(() => create(length - 1), FactBudgetError);
+  };
+  const skipped = { directories: 1, links: 1 };
+  for (const channel of ['M'.repeat(2048), '모듈"A']) {
+    for (const calls of [0, 1, 2, 30]) {
+      exact((characters) => build(calls, characters, channel), 0);
+      exact((characters) => build(calls, characters, channel, ' use(C);'), 1);
+      exact((characters) => build(calls, characters, channel, ' use(C);', skipped), 2);
+    }
   }
-  const listens = (characters: number) => createJsEventFactsDocument(
-    [{ path: 'app.ts', text: `import { DeviceEventEmitter as E } from 'react-native';${" E.addListener('Sync', f);".repeat(50)}` }],
-    '1', '2026-01-01T00:00:00Z', '/proj', undefined, { facts: Infinity, characters });
-  const events = listens(Infinity);
-  assert.deepEqual(listens(encodeSortedJson(events).length), events);
-  const withoutText = encodeSortedJson({ ...events, target: null, limitations: [] }).length;
-  assert.deepEqual(listens(withoutText), events);
-  assert.throws(() => listens(withoutText - 1), FactBudgetError);
+  exact((characters) => createJsFactsDocument([], '1', '2026-01-01T00:00:00Z', '/proj', skipped, { facts: Infinity, characters }), 2);
+  for (const [count, extra, limitations] of [[0, '', 1], [1, '', 1], [50, ' E.addListener(name, f);', 2]] as const) {
+    exact((characters) => createJsEventFactsDocument(
+      [{ path: 'app.ts', text: `import { DeviceEventEmitter as E } from 'react-native';${" E.addListener('Sync', f);".repeat(count)}${extra}` }],
+      '1', '2026-01-01T00:00:00Z', '/proj', undefined, { facts: Infinity, characters }), limitations);
+  }
 });
 
 test('루트 바로 아래의 산출물과 종속성만 건너뛰면 한계를 내지 않고, 직접 넘긴 디렉터리는 읽는다', async () => {

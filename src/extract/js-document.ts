@@ -48,7 +48,7 @@ export function skippedSourceLimitations({ directories, links }: SkippedJsSource
  *
  * 사실이 하나도 없으면 계약상 target은 null이다 — 관찰했으나 없음과 관찰
  * 자체가 불가를 구분해 빈 사실이 "청정"으로 읽히지 않게 한다.
- * `limits`를 넘으면 사실을 모으는 도중에 FactBudgetError를 던진다.
+ * 완성된 문서가 `limits`를 넘으면 정렬하기 전에 FactBudgetError를 던진다.
  */
 export function createJsFactsDocument(
   files: readonly JsSourceFile[],
@@ -110,6 +110,10 @@ export function createJsFactsDocument(
         unattributedPackageCalls += importCalls.get(entry.localName) ?? 0;
       }
     }
+    for (const entry of scan.overwrittenNamespaceMethods) {
+      const bound = resolveImport(scans, file.path, entry)?.bound;
+      if (bound !== undefined && 'name' in bound) escapedModuleReferences++;
+    }
     untracedBindings += untracedImports.size + scan.counts.untracedBindings;
     escapedModuleReferences += scan.counts.escapedModuleReferences;
     // 이름별 이탈은 그 이름이 이 파일·다른 파일의 모듈 바인딩으로 해석될 때만 모듈 참조다.
@@ -146,7 +150,6 @@ export function createJsFactsDocument(
     }
   }
 
-  const sorted = facts.sorted();
   const limitations = buildLimitations(files.length, scans, {
     unattributedRelativeCalls,
     unattributedPackageCalls,
@@ -154,6 +157,7 @@ export function createJsFactsDocument(
     untracedBindings,
   });
   limitations.push(...skippedSourceLimitations(skipped));
+  const sorted = facts.finish(limitations);
 
   return {
     ...document,
@@ -232,6 +236,10 @@ class OverwriteIndex {
         if (methods !== undefined && bound !== undefined && 'name' in bound) add(bound.name, methods);
       }
     }
+    for (const entry of scan.overwrittenNamespaceMethods) {
+      const bound = resolveImport(this.#scans, path, entry)?.bound;
+      if (bound !== undefined && 'name' in bound) add(bound.name, new Set([entry.method]));
+    }
     this.#tables.set(path, table);
     return table;
   }
@@ -247,7 +255,7 @@ class OverwriteIndex {
 function resolveImport(
   scans: ReadonlyMap<string, JsFileScan>,
   fromPath: string,
-  entry: ScannedImport,
+  entry: Pick<ScannedImport, 'specifier' | 'exportedName'>,
 ): { readonly bound: BoundName; readonly files: readonly string[] } | undefined {
   const files: string[] = [];
   let specifier = entry.specifier;
@@ -348,7 +356,7 @@ class FactCollector {
   readonly #budget: FactBudget;
 
   constructor(header: object, limits?: FactLimits) {
-    this.#budget = new FactBudget(header, limits);
+    this.#budget = new FactBudget(header, 'react-native', limits);
   }
 
   /** 사실 하나를 더한다. */
@@ -368,12 +376,13 @@ class FactCollector {
   }
 
   /**
-   * 모은 사실을 결정적으로 정렬한다.
+   * 한계 문장까지 더한 문서 길이를 판정하고, 모은 사실을 결정적으로 정렬한다.
    *
    * 경로·채널은 UTF-16 코드 단위로 비교한다 — 로캘 정렬은 실행 환경마다 대소문자·
    * 비ASCII 경로 순서가 달라 같은 소스에서 다른 문서를 낸다.
    */
-  sorted(): BridgeFact[] {
+  finish(limitations: readonly string[]): BridgeFact[] {
+    this.#budget.finish(limitations);
     return [...this.#facts.values()].sort((left, right) => {
       const leftLocation = left.location!;
       const rightLocation = right.location!;

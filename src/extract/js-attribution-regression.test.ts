@@ -170,9 +170,28 @@ test('같은 export의 별칭 하나로 바꾼 메서드는 다른 별칭의 호
     'export한 파일이 되돌아온 import로 변경': { 'a.ts': `${declared} import { C as D } from './index'; D.run = mock;`,
       'index.ts': `export { C } from './a';`, 'b.ts': `import { C } from './index'; C.run(); C.stop();` },
   };
+  const aliased = {
+    '초기값': 'const L = C; L.run = mock;', '대입': 'let L; L = C; L.run = mock;', '두 단계': 'const K = C; const L = K; L.run = mock;',
+    '연쇄 대입': 'let K; const L = K = C; L.run = mock;', '괄호와 단언': 'const L = (C as any); L.run = mock;', '대체값': 'const L = C ?? {}; L.run = mock;',
+    '계산 이름': `const L = C; L['run'] = mock;`, '다른 함수': 'let L; function init() { L = C; } function patch() { L.run = mock; }',
+    '레지스트리 별칭': 'const NM = NativeModules; NM.C.run = mock;', '구조 분해 대입': 'let L; ({ C: L } = NativeModules); L.run = mock;',
+    '늦은 대입': 'let L; L = NativeModules.C; L.run = mock;', '순환': 'let K; let L = K; K = L; L = C; K.run = mock;',
+  };
+  for (const [name, write] of Object.entries(aliased)) {
+    cases[`로컬 별칭(${name})`] = { 'a.ts': declared, 'b.ts': `import { C } from './a'; ${write} C.run(); C.stop();` };
+    cases[`배럴의 로컬 별칭(${name})`] = { 'a.ts': declared, 'index.ts': `export { C } from './a'; import { C } from './a'; ${write}`,
+      'b.ts': `import { C } from './index'; C.run(); C.stop();` };
+  }
+  cases['네임스페이스 import로 변경'] = { 'a.ts': declared, 'b.ts': `import { C } from './a'; import * as NS from './a'; NS.C.run = mock; C.run(); C.stop();` };
+  cases['네임스페이스에서 꺼낸 별칭'] = { 'a.ts': declared,
+    'b.ts': `import { C } from './a'; import * as NS from './a'; const { C: L } = NS; L.run = mock; C.run(); C.stop();` };
   for (const [name, files] of Object.entries(cases)) {
     assert.deepEqual(retained(files, 'C', ['run', 'stop']), ['s:C.stop'], name);
     assert.ok(gaps(files).includes('js-binding-scope'), name);
+  }
+  // 다른 함수의 같은 이름 별칭이나 별칭이 아닌 값에 쓴 것은 닿지 않는다.
+  for (const write of ['function f() { const L = C; } function g(L) { L.run = mock; }', 'const L = make(C); L.run = mock;', 'const L = C.stop; L.run = mock;']) {
+    assert.deepEqual(retained({ 'a.ts': declared, 'b.ts': `import { C } from './a'; ${write} C.run();` }, 'C', ['run', 'stop']), ['s:C.run'], write);
   }
   // 사슬 밖의 파일(테스트 대역 등)이 바꾼 것은 다른 파일의 호출을 지우지 않는다.
   assert.deepEqual(retained({ 'a.ts': declared, 'app.ts': `import { C } from './a'; C.run();`,
@@ -210,6 +229,13 @@ test('모듈의 증거가 아닌 require에서 꺼낸 브리지 API로 네이티
     `const { requireOptionalNativeModule } = require('expo'); const M = requireOptionalNativeModule('A'); M?.run();`,
     `let requireNativeModule; requireNativeModule = require('expo').requireNativeModule; requireNativeModule('A').run();`,
     `let requireNativeModule; ({ requireNativeModule } = require('expo')); requireNativeModule('A').run();`,
+    `const RN = require('react-native'); const TurboModuleRegistry = RN['TurboModuleRegistry']; TurboModuleRegistry.get('A').run();`,
+    `const { TurboModuleRegistry } = (require('react-native')); TurboModuleRegistry.get('A').run();`,
+    `const { TurboModuleRegistry } = ((require('react-native') as any)); TurboModuleRegistry.get('A').run();`,
+    `const TurboModuleRegistry = (require('react-native'))['TurboModuleRegistry']; TurboModuleRegistry.get('A').run();`,
+    `const RN = (require('react-native')); const Same = RN; const { TurboModuleRegistry } = Same!; TurboModuleRegistry.get('A').run();`,
+    `const RN = _interopRequireWildcard(require('react-native')); const { TurboModuleRegistry } = RN; TurboModuleRegistry.get('A').run();`,
+    `let Core; Core = require('expo'); const requireNativeModule = Core.requireNativeModule; requireNativeModule('A').run();`,
   ];
   for (const use of uses) {
     assert.deepEqual(staticFacts(use), attributed, use);
@@ -236,8 +262,18 @@ test('모듈의 증거가 아닌 require에서 꺼낸 브리지 API로 네이티
     'b.ts': `import { M } from './a'; M.run();`,
   };
   assert.deepEqual(staticFacts(exported), []);
-  // 한 함수의 가려진 require는 다른 함수의 같은 이름에 닿지 않는다.
-  assert.deepEqual(staticFacts(`function f(require) { ${uses[0]} } function g() { ${uses[0]} }`), attributed);
+  // 한 함수의 가려진 require는 다른 함수의 같은 이름에 닿지 않는다. 대입으로 받았어도 그 바인딩만 거부한다.
+  for (const use of uses) {
+    for (const source of [`function f(require) { ${use} } function g() { ${use} }`, `function g() { ${use} } function f(require) { ${use} }`]) {
+      assert.deepEqual(staticFacts(source), attributed, source);
+      assert.deepEqual(retained(source, 'A', ['run']), ['s:A.run'], source);
+      assert.ok(gaps(source).includes('unattributed-js-native-modules'), source);
+    }
+  }
+  const parameter = `function f(require, requireNativeModule) { requireNativeModule = require('expo').requireNativeModule; requireNativeModule('B').go(); }`;
+  assert.deepEqual(staticFacts(`${parameter} function g() { ${uses[5]} }`), attributed);
+  // 선언 없는 이름의 대입은 그 이름을 선언하지 않은 모든 자리에 닿는다.
+  assert.deepEqual(staticFacts(`function f(require) { requireNativeModule = require('expo').requireNativeModule; } requireNativeModule('A').run();`), []);
 });
 
 test('인라인 타입 import는 별칭까지 건너뛰고 앞뒤 값 import를 지킨다', () => {
@@ -278,6 +314,12 @@ test('모든 ECMAScript 줄 끝이 줄 주석과 위치를 나눈다', () => {
   assert.deepEqual(staticFacts('\ufeffNativeModules\u00a0.A.run();'), attributed);
   assert.deepEqual(staticFacts("NativeModules['Cam\\\r\nera'].open();"), ['module-import Camera', 'method-invoke Camera.open']);
   assert.deepEqual(staticFacts('const s = `${x // } `\u2028}`; NativeModules.A.run();'), attributed);
+});
+
+test('별칭이 아주 많은 바인딩의 쓰기는 어느 모듈인지 정하지 않고 그 메서드를 귀속하지 않는다', () => {
+  const count = 5_000;
+  const lines = Array.from({ length: count }, (_, index) => `L = a${index}; L.m${index} = mock;`).join('\n');
+  assert.deepEqual(staticFacts(`const C = NativeModules.C; let L = C;\n${lines}\nC.m1(); C.stop();`), ['module-import C', 'method-invoke C.stop']);
 });
 
 test('미해석 import의 호출 수는 import 수와 호출 수의 곱으로 늘지 않는다', () => {
