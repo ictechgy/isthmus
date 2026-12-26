@@ -3,7 +3,8 @@ import test from 'node:test';
 
 import { parseBridgeFactsDocument, type BridgeFactsDocument } from '../exchange/parse.ts';
 import { createCheckReport } from '../report/check-report.ts';
-import { createHttpSurfaceDiff } from '../report/http-diff.ts';
+import { parseWorkspaceManifest } from '../exchange/trace-context.ts';
+import { createHttpSurfaceDiff, createHttpWorkspaceDiff } from '../report/http-diff.ts';
 import { joinBridgeDocuments } from './join.ts';
 import type { RouteSideOutcome } from './route-index.ts';
 import type { RouteScope } from './route-join.ts';
@@ -219,6 +220,59 @@ test('테스트 소스 decl은 OpenAPI 드리프트를 가리지 않고 http dif
   const report = surfaceDiff(server([decl('GET', '/a'), decl('GET', '/old', tested)], sources),
     server([decl('GET', '/a'), decl('GET', '/new', tested)], sources), client(call('GET', '/a')));
   assert.deepEqual(report.findings.filter(({ category }) => category === 'surface'), []);
+});
+
+test('http diff는 두 조인 모두에서 테스트 소스 decl을 뺀다(surface·workspace)', () => {
+  const tests = { sourceSets: { tests: 'included' } };
+  const declared = (...facts: unknown[]) => server([decl('GET', '/health'), ...facts], tests);
+  const x = (testSource: boolean) => decl('GET', '/x', testSource ? { testSource: true } : {});
+  const calls = client(call('GET', '/x', { authority: 'api.example.com' }));
+  const workspace = parseWorkspaceManifest({ format: 'isthmus-workspace', version: 1,
+    members: [{ name: 'api', project: '/work/example', revision: 'r1', documents: ['server.json'] },
+      { name: 'app', project: '/work/example', revision: 'r1', documents: ['client.json'] }],
+    links: [{ name: 'app-api', client: 'app', server: 'api', match: { hosts: ['api.example.com'] } }] });
+  const snapshot = (side: BridgeFactsDocument) => ({ workspace, documents: new Map([['server.json', side], ['client.json', calls]]) });
+  const cases: ReadonlyArray<[string, BridgeFactsDocument, BridgeFactsDocument, [number, number, number]]> = [
+    ['운영 → 테스트', declared(x(false)), declared(x(true)), [1, 1, 0]],
+    ['테스트 삭제', declared(x(true)), declared(), [0, 0, 0]],
+    ['테스트 → 운영', declared(x(true)), declared(x(false)), [0, 0, 1]],
+    ['운영 옆 테스트 삭제', declared(x(false), x(true)), declared(x(false)), [0, 0, 0]],
+  ];
+  for (const [name, before, after, expected] of cases) {
+    for (const { summary } of [surfaceDiff(before, after, calls), createHttpWorkspaceDiff(snapshot(before), snapshot(after))]) {
+      assert.deepEqual([summary.provenBrokenCalls, summary.routesRemoved, summary.routesAdded], expected, name);
+    }
+  }
+});
+
+test('suffix 결합도 이긴 decl보다 구체적인 정규식 decl을 대상에 남긴다', () => {
+  const base = client(call('GET', '/orders/{}', { pathAnchor: 'base' }));
+  const fallback = [decl('GET', '/orders/{}', regex(1)), decl('GET', '/orders/{**}')];
+  for (const declared of [fallback, [...fallback].reverse()]) {
+    assert.equal(outcome(server(declared), base), 'matched:suffix:/orders/{**},/orders/{}');
+    assert.deepEqual(codes(server(declared), base).filter((code) => code.includes('route-decl-without-call')), []);
+  }
+  // base가 달라 같은 순위인 정규식 decl은 정규식이 없을 때와 같이 모호하다.
+  const versions = server([decl('GET', '/v1/orders/{}', regex(2)), decl('GET', '/v2/orders/{}')]);
+  assert.equal(outcome(versions, base), 'ambiguous:false:/v1/orders/{},/v2/orders/{}');
+  // 덜 구체적인 정규식 decl은 끼어들지 않는다.
+  assert.equal(outcome(server([decl('GET', '/orders/me'), decl('GET', '/orders/{}', regex(1))]),
+    client(call('GET', '/orders/me', { pathAnchor: 'base' }))), 'matched:suffix:/orders/me');
+});
+
+test('끝 슬래시 변형으로 두 번 찾은 suffix 선언은 상한 자리를 하나만 쓴다', () => {
+  const outcomeOf = (count: number) => {
+    const facts = Array.from({ length: count }, () => decl('GET', '/api/orders//', { narrowed: true, trailingSlash: 'optional' }));
+    return scopeOf(server(facts), client(call('GET', '/orders/', { pathAnchor: 'base' }))).calls[0]!.decl!;
+  };
+  for (const count of [33, 64]) {
+    const result = outcomeOf(count);
+    assert.ok(result.status === 'matched', String(count));
+    assert.equal(result.targets.length, count);
+  }
+  const capped = outcomeOf(65);
+  assert.ok(capped.status === 'ambiguous' && capped.capped);
+  assert.equal(capped.targets.length, 64);
 });
 
 test('한 위치에 선언이 아주 많아도 스택을 넘기지 않는다', () => {

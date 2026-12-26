@@ -143,10 +143,10 @@ export function finding(code: HttpDiffCode, fields: Omit<HttpDiffFinding, 'code'
 
 /* ───────────── surface ───────────── */
 
-/** 한 측의 선언 사실 목록이다. 테스트 소스 decl은 운영 표면이 아니므로 뺀다(호출 결합은 조인 결과를 그대로 쓴다). */
+/** 한 측의 선언 사실 목록이다. 테스트 소스 decl은 조인 전에 빠져 있어(http-diff.ts) 표면과 호출 결합이 같은 선언을 본다. */
 function sideFacts(scope: RouteScope | undefined, side: HttpDiffSide): readonly RouteDeclarationFact[] {
   if (scope === undefined) return [];
-  return (side === 'decl' ? scope.decls : scope.contracts).filter(({ testSource }) => !testSource);
+  return side === 'decl' ? scope.decls : scope.contracts;
 }
 
 /** 선언 하나의 route 키다. */
