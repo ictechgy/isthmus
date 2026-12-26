@@ -8,13 +8,16 @@ import {
   createRelationResolver,
   isBridgeJoinDeferred,
   joinBridgeDocuments,
+  type BridgeEndpoint,
   type BridgeJoinResult,
   type JoinLimitation,
   type RelationResolver,
 } from '../join/join.ts';
 import {
+  createRouteJoinBudgets,
   isClientDocument,
   isDeclarationDocument,
+  routeEndpoint,
   type RouteDeclarationFact,
   type RouteLinkRule,
   type RouteScope,
@@ -301,8 +304,11 @@ export interface WorkspaceLinkJoin {
    * 서비스를 정하지 못해 뺀 선언을 서비스마다 따로 같은 호출과 조인한다. 빠진 선언이 없으면 없다. 뺀 선언이 호출을 받을
    * 수 있었는지 호출마다 판정할 때 쓴다. 한 번에 조인하면 한 서비스의 정확한 경로가 다른 서비스의 끝 슬래시·대소문자
    * 후보를 가린다. 다른 서비스로 확정된 선언은 여기에도 들지 않는다.
+   *
+   * `needs`가 고른 호출만 조인하고, 결과를 서비스마다 하나씩 내어 호출자가 접어 쓰고 버리게 한다. 모든 서비스의 조인이
+   * 작업 예산 하나를 나눠 쓰므로 서비스 수가 비교 상한을 곱하지 않는다.
    */
-  readonly joinExcluded?: () => BridgeJoinResult[];
+  readonly joinExcluded?: (needs: (call: BridgeEndpoint) => boolean) => Iterable<BridgeJoinResult>;
 }
 
 /**
@@ -334,10 +340,41 @@ export function joinWorkspaceLink(link: TraceLink, servers: readonly BridgeFacts
     joined: joinTrace(documents, rule),
     ...(scope.issue === undefined ? {} : { serviceIssue: scope.issue }),
     ...(excluded === undefined ? {} : {
-      joinExcluded: () => excluded.map((service) => joinTrace(documents, { ...rule,
-        includesDeclaration: (document, fact) => joins(fact) && (fact.service ?? document.service) === service })),
+      joinExcluded: (needs) => joinExcludedServices(link.name, excluded, [...serverSet].map((document) => ({
+        ...document, facts: document.facts.filter((fact) => isRouteDeclaration(fact) && joins(fact)),
+      })), clients.map((document) => ({
+        ...document, facts: document.facts.filter((fact) => fact.kind === 'route-call' && rule.attributes(document, fact) &&
+          needs(routeEndpoint(document.platform, fact))),
+      }))),
     }),
   };
+}
+
+/** 뺀 서비스마다 그 서비스의 선언만 `clients`의 호출과 조인한 결과를 하나씩 낸다. 호출이 없으면 아무것도 조인하지 않는다. */
+function* joinExcludedServices(scope: string, services: readonly (string | undefined)[], servers: readonly BridgeFactsDocument[],
+  clients: readonly BridgeFactsDocument[]): Generator<BridgeJoinResult> {
+  const callers = new Set(clients.filter(({ facts }) => facts.length > 0));
+  if (callers.size === 0) return;
+  // 서비스마다 모든 선언을 다시 훑지 않도록 문서마다 한 번 나눈다.
+  const declared = servers.map((document) => ({ document, byService: Map.groupBy(document.facts, (fact) => fact.service ?? document.service) }));
+  const budgets = createRouteJoinBudgets();
+  for (const service of services) {
+    // 이 서비스의 선언이 없는 문서도 한계는 적용되므로 남긴다.
+    const declarations = new Set(declared.map(({ document, byService }): BridgeFactsDocument => ({ ...document, facts: byService.get(service) ?? [] })));
+    yield joinTrace([...declarations, ...callers], {
+      scope,
+      budgets,
+      isServerDocument: (document) => declarations.has(document),
+      isClientDocument: (document) => callers.has(document),
+      attributes: () => true,
+      includesDeclaration: () => true,
+    });
+  }
+}
+
+/** 선언 측 route 사실인지다. */
+function isRouteDeclaration({ kind }: BridgeFact): boolean {
+  return kind === 'route-decl' || kind === 'route-contract';
 }
 
 /**
@@ -359,8 +396,7 @@ function linkServiceScope(link: TraceLink, servers: readonly BridgeFactsDocument
   let unnamed = 0;
   for (const document of servers) {
     for (const fact of document.facts) {
-      if (fact.kind !== 'route-decl' && fact.kind !== 'route-contract') continue;
-      if (!joins(fact)) continue;
+      if (!isRouteDeclaration(fact) || !joins(fact)) continue;
       const service = fact.service ?? document.service;
       if (service === undefined) unnamed += 1;
       else named.add(service);

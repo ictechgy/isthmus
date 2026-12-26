@@ -324,12 +324,17 @@ function joinWorkspacePair(link: TraceLink, before: HttpWorkspaceSnapshot, after
   }
   const beforeJoin = joinWorkspaceLink(link, base.servers.map(asDeclarationDocument), base.contracts, clients, true);
   const afterJoin = joinWorkspaceLink(link, head.servers.map(asDeclarationDocument), head.contracts, clients, true);
+  const { joinExcluded } = afterJoin;
   joined.pairs.push({
     scope: link.name,
     ...optional('before', beforeJoin.joined.routes?.scopes[0]),
     ...optional('after', afterJoin.joined.routes?.scopes[0]),
     contractAuthoritative: link.contract?.authoritative === true,
-    ...optional('afterExcluded', afterJoin.joinExcluded?.().flatMap(({ routes }) => routes?.scopes[0] ?? [])),
+    ...(joinExcluded === undefined ? {} : {
+      afterExcluded: function* (needs) {
+        for (const { routes } of joinExcluded(needs)) yield* routes?.scopes ?? [];
+      },
+    }),
     serviceIssues: { ...optional('before', beforeJoin.serviceIssue), ...optional('after', afterJoin.serviceIssue) },
   });
   joined.before.push(...beforeJoin.joined.limitations.map((limitation) => ({ ...limitation, link: link.name })));

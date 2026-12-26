@@ -114,8 +114,11 @@ export interface HttpDiffScopePair {
   readonly contractAuthoritative: boolean;
   /** 서비스 범위를 정하지 못한 시점별 설명이다(workspace link). */
   readonly serviceIssues?: { readonly before?: string; readonly after?: string };
-  /** head에서 서비스를 정하지 못해 뺀 선언을 서비스마다 같은 호출과 조인한 결과다(workspace link). 뺀 선언이 없으면 없다. */
-  readonly afterExcluded?: readonly RouteScope[];
+  /**
+   * head에서 서비스를 정하지 못해 뺀 선언을 서비스마다 `needs`가 고른 호출과 조인해 하나씩 낸다(workspace link). 뺀 선언이
+   * 없으면 없다. 받은 결과는 바로 접고 붙들지 않는다 — 모두 붙들면 (서비스 수 × 호출 수)만큼 메모리를 쓴다.
+   */
+  readonly afterExcluded?: (needs: (call: BridgeEndpoint) => boolean) => Iterable<RouteScope>;
 }
 
 /** 증명된 결합으로 보는 base 매칭 품질이다. suffix·param-to-literal 계열은 증명된 결합이 아니다. */
@@ -132,7 +135,8 @@ export function createHttpDiffFindings(pairs: readonly HttpDiffScopePair[]): Htt
 /** scope 한 쌍의 surface·impact·incompleteness finding이다. */
 function pairFindings(pair: HttpDiffScopePair): HttpDiffFinding[] {
   const surface = sides.flatMap((side) => surfaceFindings(pair, side));
-  const impact = sides.flatMap((side) => impactFindings(pair, side));
+  const ambiguousCalls = excludedCandidates(pair);
+  const impact = sides.flatMap((side) => impactFindings(pair, side, ambiguousCalls[side]));
   // 결합이 바뀔 수 있는 scope(표면 또는 결합 변화가 보인 곳)에는 호출 측 공백을 반드시 밝힌다.
   const clientGaps = surface.length + impact.length > 0 ? clientIncompleteness(pair) : [];
   return [...surface, ...impact, ...clientGaps, ...declarationIncompleteness(pair)];
@@ -249,11 +253,10 @@ interface ImpactGroup {
 }
 
 /** 한 측에서 base에 결합하던 호출이 head에서 결합하지 않거나 다른 route에 결합하는 곳이다. */
-function impactFindings(pair: HttpDiffScopePair, side: HttpDiffSide): HttpDiffFinding[] {
+function impactFindings(pair: HttpDiffScopePair, side: HttpDiffSide, ambiguousCalls: ReadonlySet<string>): HttpDiffFinding[] {
   if (pair.before === undefined) return [];
   const afterKeys = new Set(sideFacts(pair.after, side).map(({ declaration }) => keyString(declarationKey(declaration))));
   const afterCalls = new Map((pair.after?.calls ?? []).map((call) => [callIdentity(call), call]));
-  const ambiguousCalls = excludedCandidates(pair, side);
   const groups = new Map<string, ImpactGroup>();
   for (const call of pair.before.calls) {
     const bound = boundRoutes(call[side]);
@@ -371,11 +374,40 @@ function serviceAmbiguous(pair: HttpDiffScopePair, call: RouteCallResult,
   return afterCall === undefined ? pair.serviceIssues?.after !== undefined : ambiguousCalls.has(callIdentity(call));
 }
 
-/** head에서 뺀 선언의 서비스 중 하나라도 받을 수 있거나 미결합을 증명하지 못한 호출의 신원이다. 서비스마다 따로 본다. */
-function excludedCandidates(pair: HttpDiffScopePair, side: HttpDiffSide): Set<string> {
-  return new Set((pair.afterExcluded ?? []).flatMap((scope) => scope.calls
-    .filter((call) => call[side] !== undefined && (!provenUnbound(call[side]) || sideGap(scope, side, call)))
-    .map(callIdentity)));
+/**
+ * head에서 뺀 선언의 서비스 중 하나라도 받을 수 있거나 미결합을 증명하지 못한 호출의 신원을 측마다 모은다. 서비스마다 따로
+ * 보고 신원만 남긴다. base에서 결합하던 호출이 head에서 결합하지 않은 것만 묻고, 모두 정해지면 남은 서비스는 보지 않는다.
+ */
+function excludedCandidates(pair: HttpDiffScopePair): Record<HttpDiffSide, ReadonlySet<string>> {
+  const ambiguous = { decl: new Set<string>(), contract: new Set<string>() };
+  if (pair.afterExcluded === undefined) return ambiguous;
+  const afterCalls = new Map((pair.after?.calls ?? []).map((call) => [callIdentity(call), call]));
+  const open = { decl: new Set<string>(), contract: new Set<string>() };
+  const endpoints = new Set<string>();
+  for (const call of pair.before?.calls ?? []) {
+    const identity = callIdentity(call);
+    const afterCall = afterCalls.get(identity);
+    if (afterCall === undefined) continue;
+    for (const side of sides) {
+      if (boundRoutes(call[side]) === undefined || afterCall[side]?.status === 'matched') continue;
+      open[side].add(identity);
+      endpoints.add(JSON.stringify(call.endpoint));
+    }
+  }
+  if (endpoints.size === 0) return ambiguous;
+  for (const scope of pair.afterExcluded((endpoint) => endpoints.has(JSON.stringify(endpoint)))) {
+    for (const call of scope.calls) {
+      const identity = callIdentity(call);
+      for (const side of sides) {
+        const outcome = call[side];
+        if (outcome === undefined || !open[side].has(identity) || (provenUnbound(outcome) && !sideGap(scope, side, call))) continue;
+        open[side].delete(identity);
+        ambiguous[side].add(identity);
+      }
+    }
+    if (sides.every((side) => open[side].size === 0)) break;
+  }
+  return ambiguous;
 }
 
 /** head 결과가 증명된 미결합인지다: 선언 없음, 또는 모든 경로 후보가 증명 가능한 method 불일치. */

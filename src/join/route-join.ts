@@ -185,13 +185,10 @@ export function joinRouteFacts(
   const joins = (fact: BridgeFact) => !excludeTests || !isTestDeclaration(fact);
   const services = declarationServices(http, joins);
   const scopeNames = services === undefined ? [DEFAULT_ROUTE_SCOPE] : [...services].sort(compareStrings);
-  const budget = { remaining: MAX_ROUTE_SUFFIX_COMPARISONS };
-  const exactBudget = { remaining: MAX_ROUTE_EXACT_STEPS };
-  const scopeBudget = { remaining: MAX_ROUTE_SCOPE_COMPARISONS };
-  const shadowBudget = { remaining: MAX_ROUTE_SHADOW_COMPARISONS };
+  const budgets = createRouteJoinBudgets();
   const inputs = partitionScopes(http, services, scopeNames, joins);
   const scopes = scopeNames.map((scope) =>
-    buildScope(scope, inputs.get(scope)!, { budget, exactBudget, scopeBudget, shadowBudget }, compareEndpoints));
+    buildScope(scope, inputs.get(scope)!, { ...budgets, baseGapBudget: newBaseGapBudget() }, compareEndpoints));
   return {
     driftOnly: !http.some(isClientDocument),
     scopes,
@@ -225,6 +222,8 @@ export interface RouteLinkRule {
    * link가 좁힌 서비스의 선언만 잇기 위해서다 — 다른 서비스의 선언에 호출을 잇지 않는다.
    */
   readonly includesDeclaration: (document: BridgeFactsDocument, fact: BridgeFact) => boolean;
+  /** 여러 조인이 나눠 쓸 작업 예산이다. 없으면 이 조인만의 새 예산을 쓴다. */
+  readonly budgets?: RouteJoinBudgets;
 }
 
 /**
@@ -270,15 +269,13 @@ function buildLinkScope(
   const declScanned = servers.some((document) =>
     document.platform !== 'openapi' && (document.roles?.includes('server') ?? false));
   const contractDocuments = servers.filter(({ platform }) => platform === 'openapi').length;
-  const budget = { remaining: MAX_ROUTE_SUFFIX_COMPARISONS };
-  const exactBudget = { remaining: MAX_ROUTE_EXACT_STEPS };
-  const shadows = findRouteShadows(decls, { remaining: MAX_ROUTE_SHADOW_COMPARISONS });
+  const { budget, exactBudget, scopeBudget, shadowBudget, baseGapBudget } = rule.budgets ?? createRouteJoinBudgets();
+  const shadows = findRouteShadows(decls, shadowBudget);
   const declIndex = new RouteIndex(indexedDeclarations(decls, shadows), budget, exactBudget);
   const contractIndex = new RouteIndex(contracts.map(({ declaration }) => declaration), budget, exactBudget);
-  const scopeBudget = { remaining: MAX_ROUTE_SCOPE_COMPARISONS };
   const serverScopes = new RouteLimitationScopeIndex(servers, scopeBudget);
   const clientScopes = new RouteLimitationScopeIndex(clients, scopeBudget);
-  const dynamic = dynamicGaps(declarations, scopeBudget);
+  const dynamic = dynamicGaps(declarations, scopeBudget, baseGapBudget);
   const calls: RouteCallResult[] = [];
   const prefixCalls: RoutePrefixCall[] = [];
   let dynamicCalls = 0;
@@ -528,8 +525,8 @@ function positionedDeclarations(
   return found;
 }
 
-/** 한 조인의 모든 scope가 공유하는 작업 예산이다. 어느 하나라도 넘으면 조인 전체가 부분 결과 없이 실패한다. */
-interface RouteJoinBudgets {
+/** 한 조인의 모든 scope(또는 같은 예산을 받은 여러 link 조인)가 공유하는 작업 예산이다. 어느 하나라도 넘으면 부분 결과 없이 실패한다. */
+export interface RouteJoinBudgets {
   /** base 앵커 suffix 후보 비교다. */
   readonly budget: { remaining: number };
   /** root↔root 정확 매칭의 trie 방문과 후보 평가다. */
@@ -538,13 +535,34 @@ interface RouteJoinBudgets {
   readonly scopeBudget: { remaining: number };
   /** registration-order 가림 분석이다. */
   readonly shadowBudget: { remaining: number };
+  /** base 앵커 선언이 만드는 공백의 대조다. */
+  readonly baseGapBudget: { remaining: number };
+}
+
+/** 상한만큼 남은 새 작업 예산이다. */
+export function createRouteJoinBudgets(): RouteJoinBudgets {
+  return {
+    budget: { remaining: MAX_ROUTE_SUFFIX_COMPARISONS },
+    exactBudget: { remaining: MAX_ROUTE_EXACT_STEPS },
+    scopeBudget: { remaining: MAX_ROUTE_SCOPE_COMPARISONS },
+    shadowBudget: { remaining: MAX_ROUTE_SHADOW_COMPARISONS },
+    baseGapBudget: newBaseGapBudget(),
+  };
+}
+
+/**
+ * 새 base 공백 예산이다. suffix 비교 예산이 이미 (호출, 선언) 쌍 수를 묶으므로, 쌍마다 몇 칸을 쓰는 만큼 넓힌 자기 예산을
+ * 쓴다 — 신고된 스코프가 쓸 예산을 줄이지 않기 위해서다.
+ */
+function newBaseGapBudget(): { remaining: number } {
+  return { remaining: MAX_ROUTE_SUFFIX_COMPARISONS * BASE_GAP_CELLS_PER_PAIR };
 }
 
 /** 한 scope의 선언·호출을 모으고 호출마다 양쪽 결과를 계산한다. 입력은 `partitionScopes`가 이 scope 몫으로 나눴다. */
 function buildScope(
   scope: string,
   inputs: ScopeInputs,
-  { budget, exactBudget, scopeBudget, shadowBudget }: RouteJoinBudgets,
+  { budget, exactBudget, scopeBudget, shadowBudget, baseGapBudget }: RouteJoinBudgets,
   compareEndpoints: CompareEndpoints,
 ): RouteScope {
   const { serverDocuments, clientDocuments } = inputs;
@@ -560,7 +578,7 @@ function buildScope(
   const contractIndex = new RouteIndex(contracts.map(({ declaration }) => declaration), budget, exactBudget);
   const serverScopes = new RouteLimitationScopeIndex(serverDocuments, scopeBudget);
   const clientScopes = new RouteLimitationScopeIndex(clientDocuments, scopeBudget);
-  const dynamic = dynamicGaps(inputs.declarations, scopeBudget);
+  const dynamic = dynamicGaps(inputs.declarations, scopeBudget, baseGapBudget);
   const calls: RouteCallResult[] = [];
   const prefixCalls: RoutePrefixCall[] = [];
   let dynamicCalls = 0;
@@ -821,16 +839,15 @@ interface DynamicGaps {
 
 /**
  * scope의 dynamic decl·contract와 base 앵커 선언을 모아 공백 색인을 만든다. dynamic 비교 예산은 한계 스코프 색인과
- * 공유한다. base 선언은 suffix 비교 예산이 이미 (호출, 선언) 쌍 수를 묶으므로, 쌍마다 몇 칸을 쓰는 만큼 넓힌 자기 예산을
- * 쓴다 — 신고된 스코프가 쓸 예산을 줄이지 않기 위해서다.
+ * 공유하고, base 선언은 자기 예산을 쓴다.
  */
 function dynamicGaps(
   facts: readonly PositionedFact[],
   scopeBudget: { remaining: number },
+  baseBudget: { remaining: number },
 ): DynamicGaps {
   const decls = collectDynamic(facts, 'route-decl');
   const contracts = collectDynamic(facts, 'route-contract');
-  const baseBudget = { remaining: MAX_ROUTE_SUFFIX_COMPARISONS * BASE_GAP_CELLS_PER_PAIR };
   return {
     baseDecls: new RouteLimitationScopeIndex(collectBase(facts, 'route-decl'), baseBudget),
     baseContracts: new RouteLimitationScopeIndex(collectBase(facts, 'route-contract'), baseBudget),

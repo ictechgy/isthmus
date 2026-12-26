@@ -5,6 +5,8 @@ import { parseBridgeFactsDocument, type BridgeFactsDocument } from '../exchange/
 import { createCheckReport } from '../report/check-report.ts';
 import { parseWorkspaceManifest } from '../exchange/trace-context.ts';
 import { createHttpSurfaceDiff, createHttpWorkspaceDiff } from '../report/http-diff.ts';
+import { createHttpDiffFindings, type HttpDiffScopePair } from '../report/http-diff-findings.ts';
+import { joinWorkspaceLink } from '../report/trace-inputs.ts';
 import { joinBridgeDocuments } from './join.ts';
 import type { RouteSideOutcome } from './route-index.ts';
 import type { RouteScope } from './route-join.ts';
@@ -355,6 +357,63 @@ test('workspace link: 뺀 서비스마다 따로 비교해 한 서비스의 경�
     assert.deepEqual(broken.flatMap(({ calls }) => calls ?? []).map(({ reasons }) => reasons ?? []), [proven === 1 ? [] : ['after-service-ambiguous']], name);
     assert.ok(findings.some(({ code }) => code === 'link-service-ambiguous'), name);
   }
+});
+
+/** 서비스를 좁히지 않은 link를 base·head 선언과 조인해 짝짓는다. 뺀 서비스의 결과를 몇 개 읽었는지 함께 센다. */
+function excludedPair(before: unknown[], after: unknown[], calls: unknown[]) {
+  const link = { name: 'app-api', client: 'app', server: 'api', match: { hosts: ['api.example.com'] } };
+  const clients = [client(...calls)];
+  const base = joinWorkspaceLink(link, [server(before)], [], clients, true);
+  const head = joinWorkspaceLink(link, [server(after)], [], clients, true);
+  const read: RouteScope[] = [];
+  const pair: HttpDiffScopePair = {
+    scope: link.name, before: base.joined.routes!.scopes[0]!, after: head.joined.routes!.scopes[0]!, contractAuthoritative: false,
+    afterExcluded: function* (needs) {
+      for (const { routes } of head.joinExcluded!(needs)) {
+        read.push(routes!.scopes[0]!);
+        yield routes!.scopes[0]!;
+      }
+    },
+  };
+  return { pair, read };
+}
+
+test('workspace link: 뺀 서비스는 결합이 끊긴 호출과만 하나씩 비교하고, 모두 정해지면 멈춘다', () => {
+  const host = { authority: 'api.example.com' };
+  const services = Array.from({ length: 64 }, (_, index) => `s${String(index).padStart(2, '0')}`);
+  const calls = Array.from({ length: 512 }, (_, index) => call('GET', `/r${index}`, host));
+  const own = calls.map((_, index) => decl('GET', `/r${index}`));
+  const others = services.map((service) => decl('GET', `/${service}`, { service }));
+  // base에서 결합하던 호출이 둘뿐이면 뺀 서비스마다 그 둘만 비교한다.
+  const narrow = excludedPair(own.slice(0, 2), others, calls);
+  const broken = createHttpDiffFindings([narrow.pair]).flatMap((finding) => finding.calls ?? []);
+  assert.deepEqual(broken.map(({ reasons }) => reasons ?? []), [[], []]);
+  assert.equal(narrow.read.length, 64);
+  assert.ok(narrow.read.every((scope) => scope.calls.length === 2));
+  // 첫 서비스가 두 호출을 모두 받을 수 있으면 나머지 서비스는 조인하지 않는다.
+  const early = excludedPair(own.slice(0, 2), [decl('GET', '/{}', { service: 'a' }), ...others], calls);
+  assert.deepEqual(createHttpDiffFindings([early.pair]).flatMap((finding) => finding.calls ?? []).map(({ reasons }) => reasons),
+    [['after-service-ambiguous'], ['after-service-ambiguous']]);
+  assert.equal(early.read.length, 1);
+  // 서비스마다 다른 호출을 받을 수 있으면 결과를 모두 합친다.
+  const split = excludedPair(own.slice(0, 3), [...others, decl('GET', '/R0', { service: 's00' }), decl('GET', '/r2', { service: 's63' })], calls);
+  assert.deepEqual(createHttpDiffFindings([split.pair]).flatMap((finding) => finding.calls ?? [])
+    .map(({ call: { route }, reasons }) => [route!.template, reasons ?? []]),
+  [['/r0', ['after-service-ambiguous']], ['/r1', []], ['/r2', ['after-service-ambiguous']]]);
+  // 끊긴 호출이 없으면 어느 서비스도 조인하지 않는다.
+  const none = excludedPair([decl('GET', '/elsewhere')], others, calls);
+  assert.deepEqual(createHttpDiffFindings([none.pair]).flatMap((finding) => finding.calls ?? []), []);
+  assert.equal(none.read.length, 0);
+});
+
+test('workspace link: 뺀 서비스의 조인은 비교 예산 하나를 나눠 쓴다', () => {
+  const calls = Array.from({ length: 1_000 }, (_, index) => call('GET', `/a${index}/end`, { authority: 'api.example.com', pathAnchor: 'base' }));
+  const own = calls.map((_, index) => decl('GET', `/a${index}/end`));
+  const others = (count: number) => Array.from({ length: count }, (_, service) => Array.from({ length: 1_800 }, (__, index) =>
+    decl('GET', `/v/o${index}/end`, { service: `s${service}` }))).flat();
+  // 한 서비스는 180만 번이라 상한(500만) 안이다. 셋이면 합이 넘는다.
+  assert.equal(createHttpDiffFindings([excludedPair(own, others(2), calls).pair]).flatMap((finding) => finding.calls ?? []).length, 1_000);
+  assert.throws(() => createHttpDiffFindings([excludedPair(own, others(3), calls).pair]), /Http suffix matching exceeds 5000000 comparisons/);
 });
 
 test('suffix 결합도 이긴 decl보다 구체적인 정규식 decl을 대상에 남긴다', () => {
