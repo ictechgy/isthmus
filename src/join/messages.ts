@@ -37,7 +37,7 @@ export interface MessageBridgeJoin {
   readonly limitations: readonly JoinLimitation[];
   /**
    * 생산자 한계를 신고한 문서의 transport별로 나눈 것이다. 한 transport의 수신 공백은 다른 transport의 핸들러를 가리지
-   * 못하는데 `JoinLimitation`은 transport를 싣지 않는다.
+   * 못한다.
    */
   readonly limitationsByTransport: ReadonlyMap<BridgeMessageTransport, readonly JoinLimitation[]>;
   /**
@@ -107,7 +107,7 @@ export function joinMessageBridges(documents: readonly BridgeMessageDocument[], 
   const limitationsByTransport = new Map<BridgeMessageTransport, JoinLimitation[]>();
   for (const document of documents) {
     const declared = document.limitations.map((message): JoinLimitation => ({ platform: document.platform,
-      target: messageTarget(document.transport), tool: document.tool.name, message }));
+      target: messageTarget(document.transport), tool: document.tool.name, message, transport: document.transport }));
     const known = limitationsByTransport.get(document.transport) ?? [];
     limitationsByTransport.set(document.transport, known);
     for (const limitation of declared) {

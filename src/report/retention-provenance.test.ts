@@ -115,7 +115,7 @@ test('혼합 v1·v2의 모든 입력 헤더와 양쪽 조인 한계를 원래 �
   assert.deepEqual(document.retentions.map(({ symbol }) => symbol.usr), ['s:handler', 's:basic']);
   assert.deepEqual(context(document).limitations, [
     warning(staleWarning),
-    { platform: 'swift', target: 'flutter', tool: 'message-swift', message: 'message-capture: receiver context' },
+    { platform: 'swift', target: 'flutter', tool: 'message-swift', message: 'message-capture: receiver context', transport: 'basic-message-channel' },
   ]);
   assert.deepEqual(context(document).sources, [
     { ...header('swift'), version: 2, transport: 'basic-message-channel', tool: { name: 'message-swift', version: '2' } },

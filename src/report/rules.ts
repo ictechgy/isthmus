@@ -95,7 +95,7 @@ export const checkIssueRuleDescriptions: Record<CheckIssueCode, string> = {
   'column-use-without-decl':
     'A code-side column reference has no matching column declaration on the resolved relation.',
   'column-use-without-decl-unverified':
-    'A code-side column reference has no matching column declaration, and the schema catalog coverage is known to be incomplete.',
+    'A code-side column reference has no confirmed column declaration, because the schema catalog coverage is known to be incomplete or the column name may be raw or percent-escaped.',
   'route-call-without-decl':
     'An attributed root-anchored HTTP call has no matching route declaration on the scanned server side. Request and response fields, query parameters, and headers are not compared.',
   'route-call-without-decl-unverified':

@@ -149,7 +149,7 @@
     ],
     "exitCode": 0,
     "stderr": "",
-    "stdoutSha256": "782511d48cfc4012392faba4d4a2b91cfb64780b41557b1a0352bbda5140965e",
+    "stdoutSha256": "525ae332a39e805eb5b50393125c553d12e6be6bb65a5a32f3d2fe4710cd4d0f",
     "stdout": {
       "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
       "runs": [
@@ -234,7 +234,7 @@
                 {
                   "id": "column-use-without-decl-unverified",
                   "shortDescription": {
-                    "text": "A code-side column reference has no matching column declaration, and the schema catalog coverage is known to be incomplete."
+                    "text": "A code-side column reference has no confirmed column declaration, because the schema catalog coverage is known to be incomplete or the column name may be raw or percent-escaped."
                   }
                 },
                 {
@@ -3106,7 +3106,7 @@
     ],
     "exitCode": 0,
     "stderr": "",
-    "stdoutSha256": "54127abe604f3cfa82fc24e90df5da54fb038b633c53ae4f2ce2105fa63593ed",
+    "stdoutSha256": "041bbe8afbcb61fe06c3030de5bf87a56b5100aad9de19cddea881f091fae757",
     "stdout": {
       "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
       "runs": [
@@ -3210,7 +3210,7 @@
                 {
                   "id": "column-use-without-decl-unverified",
                   "shortDescription": {
-                    "text": "A code-side column reference has no matching column declaration, and the schema catalog coverage is known to be incomplete."
+                    "text": "A code-side column reference has no confirmed column declaration, because the schema catalog coverage is known to be incomplete or the column name may be raw or percent-escaped."
                   }
                 },
                 {

@@ -387,8 +387,8 @@ export function createCheckReport(
       evidence: item.uses,
     })),
     ...joined.columnUsesWithoutDecls.map<CheckIssue>((item) => ({
-      severity: gaps.hidesDecls(item.target, item.channel) ? 'warning' : 'error',
-      code: gaps.hidesDecls(item.target, item.channel)
+      severity: item.ambiguousEncoding === true || gaps.hidesDecls(item.target, item.channel) ? 'warning' : 'error',
+      code: item.ambiguousEncoding === true || gaps.hidesDecls(item.target, item.channel)
         ? 'column-use-without-decl-unverified'
         : 'column-use-without-decl',
       target: item.target,

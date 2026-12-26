@@ -216,6 +216,9 @@ function retentionProvenance(
   return JSON.parse(encodeSortedJson(value, true)) as RetentionProvenance;
 }
 
+/** 출처 헤더와 v2 한계가 실을 수 있는 transport다. */
+const messageTransports: readonly string[] = ['basic-message-channel', 'event-channel', 'react-native-event'];
+
 /** 직접 만든 문서와 생성 뒤 변경된 문서도 같은 출력 경계에서 검증한다. */
 function validateRetentionProvenance(value: RetentionProvenance): void {
   validateProvenanceBudget(value);
@@ -232,7 +235,7 @@ function validateRetentionProvenance(value: RetentionProvenance): void {
       || typeof source.platform !== 'string' || typeof source.project !== 'string'
       || !nullableString(source.target) || !provenanceTimestamp(source.generatedAt)
       || (source.sourceModifiedAt !== undefined && !provenanceTimestamp(source.sourceModifiedAt))
-      || (source.version === 2 && !['basic-message-channel', 'event-channel', 'react-native-event'].includes(source.transport!))
+      || (source.version === 2 && !messageTransports.includes(source.transport!))
       || (source.version === 1 && source.transport !== undefined)) {
       invalidProvenance();
     }
@@ -242,6 +245,7 @@ function validateRetentionProvenance(value: RetentionProvenance): void {
       || typeof limitation.platform !== 'string' || typeof limitation.tool !== 'string'
       || typeof limitation.message !== 'string' || !nullableString(limitation.target)
       || (limitation.origin !== undefined && typeof limitation.origin !== 'string')
+      || (limitation.transport !== undefined && !messageTransports.includes(limitation.transport))
       || (limitation.channels !== undefined && !strings(limitation.channels))) invalidProvenance();
     if (limitation.routeScope !== undefined) {
       const scope = limitation.routeScope;

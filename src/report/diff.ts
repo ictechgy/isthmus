@@ -297,8 +297,10 @@ function logicalKey(item: { readonly target: BridgeTarget; readonly channel: str
   return JSON.stringify([item.target, item.channel, item.method ?? null]);
 }
 
-function limitationKey(item: { readonly platform: string; readonly target: string | null; readonly tool: string; readonly message: string; readonly channels?: readonly string[]; readonly origin?: 'consumer' }): string {
-  return JSON.stringify([item.platform, item.target, item.tool, item.message, item.channels ?? null, item.origin ?? null]);
+/** 한계의 신원이다. v2 한계만 transport를 더해, 같은 문장이 다른 경계로 옮겨 간 것을 추가·삭제로 본다. */
+function limitationKey(item: JoinLimitation): string {
+  return JSON.stringify([item.platform, item.target, item.tool, item.message, item.channels ?? null, item.origin ?? null,
+    ...(item.transport === undefined ? [] : [item.transport])]);
 }
 
 /** 키 집합 차이를 안정적으로 정렬하고 원래 증거를 보존한다. */

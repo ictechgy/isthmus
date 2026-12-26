@@ -5,17 +5,17 @@ import { parseImpactSelection } from '../exchange/impact-selection.ts';
 import { parseMessageBridgeDocument, type BridgeMessageTransport } from '../exchange/messages.ts';
 import { parseBridgeFactsDocument, type BridgeFactsDocument } from '../exchange/parse.ts';
 import {
-  BridgeJoinValidationError, emptyBridgeJoinResult, joinBridgeDocuments, RelationNameScope,
+  BridgeJoinValidationError, createRelationResolver, emptyBridgeJoinResult, joinBridgeDocuments, RelationNameScope,
 } from '../join/join.ts';
 import { joinMessageBridges } from '../join/messages.ts';
 import { createCheckReport } from './check-report.ts';
 import { createBridgeDiff } from './diff.ts';
 import { createBridgeGraph } from './graph.ts';
 import { createBridgeImpact, hasImpactBlockers } from './impact.ts';
-import { createBridgeQuery } from './query.ts';
+import { createBridgeQuery, createRelationQuery } from './query.ts';
 import { createRetentionsDocument } from './retentions.ts';
 
-type Platform = 'dart' | 'swift' | 'kotlin' | 'js' | 'sql';
+type Platform = 'dart' | 'python' | 'swift' | 'kotlin' | 'js' | 'sql';
 type RawFact = Record<string, unknown> & { readonly location?: unknown };
 
 const generatedAt = '2026-12-26T00:00:00Z';
@@ -143,6 +143,56 @@ test('escape한 식별자는 UTF-8로 읽고 잘못된 바이트와 제어 구�
   assert.equal(matched('a%00b', 'a%01b'), 0);
 });
 
+test('컬럼 이름은 원문으로 비교하고, 원문인지 escape인지 모르는 dart 철자는 확정하지 않는다', () => {
+  const join = (platform: 'python' | 'dart' | 'kotlin', use: string, ...decls: string[]) => joinBridgeDocuments([
+    facts(platform, 'persistence', [undefined, use].map((method, index) => ({ kind: 'relation-use', channel: 'public.users',
+      location: at('src/u', index + 1), ...(method === undefined ? {} : { method }) }))),
+    facts('sql', 'persistence', [undefined, ...decls].map((method) => ({ ...declaration, channel: 'public.users',
+      ...(method === undefined ? {} : { method }) }))),
+  ]);
+  const outcome = (...input: Parameters<typeof join>) => {
+    const report = createCheckReport(join(...input));
+    return [report.summary.matchedColumns, report.issues.filter(({ code }) => code.startsWith('column')).map(({ code }) => code).join()];
+  };
+  const names = ['price%C3%A4', '100%', 'a.b', 'priceä', 'a%2Eb', 'a%25b'];
+  // 원문을 내는 생산자는 같은 이름만 잇는다.
+  for (const platform of ['python', 'kotlin'] as const) for (const use of names) for (const decl of names) {
+    assert.deepEqual(outcome(platform, use, decl), use === decl ? [1, ''] : [0, 'column-use-without-decl'], `${platform} ${use} ${decl}`);
+  }
+  assert.deepEqual(outcome('python', 'PRICEÄ', 'priceä'), [1, '']);
+  // dart는 두 해석이 같은 이름만 확정하고, 갈리는 철자는 어느 선언이 있어도 경고로 남긴다.
+  for (const name of ['price%C3%A4', '100%', 'a.b', 'priceä']) assert.deepEqual(outcome('dart', name, name), [1, ''], name);
+  assert.deepEqual(outcome('dart', 'priceä', 'price%C3%A4'), [0, 'column-use-without-decl']);
+  for (const [legacy, raw] of [['price%25C3%25A4', 'price%C3%A4'], ['100%25', '100%'], ['a%2Eb', 'a.b']] as const) {
+    for (const decls of [[raw], [legacy], [raw, legacy], ['id']]) {
+      assert.deepEqual(outcome('dart', legacy, ...decls), [0, 'column-use-without-decl-unverified'], `${legacy} ${decls}`);
+    }
+    assert.ok(join('dart', legacy, raw).limitations.some(({ message }) => message.startsWith('ambiguous-column-encoding: 1 ')));
+  }
+});
+
+test('뜻이 갈리는 dart 컬럼은 다른 생산자의 같은 철자와 섞지 않는다', () => {
+  const use = (platform: 'python' | 'dart') => facts(platform, 'persistence', [undefined, 'a%2Eb'].map((method, index) => ({
+    kind: 'relation-use', channel: 'public.users', location: at(`src/${platform}`, index + 1), ...(method === undefined ? {} : { method }) })));
+  const sql = (...columns: string[]) => facts('sql', 'persistence', [undefined, ...columns].map((method) => ({ ...declaration,
+    channel: 'public.users', ...(method === undefined ? {} : { method }) })));
+  const declared = [use('dart'), use('python'), sql('a%2Eb')];
+  for (const documents of [declared, [...declared].reverse()]) {
+    const joined = joinBridgeDocuments(documents);
+    assert.deepEqual(joined.matchedColumns.map(({ uses }) => uses.map(({ platform }) => platform)), [['python']]);
+    assert.deepEqual(joined.columnUsesWithoutDecls.map(({ uses, ambiguousEncoding }) => [uses.map(({ platform }) => platform), ambiguousEncoding]),
+      [[['dart'], true]]);
+    const query = createRelationQuery(joined, createRelationResolver(documents), 'relation:public.users');
+    assert.ok(query.status === 'found');
+    assert.deepEqual(query.result?.columns?.map(({ usedBy, dependsOn }) => [usedBy.map(({ platform }) => platform), dependsOn.length]),
+      [[['python'], 1], [['dart'], 0]]);
+  }
+  const missing = [use('dart'), use('python'), sql('id')];
+  const codesOf = (documents: typeof missing) => codes(createCheckReport(joinBridgeDocuments(documents))).filter(([code]) => String(code).startsWith('column'));
+  assert.deepEqual(codesOf(missing), codesOf([...missing].reverse()));
+  assert.deepEqual(codesOf(missing).map(([code]) => code), ['column-use-without-decl', 'column-use-without-decl-unverified']);
+});
+
 test('한 관계로 해석되는 두 철자의 같은 컬럼 누락은 하나로 보고한다', () => {
   const joined = relations([{ channel: 'users', method: 'mail' }, { channel: 'app.users', method: 'MAIL' }],
     [{ channel: 'app.users' }, { channel: 'app.users', method: 'id' }]);
@@ -207,6 +257,26 @@ test('diff는 v2 수신 언어나 도구 구성이 바뀐 스냅샷을 거부하
   assert.throws(() => diff(side('swift'), side('swift'), kotlinBase), /one native language/);
   assert.deepEqual(diff(side('swift'), side('swift')).producers.after.map(({ platform, transport }) => [platform, transport]), [
     ['dart', undefined], ['dart', 'basic-message-channel'], ['swift', undefined], ['swift', 'basic-message-channel']]);
+});
+
+test('diff는 다른 transport로 옮겨 간 같은 문장의 v2 한계를 추가·삭제로 낸다', () => {
+  const opaque = 'opaque-handler-bodies: 1';
+  const base = [facts('dart', null, []), facts('swift', null, [])];
+  const side = (...gaps: BridgeMessageTransport[]) => [
+    messages('basic-message-channel', 'dart', [send('cam')]),
+    messages('event-channel', 'dart', [{ ...send('cam'), kind: 'stream-listen' }]),
+    ...(['basic-message-channel', 'event-channel'] as const).map((transport) =>
+      messages(transport, 'swift', [], gaps.includes(transport) ? [opaque] : [])),
+  ];
+  const { limitations } = createBridgeDiff(base, base, side('basic-message-channel'), side('event-channel'));
+  const brief = (items: typeof limitations.added) => items.map(({ message, transport }) => [message, transport]);
+  assert.deepEqual(brief(limitations.added), [[opaque, 'event-channel']]);
+  assert.deepEqual(brief(limitations.removed), [[opaque, 'basic-message-channel']]);
+  const same = createBridgeDiff(base, base, side('event-channel'), side('event-channel').reverse()).limitations;
+  assert.deepEqual([same.added, same.removed], [[], []]);
+  // v1 한계에는 transport가 없다.
+  const v1 = createBridgeDiff([facts('dart', null, []), facts('swift', null, [], [opaque])], base).limitations;
+  assert.deepEqual(v1.removed.map((item) => 'transport' in item), [false]);
 });
 
 test('graph는 이어지는 mechanism 쌍만 잇고 같은 간선을 한 번만 낸다', () => {

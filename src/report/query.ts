@@ -202,9 +202,10 @@ function declaredRelationResult(
     ...joined.matchedColumns,
     ...joined.columnUsesWithoutDecls.map((item) => ({ ...item, decls: [] })),
   ].filter(({ channel }) => channel === declChannel);
-  for (const { column, uses, decls: columnDecls } of columnEvidence) {
-    // 대소문자만 다른 컬럼 철자는 조인과 같이 한 컬럼으로 합치고 최소 철자를 보고한다.
-    const key = relationDeclKey(declChannel, column);
+  for (const { column, uses, decls: columnDecls, ...evidence } of columnEvidence) {
+    // 대소문자만 다른 컬럼 철자는 조인과 같이 한 컬럼으로 합치고 최소 철자를 보고한다. 뜻을 정하지 못한 철자는 같은 철자의
+    // 선언과 잇지 않은 채 따로 둔다.
+    const key = JSON.stringify([relationDeclKey(declChannel, column), 'ambiguousEncoding' in evidence]);
     const entry = columns.get(key) ?? { column, usedBy: [], dependsOn: [] };
     if (compareStrings(column, entry.column) < 0) entry.column = column;
     for (const endpoint of uses) entry.usedBy.push(endpoint);
