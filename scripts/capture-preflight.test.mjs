@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, writeFile, realpath, rm, symlink } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { capturePreflight } from './capture-preflight.mjs';
+import { capturePreflight, indexStoreEntries } from './capture-preflight.mjs';
 import {
   fixtureEnvironment, initHostileRepository, initPartialCloneWithPromisorMarker,
   initSuperprojectWithHostileSubmodule, markerKit, runGitWithoutLazyFetchControl,
@@ -568,6 +568,23 @@ test('소스가 그대로여도 Swift index store의 unit·record가 바뀌면 �
   await mkdir(join(store, 'db'));
   await writeFile(join(store, 'db/data.mdb'), 'reader database');
   assert.equal(await capture(), true);
+});
+
+test('index store 요약은 하위 디렉터리 수와 무관하게 units·records 루트마다 한 번만 계산한다', async (t) => {
+  const f = await setup(t);
+  const store = join(f.root, 'store');
+  for (let index = 0; index < 40; index += 1) {
+    const directory = join(store, 'v5/records', String(index).padStart(2, '0'));
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, `File-${index}`), 'record');
+  }
+  await mkdir(join(store, 'v5/units/nested'), { recursive: true });
+  await writeFile(join(store, 'v5/units/nested/App.o-1'), 'unit');
+  const summarized = [];
+  const entries = await indexStoreEntries(store, async () => 'content', (rows) => { summarized.push(rows.length); return `digest-${rows.length}`; });
+  assert.deepEqual(summarized, [1, 40]);
+  assert.deepEqual(entries, [['swift:index-store', 'directory'], ['swift:index-store/v5/units', 'digest-1'],
+    ['swift:index-store/v5/records', 'digest-40']]);
 });
 
 test('output·.sources.json 근거·cache가 같은 파일이 되는 설정은 수집 전에 거부한다', async (t) => {

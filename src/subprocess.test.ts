@@ -96,3 +96,21 @@ test('출력 상한·없는 명령·stdin 입력을 spawnSync와 같은 모양�
   assert.equal(runChild(process.execPath, echo, { input: '입력' }).stdout, '입력');
   assert.equal(runChild(process.execPath, echo).stdout, '');
 });
+
+test('env를 주지 않은 자식은 러너 파일 명령·토큰·저장소 지정 변수를 받지 않는다', () => {
+  const withheld = ['GITHUB_ENV', 'GITHUB_PATH', 'GITHUB_OUTPUT', 'GITHUB_STEP_SUMMARY', 'GH_TOKEN', 'GITHUB_TOKEN', 'NPM_TOKEN',
+    'NODE_AUTH_TOKEN', 'GIT_DIR'];
+  const names = [...withheld, 'ISTHMUS_CHILD_KEPT'];
+  const previous = new Map(names.map((name) => [name, process.env[name]]));
+  try {
+    for (const name of names) process.env[name] = 'value';
+    const result = runChild(process.execPath, ['-e',
+      `process.stdout.write(JSON.stringify(${JSON.stringify(names)}.filter((name) => name in process.env)))`]);
+    assert.deepEqual(JSON.parse(result.stdout), ['ISTHMUS_CHILD_KEPT']);
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});

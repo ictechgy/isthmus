@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  discardChanges, readGitMetadata, restoreGitMetadata, SnapshotError, snapshotTree,
+  discardChanges, readGitIndex, readGitMetadata, restoreGitMetadata, SnapshotError, snapshotTree,
 } from './checkout-snapshot.mjs';
 import { isolatedGitEnvironment, producerEnvironment } from './git-isolation.mjs';
 import { RenderInputError, renderPrComment, validateCommentKey } from './render-pr-comment.mjs';
@@ -392,10 +392,14 @@ function originalCheckout(execute, repositoryPath) {
  * 원래 checkout으로 되돌린다. 브랜치였으면 브랜치로(detached HEAD로 남기지 않는다), 아니면 그 commit으로.
  * 앞선 단계가 이미 실패했으면 복원 실패가 원래 원인을 가리지 않게 원래 오류 문구에 덧붙인다.
  */
-function restoreCheckout(execute, repositoryPath, original, failure) {
-  const target = original.branch === undefined ? ['checkout', '--quiet', '--detach', original.sha] : ['checkout', '--quiet', original.branch];
+function restoreCheckout(execute, repositoryPath, original, index, failure) {
+  const target = original.branch === undefined ? ['--detach', original.sha] : [original.branch];
   try {
-    git(execute, repositoryPath, target, 'checkout', 'Could not restore the original checkout.');
+    git(execute, repositoryPath, ['checkout', '--quiet', '--no-overwrite-ignore', ...target], 'checkout', 'Could not restore the original checkout.');
+    const head = git(execute, repositoryPath, ['rev-parse', 'HEAD'], 'checkout', 'git rev-parse failed.').trim();
+    if (head !== original.sha) throw new CiStepError('checkout', 'A producer moved the original branch, so the checkout is not at its original commit.');
+    // 같은 commit이라도 index에는 `git add -N`·skip-worktree 같은 사용자의 표시가 있으므로 원래 바이트로 되돌린다.
+    restoreGitMetadata(index);
   } catch (error) {
     if (failure === undefined) throw error;
     failure.message = `${failure.message} Restoring the original checkout also failed.`;
@@ -411,11 +415,18 @@ function requireCleanTree(execute, repositoryPath) {
   }
 }
 
-/** 생산자가 돌기 전에 기록할 git 메타데이터다. worktree checkout은 공통 디렉터리의 설정을 쓴다. */
-function gitMetadata(execute, repositoryPath) {
+/** checkout의 git 디렉터리다. worktree는 자기 index를 따로 갖고 설정은 공통 디렉터리의 것을 쓴다. */
+function gitDirectories(execute, repositoryPath) {
   const directory = (option) => resolve(repositoryPath,
     git(execute, repositoryPath, ['rev-parse', option], 'checkout', 'git rev-parse failed.').replace(/\r?\n$/u, ''));
-  return readGitMetadata({ gitDirectory: directory('--absolute-git-dir'), commonDirectory: directory('--git-common-dir') });
+  return { gitDirectory: directory('--absolute-git-dir'), commonDirectory: directory('--git-common-dir') };
+}
+
+/** 한 시점을 수집하기 직전의 상태다. 생산자가 index를 바꿔도 무엇이 사용자 파일인지 이 기록으로 판단한다. */
+function recordSide(execute, repositoryPath, gitDirectory, excluded) {
+  return { index: readGitIndex(gitDirectory),
+    tracked: git(execute, repositoryPath, ['ls-files', '-z'], 'checkout', 'git ls-files failed.').split('\0').filter(Boolean),
+    tree: withSnapshotErrors(() => snapshotTree(repositoryPath, excluded)) };
 }
 
 /** 작업 트리 목록 작업의 실패를 단계 오류로 바꾼다. */
@@ -430,10 +441,12 @@ function withSnapshotErrors(body) {
 /**
  * base 수집이 남긴 변화를 head checkout 전에 없앤다: 새 파일(무시 파일 포함)은 지우고 추적 파일은 base commit으로 되돌린다.
  * 수집 전부터 있던 추적하지 않는 파일이 바뀌었으면 되돌릴 수 없으므로 두 시점을 섞지 않고 실패한다.
+ *
+ * index는 호출 전에 수집 전 내용으로 되돌아와 있어야 한다. 강제 checkout은 index가 추적하고 대상 commit에 없는 파일을
+ * 지우므로, 생산자가 `git add`한 사용자 파일이 index에 남아 있으면 사라진다.
  */
 function resetAfterBase(execute, repositoryPath, baseSha, before, excluded) {
-  const tracked = git(execute, repositoryPath, ['ls-files', '-z'], 'checkout', 'git ls-files failed.').split('\0').filter(Boolean);
-  const { unrecoverable } = withSnapshotErrors(() => discardChanges(repositoryPath, before, tracked, excluded));
+  const { unrecoverable } = withSnapshotErrors(() => discardChanges(repositoryPath, before.tree, before.tracked, excluded));
   git(execute, repositoryPath, ['checkout', '--quiet', '--force', '--detach', baseSha], 'checkout', 'Could not reset the base checkout.');
   requireCleanTree(execute, repositoryPath);
   if (unrecoverable > 0) {
@@ -462,7 +475,7 @@ function runCapture(execute, isthmus, configPath, side, env, log) {
 /**
  * base와 head를 **같은 checkout 경로**에서 차례로 수집한다(`project`가 checkout 경로라 worktree를 둘 쓰면 diff가
  * project 불일치로 거부한다 — HTTP-DIFF base..head CI 절차). base 수집이 남긴 변화는 head checkout 전에 없앤다. 끝나면
- * 원래 commit으로 되돌린다.
+ * 원래 commit과 index로 되돌린다. 수집 전부터 있던 추적하지 않는 파일은 생산자가 `git add`해도, 수집이 실패해도 지우지 않는다.
  */
 export function captureBothSides(options, isthmus, { execute = defaultExecute, env = process.env, log = () => {} } = {}) {
   const { repositoryPath, headSha } = options;
@@ -475,26 +488,35 @@ export function captureBothSides(options, isthmus, { execute = defaultExecute, e
   const config = readConfigAtHead(execute, options, headSha);
   const captureRoot = join(options.outputDir, 'capture');
   mkdirSync(captureRoot, { recursive: true });
-  const metadata = gitMetadata(execute, repositoryPath);
+  const directories = gitDirectories(execute, repositoryPath);
+  const metadata = readGitMetadata(directories);
+  const originalIndex = readGitIndex(directories.gitDirectory);
   const excluded = [options.outputDir];
   let failure;
   try {
     for (const [side, sha] of [['base', baseSha], ['head', headSha]]) {
-      git(execute, repositoryPath, ['checkout', '--quiet', '--detach', sha], 'checkout',
+      // 무시 대상인 사용자 파일이 그 commit에서는 추적 파일일 수 있다. 기본값은 조용히 덮어쓰므로 끈다.
+      git(execute, repositoryPath, ['checkout', '--quiet', '--no-overwrite-ignore', '--detach', sha], 'checkout',
         `Could not check out the ${side} commit; partial clones need every blob of both commits (use actions/checkout without filter).`);
-      const before = side === 'base' ? withSnapshotErrors(() => snapshotTree(repositoryPath, excluded)) : undefined;
+      const before = recordSide(execute, repositoryPath, directories.gitDirectory, excluded);
       const configPath = join(options.outputDir, `capture-config.${side}.json`);
       writeFileSync(configPath, `${JSON.stringify(rewriteCaptureConfig(config, { repositoryPath, outputRoot: captureRoot, side,
         files: options.traceFiles }), null, 2)}\n`);
       try { runCapture(execute, isthmus, configPath, side, env, log); }
-      finally { restoreGitMetadata(metadata); }
-      if (before !== undefined) resetAfterBase(execute, repositoryPath, sha, before, excluded);
+      catch (error) {
+        restoreGitMetadata([...metadata, ...before.index]);
+        // 실패한 base 수집이 바꾼 추적 파일도 되돌려야 원래 checkout으로 돌아갈 수 있다. 원인은 수집 실패로 남긴다.
+        if (side === 'base') try { resetAfterBase(execute, repositoryPath, sha, before, excluded); } catch { /* 아래 복원이 알린다. */ }
+        throw error;
+      }
+      restoreGitMetadata([...metadata, ...before.index]);
+      if (side === 'base') resetAfterBase(execute, repositoryPath, sha, before, excluded);
     }
   } catch (error) {
     failure = error;
     throw error;
   } finally {
-    restoreCheckout(execute, repositoryPath, original, failure);
+    restoreCheckout(execute, repositoryPath, original, originalIndex, failure);
   }
   return { base: join(captureRoot, 'base', 'trace-context.json'), head: join(captureRoot, 'head', 'trace-context.json'),
     revisions: { base: baseSha, head: headSha } };

@@ -2,7 +2,7 @@ import type { SpawnSyncReturns } from 'node:child_process';
 
 export interface RunChildOptions {
   readonly cwd?: string;
-  /** 생략하면 저장소를 바꾸는 `GIT_*`를 뺀 현재 환경이다. */
+  /** 생략하면 저장소를 바꾸는 `GIT_*`, 러너 파일 명령, 인증 토큰을 뺀 현재 환경이다. */
   readonly env?: NodeJS.ProcessEnv;
   readonly input?: string | Uint8Array;
   readonly maxBuffer?: number;

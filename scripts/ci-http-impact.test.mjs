@@ -150,6 +150,54 @@ test('capture 모드: base 생산자의 새 파일·추적 파일 수정·git �
   }
 }));
 
+for (const outcome of ['성공', 'base 실패', 'head 실패']) {
+  test(`capture 모드: 생산자가 git add한 기존 미추적 파일과 원래 index를 지킨다(${outcome})`, () => withTemporaryDirectory((directory) => {
+    const demo = makeDemoRepository(join(directory, 'repo'));
+    const notes = join(demo.path, 'notes.txt');
+    const contents = Buffer.from([0x75, 0x73, 0x65, 0x72, 0x00, 0xff, 0x0a]);
+    writeFileSync(notes, contents);
+    git(demo.path, ['update-index', '--skip-worktree', 'facts/db.sql.json']);
+    const indexPath = join(demo.path, '.git/index');
+    const originalIndex = readFileSync(indexPath);
+    const seen = [];
+    const run = () => captureWith(directory, demo, (side) => {
+      seen.push([side, readFileSync(notes).equals(contents), git(demo.path, ['ls-files', 'notes.txt'])]);
+      git(demo.path, ['add', 'notes.txt']);
+      if (side === 'base') {
+        git(demo.path, ['rm', '--quiet', '--cached', 'facts/android.http.json']);
+        writeFileSync(join(demo.path, 'facts/server.http.json'), 'changed');
+        writeFileSync(join(demo.path, '.git/index.lock'), '');
+      }
+      return outcome === `${side} 실패` ? 1 : 0;
+    });
+    if (outcome === '성공') run();
+    else assert.throws(run, (error) => error.step === `capture:${outcome.slice(0, 4)}` && !/Restoring/u.test(error.message));
+    assert.deepEqual(seen, (outcome === 'base 실패' ? ['base'] : ['base', 'head']).map((side) => [side, true, '']));
+    assert.deepEqual(readFileSync(notes), contents);
+    assert.deepEqual(readFileSync(indexPath), originalIndex, 'index 바이트를 그대로 되돌린다');
+    assert.equal(existsSync(join(demo.path, '.git/index.lock')), false);
+    assert.equal(git(demo.path, ['symbolic-ref', '--short', 'HEAD']), 'main');
+    assert.equal(git(demo.path, ['status', '--porcelain']), '?? notes.txt');
+  }));
+}
+
+test('capture 모드: 무시 대상인 사용자 파일을 base commit의 추적 파일로 덮어쓰지 않는다', () => withTemporaryDirectory((directory) => {
+  const demo = makeDemoRepository(join(directory, 'repo'));
+  writeFileSync(join(demo.path, 'local.json'), 'tracked');
+  git(demo.path, ['add', 'local.json']);
+  git(demo.path, ['commit', '--quiet', '-m', 'track local.json']);
+  const base = git(demo.path, ['rev-parse', 'HEAD']);
+  git(demo.path, ['rm', '--quiet', 'local.json']);
+  writeFileSync(join(demo.path, '.gitignore'), 'local.json\n');
+  git(demo.path, ['add', '.gitignore']);
+  git(demo.path, ['commit', '--quiet', '-m', 'ignore local.json']);
+  writeFileSync(join(demo.path, 'local.json'), 'user');
+  const head = git(demo.path, ['rev-parse', 'HEAD']);
+  assert.throws(() => captureWith(directory, { ...demo, base, head }, () => 0), /Could not check out the base commit/u);
+  assert.equal(readFileSync(join(demo.path, 'local.json'), 'utf8'), 'user');
+  assert.equal(git(demo.path, ['rev-parse', 'HEAD']), head);
+}));
+
 test('capture 모드: 수집 전부터 있던 추적하지 않는 파일을 base 생산자가 바꾸면 head를 수집하지 않고 실패한다', () => withTemporaryDirectory((directory) => {
   const demo = makeDemoRepository(join(directory, 'repo'));
   mkdirSync(join(demo.path, 'build'));

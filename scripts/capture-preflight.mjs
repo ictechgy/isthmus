@@ -392,9 +392,10 @@ const MAX_INDEX_ENTRIES = 500_000;
  * Swift index store의 지문 항목이다. 소스가 그대로여도 다시 빌드해 채운 store는 다른 결과를 내므로 키가 달라져야 한다.
  *
  * 컴파일러가 쓰는 `v<버전>/units`(어느 파일이 어느 record를 쓰는지)는 내용을, `records`(이름에 내용 해시가 든다)는 이름과
- * 크기를 본다. 리더가 옆에 만드는 데이터베이스는 수집 자체가 바꾸므로 보지 않는다. 항목이 많아 디렉터리마다 요약 하나만 남긴다.
+ * 크기를 본다. 리더가 옆에 만드는 데이터베이스는 수집 자체가 바꾸므로 보지 않는다. 항목이 많아 `units`·`records` 루트마다
+ * 요약 하나만 남긴다. 요약은 순회가 끝난 뒤 한 번만 계산한다 — 하위 디렉터리마다 하면 누적 목록을 디렉터리 수만큼 다시 해시한다.
  */
-async function indexStoreEntries(store, contentHash) {
+export async function indexStoreEntries(store, contentHash, summarize = digest) {
   const label = 'swift:index-store';
   let versions;
   try { versions = (await readdir(store)).filter((name) => /^v\d+$/.test(name)).sort(); }
@@ -403,29 +404,35 @@ async function indexStoreEntries(store, contentHash) {
     throw new CaptureError('Unable to read the configured index store.');
   }
   let count = 0;
-  async function list(directory, prefix, hashContent, rows) {
+  /** 디렉터리 아래 파일을 `rows`에 모은다. 루트가 없으면 false다. */
+  async function collect(directory, prefix, hashContent, rows) {
     let children;
     try { children = await readdir(directory, { withFileTypes: true }); }
     catch (error) {
-      if (error.code === 'ENOENT' && prefix === '') return 'missing';
+      if (error.code === 'ENOENT' && prefix === '') return false;
       throw new CaptureError('Unable to read the configured index store.');
     }
     for (const child of children.sort((a, b) => (a.name < b.name ? -1 : 1))) {
       if (++count > MAX_INDEX_ENTRIES) throw new CaptureError('The index store exceeds the capture budget.');
       const path = join(directory, child.name);
       const name = `${prefix}${child.name}`;
-      if (child.isDirectory()) await list(path, `${name}/`, hashContent, rows);
+      if (child.isDirectory()) await collect(path, `${name}/`, hashContent, rows);
       else if (child.isFile()) {
         try { rows.push([name, hashContent ? await contentHash(path) : (await lstat(path)).size]); }
         catch { throw new CaptureError('The index store changed during capture.'); }
       } else throw new CaptureError('The index store must contain only regular files and directories.');
     }
-    return digest(rows);
+    return true;
+  }
+  /** 루트 하나의 요약이다. */
+  async function summary(directory, hashContent) {
+    const rows = [];
+    return await collect(directory, '', hashContent, rows) ? summarize(rows) : 'missing';
   }
   const entries = [[label, versions.length === 0 ? 'empty' : 'directory']];
   for (const version of versions) {
-    entries.push([`${label}/${version}/units`, await list(join(store, version, 'units'), '', true, [])]);
-    entries.push([`${label}/${version}/records`, await list(join(store, version, 'records'), '', false, [])]);
+    entries.push([`${label}/${version}/units`, await summary(join(store, version, 'units'), true)]);
+    entries.push([`${label}/${version}/records`, await summary(join(store, version, 'records'), false)]);
   }
   return entries;
 }

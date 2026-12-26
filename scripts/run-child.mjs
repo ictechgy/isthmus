@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { isatty } from 'node:tty';
 import { isMainThread, receiveMessageOnPort, MessageChannel, Worker, workerData } from 'node:worker_threads';
 
-import { withoutRepositorySteering } from './git-isolation.mjs';
+import { producerEnvironment } from './git-isolation.mjs';
 
 const defaultTimeout = 60_000;
 const defaultMaxBuffer = 16 * 1024 * 1024;
@@ -21,7 +21,8 @@ const supervisorRole = 'isthmus-run-child-supervisor';
  * 순서로 끝내고 호출한 스레드는 그동안 기다린다. 비대화형 POSIX 실행에서는 자식을 새 프로세스 그룹으로 띄워 그룹 전체를
  * 끝낸다. 터미널이 붙어 있으면 그룹을 나누지 않는다(나누면 Ctrl-C가 자식에게 가지 않는다).
  *
- * `env`를 주지 않으면 현재 환경에서 저장소를 바꾸는 `GIT_*`를 뺀 값을 쓴다. `input`이 없으면 stdin은 비어 있다.
+ * `env`를 주지 않으면 현재 환경에서 저장소를 바꾸는 `GIT_*`, 러너 파일 명령, 인증 토큰을 뺀 값을 쓴다. 인증이 필요한
+ * 네트워크 명령만 호출자가 `producerEnvironment(env, { credentials: true })`를 넘긴다. `input`이 없으면 stdin은 비어 있다.
  */
 export function runChild(command, arguments_, options = {}) {
   const timeout = options.timeout ?? defaultTimeout;
@@ -32,7 +33,7 @@ export function runChild(command, arguments_, options = {}) {
     execArgv: [], transferList: [port2],
     workerData: { role: supervisorRole, port: port2, signal, request: {
       command, arguments: [...arguments_], cwd: options.cwd === undefined ? undefined : String(options.cwd),
-      env: { ...(options.env ?? withoutRepositorySteering(process.env)) }, input: options.input,
+      env: { ...(options.env ?? producerEnvironment(process.env)) }, input: options.input,
       timeout, killGrace, killSignal: options.killSignal ?? 'SIGTERM', maxBuffer: options.maxBuffer ?? defaultMaxBuffer,
       stdio: options.stdio, processGroup: process.platform !== 'win32' && ![0, 1, 2].some((descriptor) => isatty(descriptor)),
     } },

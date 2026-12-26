@@ -61,7 +61,7 @@ export function snapshotTree(root, excluded = []) {
  * 수집 뒤 새로 생긴 항목을 지우고, 바뀐 추적 파일도 지운다(호출자가 `git checkout --force`로 다시 쓴다).
  * @param {string} root checkout 경로
  * @param {Map<string, string>} before 수집 전 {@link snapshotTree}
- * @param {string[]} tracked 그 commit이 추적하는 경로(`git ls-files -z`)
+ * @param {string[]} tracked 수집 **전** index가 추적하던 경로다. 수집 뒤 index를 쓰면 생산자가 `git add`한 사용자 파일을 추적 파일로 보고 지운다
  * @param {string[]} excluded 비교하지 않을 경로
  * @returns {{removed: number, unrecoverable: number}} 지운 새 항목 수와, 되돌릴 수 없는(추적하지 않던) 변경 수
  */
@@ -99,6 +99,19 @@ export function readGitMetadata({ gitDirectory, commonDirectory }) {
     ...[...new Set([gitDirectory, commonDirectory])].flatMap((directory) =>
       ['attributes', 'exclude', 'sparse-checkout'].map((name) => join(directory, 'info', name)))];
   return paths.map((path) => ({ path, content: readOptional(path) }));
+}
+
+/**
+ * index와 그 잠금 파일의 현재 내용이다. {@link restoreGitMetadata}로 되돌리면 생산자의 `git add`·`git rm --cached`가
+ * 없던 일이 되고, 끊긴 git이 남긴 잠금 파일도 지워진다.
+ * @param {string} gitDirectory worktree의 git 디렉터리
+ * @returns {{path: string, content: Buffer | undefined | null}[]}
+ */
+export function readGitIndex(gitDirectory) {
+  return ['index', 'index.lock'].map((name) => {
+    const path = join(gitDirectory, name);
+    return { path, content: readOptional(path) };
+  });
 }
 
 /** 바뀐 메타데이터 파일을 기록한 내용으로 되돌린다. 없던 파일은 지우고, 처음부터 읽을 수 없던 것은 건드리지 않는다. */
