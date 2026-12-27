@@ -509,3 +509,39 @@ test('tools/call trace는 기본 출력 상한을 적용하고 CLI와 같은 문
   const deeper = JSON.parse((await call(53, { context: contextPath, upstreamDepth: 3 })).result.content[0].text);
   assert.equal(deeper.upstreamDepth, 3);
 });
+
+test('객체가 아닌 arguments는 빈 인자로 읽지 않고 -32602로 거부한다', async () => {
+  for (const arguments_ of [[], ['a.json'], 'a.json', 1, true, null]) {
+    const response = JSON.parse((await session.handleLine(
+      request(70, 'tools/call', { name: 'check', arguments: arguments_ }),
+    ))!);
+    assert.equal(response.error?.code, -32602, JSON.stringify(arguments_));
+    assert.match(response.error.message, /arguments object/);
+  }
+});
+
+test('빈 documents는 광고한 minItems대로 -32602다', async () => {
+  const response = JSON.parse((await session.handleLine(
+    request(71, 'tools/call', { name: 'check', arguments: { documents: [] } }),
+  ))!);
+  assert.equal(response.error?.code, -32602);
+  assert.match(response.error.message, /documents needs at least \d+ items/);
+});
+
+test('Object.prototype의 이름은 스키마에 있는 인자로 통과하지 않는다', async () => {
+  for (const key of ['toString', 'constructor', 'hasOwnProperty', '__proto__']) {
+    // `__proto__`는 객체 리터럴이 아니라 JSON에서 자기 속성으로 들어온다.
+    const line = `{"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"check","arguments":`
+      + `{"documents":${JSON.stringify([dartPath, swiftPath])},"${key}":true}}}`;
+    const response = JSON.parse((await session.handleLine(line))!);
+    assert.equal(response.error?.code, -32602, key);
+    assert.equal(response.error.message, `Unknown argument: ${key}`);
+  }
+});
+
+test('check.strict와 impact 설명은 실제 동작과 같은 말을 한다', async () => {
+  const response = JSON.parse((await session.handleLine(request(73, 'tools/list')))!);
+  const tools = new Map<string, any>(response.result.tools.map((tool: { name: string }) => [tool.name, tool]));
+  assert.match(tools.get('check').inputSchema.properties.strict.description, /error-severity/);
+  assert.match(tools.get('impact').description, /v1 documents only/);
+});

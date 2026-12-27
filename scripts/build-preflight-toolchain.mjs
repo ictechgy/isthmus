@@ -3,6 +3,7 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } fro
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { producerEnvironment } from './git-isolation.mjs';
 import { runChild } from './run-child.mjs';
 
 const names = ['isthmus', 'cartograph', 'dartograph', 'kartograph'];
@@ -27,6 +28,15 @@ export function parseToolchainManifest(input) {
   return { format: input.format, version: 1, destination: input.destination, repositories };
 }
 
+/**
+ * 도구 빌드 단계의 환경이다. 러너 파일 명령과 저장소 지정 `GIT_*`는 항상 빼고, 토큰은 패키지 레지스트리에 접속하는 의존성
+ * 설치 단계(`credentials`)에만 준다.
+ */
+export function toolchainEnvironment(environment, evidence, { credentials = false } = {}) {
+  return { ...producerEnvironment(environment, { credentials }), CI: 'true', FLUTTER_SUPPRESS_ANALYTICS: 'true',
+    GIT_TERMINAL_PROMPT: '0', LLVM_PROFILE_FILE: join(evidence, 'profile-%p.profraw') };
+}
+
 /** 새 디렉터리에 source archive·실행 파일·설치된 CLI와 재사용할 명령 목록을 만든다. */
 export async function buildToolchain(input, base = process.cwd(), onStep = () => {}) {
   const config = parseToolchainManifest(input);
@@ -46,12 +56,10 @@ export async function buildToolchain(input, base = process.cwd(), onStep = () =>
   const steps = [];
   const started = performance.now();
   let created = false;
-  const environment = { ...process.env, CI: 'true', FLUTTER_SUPPRESS_ANALYTICS: 'true',
-    GIT_TERMINAL_PROMPT: '0', LLVM_PROFILE_FILE: join(evidence, 'profile-%p.profraw') };
-  async function command(label, executable, args, cwd = destination, timeout = 600_000) {
+  async function command(label, executable, args, cwd = destination, { timeout = 600_000, credentials = false } = {}) {
     onStep(label);
     const began = performance.now();
-    const result = runChild(executable, args, { cwd, timeout, env: environment, maxBuffer: 32 * 1024 * 1024 });
+    const result = runChild(executable, args, { cwd, timeout, env: toolchainEnvironment(process.env, evidence, { credentials }), maxBuffer: 32 * 1024 * 1024 });
     const log = join(evidence, `${steps.length}-${label}.log`);
     await writeFile(log, `${result.stdout ?? ''}\n${result.stderr ?? ''}`, { mode: 0o600 });
     steps.push({ label, milliseconds: Math.round(performance.now() - began), exitCode: result.status });
@@ -108,14 +116,14 @@ export async function buildToolchain(input, base = process.cwd(), onStep = () =>
       artifacts.kartographInputs = [kartograph, libraryRoot];
     }
     const dartRoot = repositories.dartograph.checkout;
-    await command('dartograph-dependencies', 'dart', ['pub', 'get'], dartRoot);
+    await command('dartograph-dependencies', 'dart', ['pub', 'get'], dartRoot, { credentials: true });
     await mkdir(join(destination, 'bin'));
     const dartograph = join(destination, 'bin/dartograph');
     await command('dartograph-build', 'dart', ['compile', 'exe', 'bin/dartograph.dart', '-o', dartograph], dartRoot);
     const dartHelp = await command('dartograph-messages-help', dartograph, ['--help']);
     if (!dartHelp.includes('--messages')) throw new Error('The dartograph commit does not support message facts.');
     const nodeRoot = repositories.isthmus.checkout;
-    await command('isthmus-dependencies', 'npm', ['ci'], nodeRoot);
+    await command('isthmus-dependencies', 'npm', ['ci'], nodeRoot, { credentials: true });
     await command('isthmus-build', 'npm', ['run', 'build'], nodeRoot);
     const packed = JSON.parse(await command('isthmus-pack', 'npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', destination], nodeRoot));
     if (packed.length !== 1 || packed[0].name !== 'isthmus-cli') throw new Error('Unexpected isthmus package artifact.');

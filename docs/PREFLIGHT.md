@@ -260,6 +260,11 @@ git 2.45 이상으로, 필요한 객체가 로컬에 있는 checkout에서 수�
 그 blob이 들어오지 않으므로, 부분 clone이 아닌 checkout을 쓰거나 신뢰하는 checkout이면 수집 전에 빠진 객체를 받아 둔다
 (예: git 2.49 이상의 `git backfill`).
 
+부모가 물려준 `GIT_DIR`·`GIT_WORK_TREE`처럼 저장소를 바꾸는 `GIT_*`는 어느 자식에도 주지 않고, git 조회는 모든 전송을 끈다. 토큰 등
+자격 증명 환경 변수는 사용자가 적은 `prepare` 명령에만 준다. base commit은 처음 한 번만 정하고, `since` 선택은
+`prepare` 뒤와 발행 직전에 다시 계산한다 — `prepare`가 만든 파일도 분석하고, 그 사이 바뀌었으면 발행하지 않는다.
+`output`, `<output>.sources.json`, `cache`는 링크를 풀어도 서로 다른 파일이어야 한다.
+
 Flutter 의존성을 준비한 후 수집기를 실행하고 생성된 JSON을 `isthmus preflight`에 전달한다.
 수집기 코드 1은 보고서가 생성됐지만 검토가 필요하다는 뜻이고, 2는 수집 실패다. CI 스크립트는
 1일 때도 context 보고서를 보존해야 한다. 외부로 올릴 artifact에 개인 경로가 있는지 검토한다.
@@ -271,7 +276,8 @@ SDK 버전 파일·producer가 로드하는 라이브러리와 설정도 inputs/
 입력 디렉터리 내부 symlink는 거부하므로 필요한 실제 소스 경로를 별도로 선언한다.
 
 소스·설정·producer 파일 내용, 명령·선택 설정, isthmus 구현, Node/OS/아키텍처 및 주요
-toolchain 환경의 해시가 키에 포함된다. 파일 추가·수정·삭제로 키가 바뀌면 prepare부터 다시
+toolchain 환경의 해시가 키에 포함된다. `indexStore`를 지정하면 그 units 내용과 records 이름·크기도 포함해,
+소스가 같아도 다시 빌드한 index에는 옛 캐시를 쓰지 않는다. 파일 추가·수정·삭제로 키가 바뀌면 prepare부터 다시
 실행한다. 수집 전후 해시가 다르면 결과를 발행하지 않는다. prepare가 lock 파일 등을 정상적으로
 갱신한 경우에는 준비가 끝난 상태부터 수집 전후를 비교한다. 빌드 명령이 실제 index를 갱신하는지는
 호출자가 책임지는 명시적 전제다. 코드 0을 임의의 빌드 설정까지 정확하다는 보증으로 삼지 않는다.

@@ -140,6 +140,13 @@ export const MAX_ROUTE_SUFFIX_COMPARISONS = 5_000_000;
  */
 const INFEASIBLE_VISITS_PER_COMPARISON = 64;
 
+/** 여러 색인과 조인이 함께 쓰는 suffix 비교 예산이다. */
+export interface SuffixBudget {
+  remaining: number;
+  /** 맞을 오프셋이 없어 비교하지 않은 방문의 누적 수다. 색인이 바뀌어도 단위에 못 미친 나머지를 잃지 않게 예산에 둔다. */
+  infeasibleVisits?: number;
+}
+
 /**
  * 한 조인에서 root↔root 정확 매칭이 쓸 수 있는 작업 단위(trie 노드 방문과 후보 평가)의 상한이다.
  *
@@ -178,6 +185,10 @@ export class RouteIndex {
   readonly #exact = createNode();
   readonly #folded = createNode();
   readonly #rootByLastLiteral = new Map<string, RouteDeclaration[]>();
+  /** 끝 슬래시를 토글한 변형의 마지막 리터럴로 묶은 `optional` root 선언이다. 원형 색인과 키가 달라 겹치지 않는다. */
+  readonly #rootByVariantLiteral = new Map<string, RouteDeclaration[]>();
+  /** 빈 끝 세그먼트를 떼면 마지막이 리터럴이 아닌(`/{}/` 등) `optional` root 선언이다. */
+  readonly #rootVariantOther: RouteDeclaration[] = [];
   readonly #rootOther: RouteDeclaration[] = [];
   /**
    * 대소문자 무시 root 선언이다. 마지막 리터럴 색인은 대소문자를 구분하므로 suffix 후보
@@ -194,19 +205,16 @@ export class RouteIndex {
    * 생성할 때 한 번 거른다. 순서는 입력 순서다.
    */
   readonly #baseSuffixPool: RouteDeclaration[] = [];
-  readonly #budget: { remaining: number };
+  readonly #budget: SuffixBudget;
   /** root↔root 정확 매칭 예산이다. 같은 조인의 모든 색인이 공유한다. */
   readonly #exactBudget: { remaining: number };
-  /** 맞을 오프셋이 없어 비교하지 않은 (호출, 선언) 방문 수다. */
-  #infeasibleVisits = 0;
-
   /**
    * 선언을 색인한다. suffix 예산과 정확 매칭 예산은 같은 조인의 모든 색인이 공유한다.
    * 정확 매칭 예산을 생략하면 이 색인만 쓰는 [MAX_ROUTE_EXACT_STEPS] 예산을 만든다.
    */
   constructor(
     declarations: readonly RouteDeclaration[],
-    budget: { remaining: number },
+    budget: SuffixBudget,
     exactBudget: { remaining: number } = { remaining: MAX_ROUTE_EXACT_STEPS },
   ) {
     this.#budget = budget;
@@ -224,9 +232,10 @@ export class RouteIndex {
       if (declaration.caseInsensitive) {
         this.#rootCaseInsensitive.push(declaration);
       } else if (last.kind === 'literal') {
-        const bucket = this.#rootByLastLiteral.get(last.value) ?? [];
-        bucket.push(declaration);
-        this.#rootByLastLiteral.set(last.value, bucket);
+        append(this.#rootByLastLiteral, last.value, declaration);
+        const variant = trailingVariants(declaration)[1]?.at(-1);
+        if (variant?.kind === 'literal') append(this.#rootByVariantLiteral, variant.value, declaration);
+        else if (variant !== undefined) this.#rootVariantOther.push(declaration);
       } else {
         this.#rootOther.push(declaration);
       }
@@ -238,16 +247,21 @@ export class RouteIndex {
    * 호출 하나를 이 선언 측과 맞춘다.
    *
    * root 호출은 root 선언과 정확 매칭하고, 경로 후보가 없을 때만 base 선언의 suffix 후보를
-   * 찾는다. base 호출은 root 선언의 suffix 후보만 찾는다(base↔base는 잇지 않는다).
+   * 찾는다. base 호출은 root 선언의 suffix 후보만 찾는다(base↔base는 잇지 않는다). 비교할 선언이 하나도
+   * 없는 base 조회도 예산을 하나 쓴다 — 같은 호출을 여러 색인에 되풀이해 묻는 비용도 공유 상한에 들게 한다(root 조회는
+   * trie 방문이 이미 센다).
    */
   match(probe: RouteProbe): RouteSideOutcome {
     if (probe.anchor === 'base') {
-      return decideSuffix(probe, this.#suffixOfRootCandidates(probe));
+      const { remaining, infeasibleVisits } = this.#budget;
+      const suffix = this.#suffixOfRootCandidates(probe);
+      if (this.#budget.remaining === remaining && this.#budget.infeasibleVisits === infeasibleVisits) this.#spend();
+      return decideSuffix(probe, suffix);
     }
     const candidates = this.#rootCandidates(probe.segments);
     if (candidates.length > 0) return decideExact(probe, candidates);
     const suffix = this.#baseSuffixCandidates(probe);
-    if (suffix.candidates.length > 0 || suffix.capped) return decideSuffix(probe, suffix);
+    if (suffix.candidates.size > 0 || suffix.capped) return decideSuffix(probe, suffix);
     return this.#nearMiss(probe) ?? { status: 'missing' };
   }
 
@@ -303,33 +317,40 @@ export class RouteIndex {
    * 호출에 비어 있지 않은 리터럴 세그먼트가 하나 이상 있어야 한다.
    */
   #suffixOfRootCandidates(probe: RouteProbe): SuffixCollection {
-    const collection: SuffixCollection = { candidates: [], capped: false };
+    const collection: SuffixCollection = { candidates: new Map(), capped: false };
     if (!hasLiteral(probe.segments)) return collection;
     const last = probe.segments.at(-1)!;
-    // 풀을 호출마다 이어 붙이지 않고 순서대로 걷는다. 순서는 리터럴 버킷 → 그 밖의 root 선언 → 대소문자 무시 선언이다.
+    // 풀을 호출마다 이어 붙이지 않고 순서대로 걷는다. 순서는 리터럴 버킷(원형, 끝 슬래시 변형) → 그 밖의 root 선언 →
+    // 대소문자 무시 선언이다. `/{}/`처럼 원형이 빈 리터럴로 끝나는 선언은 빈 리터럴 버킷에 이미 있으므로 겹치지 않게 한다.
     const pools = last.kind === 'literal'
-      ? [this.#rootByLastLiteral.get(last.value) ?? [], this.#rootOther, this.#rootCaseInsensitive]
+      ? [this.#rootByLastLiteral.get(last.value) ?? [], this.#rootByVariantLiteral.get(last.value) ?? [], this.#rootOther,
+        last.value === '' ? [] : this.#rootVariantOther, this.#rootCaseInsensitive]
       : [this.#rootSuffixPool];
     for (const pool of pools) {
       for (const declaration of pool) {
-        const [from, to] = declarationOffsets(declaration.segments, probe.segments.length);
-        if (from > to) {
-          this.#visitInfeasible();
-          continue;
-        }
-        for (let offset = from; offset <= to; offset++) {
-          this.#spend();
-          const candidate = evaluateSegments(declaration, declaration.segments.slice(offset), probe.segments,
-            declaration.caseInsensitive, offset);
-          if (candidate !== undefined) {
-            addSuffix(collection, { ...candidate, suffix: true });
-            break;
-          }
-        }
+        const candidate = this.#suffixOfRoot(declaration, probe.segments);
+        // 가려진 decl은 어느 base에서도 요청을 받지 않으므로 상한 자리를 쓰지 않는다. 비교 예산은 이미 썼다.
+        if (candidate !== undefined && declaration.unreachable !== true) addSuffix(collection, { ...candidate, suffix: true });
         if (collection.capped) return collection;
       }
     }
     return collection;
+  }
+
+  /** root 선언 하나에서 호출과 맞는 가장 긴 꼬리다. 끝 슬래시가 `optional`이면 원형 다음에 토글한 변형을 본다. */
+  #suffixOfRoot(declaration: RouteDeclaration, call: readonly RouteSegment[]): RouteCandidate | undefined {
+    let feasible = false;
+    for (const segments of trailingVariants(declaration)) {
+      const [from, to] = declarationOffsets(segments, call.length);
+      for (let offset = from; offset <= to; offset++) {
+        feasible = true;
+        this.#spend();
+        const candidate = evaluateSegments(declaration, segments.slice(offset), call, declaration.caseInsensitive, offset);
+        if (candidate !== undefined) return candidate;
+      }
+    }
+    if (!feasible) this.#visitInfeasible();
+    return undefined;
   }
 
   /**
@@ -337,33 +358,39 @@ export class RouteIndex {
    * 선언에 비어 있지 않은 리터럴 세그먼트가 하나 이상 있어야 한다.
    */
   #baseSuffixCandidates(probe: RouteProbe): SuffixCollection {
-    const collection: SuffixCollection = { candidates: [], capped: false };
+    const collection: SuffixCollection = { candidates: new Map(), capped: false };
     for (const declaration of this.#baseSuffixPool) {
-      const [from, to] = callOffsets(declaration.segments, probe.segments.length);
-      if (from > to) {
-        this.#visitInfeasible();
-        continue;
-      }
-      for (let offset = from; offset <= to; offset++) {
-        this.#spend();
-        const candidate = evaluateSegments(declaration, declaration.segments, probe.segments.slice(offset),
-          declaration.caseInsensitive);
-        if (candidate !== undefined) {
-          // 호출 세그먼트에 맞춰 비교하도록, 알 수 없는 base가 차지한 앞자리를 가장 낮은 순위로 채운다.
-          const ranks = [...Array.from({ length: offset }, () => RANK_UNKNOWN_BASE), ...candidate.ranks];
-          addSuffix(collection, { ...candidate, ranks, suffix: true });
-          break;
-        }
-      }
+      const candidate = this.#baseSuffixOf(declaration, probe.segments);
+      if (candidate !== undefined) addSuffix(collection, candidate);
       if (collection.capped) break;
     }
     return collection;
   }
 
+  /** base 선언 하나가 호출의 꼬리와 맞는 결과다. 끝 슬래시가 `optional`이면 원형 다음에 토글한 변형을 본다. */
+  #baseSuffixOf(declaration: RouteDeclaration, call: readonly RouteSegment[]): RouteCandidate | undefined {
+    let feasible = false;
+    for (const segments of trailingVariants(declaration)) {
+      const [from, to] = callOffsets(segments, call.length);
+      for (let offset = from; offset <= to; offset++) {
+        feasible = true;
+        this.#spend();
+        const candidate = evaluateSegments(declaration, segments, call.slice(offset), declaration.caseInsensitive);
+        if (candidate !== undefined) {
+          // 호출 세그먼트에 맞춰 비교하도록, 알 수 없는 base가 차지한 앞자리를 가장 낮은 순위로 채운다.
+          const ranks = [...Array.from({ length: offset }, () => RANK_UNKNOWN_BASE), ...candidate.ranks];
+          return { ...candidate, ranks, suffix: true };
+        }
+      }
+    }
+    if (!feasible) this.#visitInfeasible();
+    return undefined;
+  }
+
   /** 맞을 오프셋이 없는 방문을 센다. [INFEASIBLE_VISITS_PER_COMPARISON]번마다 공유 예산을 하나 쓴다. */
   #visitInfeasible(): void {
-    this.#infeasibleVisits += 1;
-    if (this.#infeasibleVisits % INFEASIBLE_VISITS_PER_COMPARISON === 0) this.#spend();
+    this.#budget.infeasibleVisits = (this.#budget.infeasibleVisits ?? 0) + 1;
+    if (this.#budget.infeasibleVisits % INFEASIBLE_VISITS_PER_COMPARISON === 0) this.#spend();
   }
 
   /** 공유 정확 매칭 예산을 하나 쓴다. 다 쓰면 실패한다. */
@@ -387,7 +414,8 @@ function preferCompatible(probe: RouteProbe, declarations: readonly RouteDeclara
 
 /** suffix 후보 수집 결과다. */
 interface SuffixCollection {
-  readonly candidates: RouteCandidate[];
+  /** 선언 id별 후보다. 끝 슬래시 변형 때문에 한 선언이 두 버킷에서 나와도 상한 자리는 하나만 쓴다. */
+  readonly candidates: Map<number, RouteCandidate>;
   capped: boolean;
 }
 
@@ -428,11 +456,12 @@ function endsWithCatchAll(segments: readonly RouteSegment[]): boolean {
 
 /** 후보를 추가하고 서로 다른 선언이 상한을 넘으면 표시한다. */
 function addSuffix(collection: SuffixCollection, candidate: RouteCandidate): void {
-  if (collection.candidates.length >= MAX_ROUTE_SUFFIX_CANDIDATES) {
+  if (collection.candidates.has(candidate.declaration.id)) return;
+  if (collection.candidates.size >= MAX_ROUTE_SUFFIX_CANDIDATES) {
     collection.capped = true;
     return;
   }
-  collection.candidates.push(candidate);
+  collection.candidates.set(candidate.declaration.id, candidate);
 }
 
 /** 같은 선언이 두 경로(정확·접은)로 찾아지면 하나만 남긴다. */
@@ -468,37 +497,80 @@ function decideExact(probe: RouteProbe, candidates: readonly RouteCandidate[]): 
 }
 
 /**
+ * method가 맞는 후보 중 구체성을 비교할 후보다.
+ *
+ * 반드시 닿는 후보가 있으면 그것들만 비교한다. 거르는 기준은 품질 표시인 `paramToLiteral`이 아니라 `conditional`이다 —
+ * 호출 리터럴이 decl 부분 세그먼트에 맞은 후보(`/files/a.json` ↔ `/files/{}.json`)는 값이 확정돼 있어 `{}`보다
+ * 구체적인 후보로 겨뤄야 한다. 없으면 호출 파라미터에 기대지 않는 정규식 제약 후보(호출 `{}` ↔ decl `{re}`)가 decl
+ * 리터럴에 기대는 조건부 후보보다 앞선다. 그 비교는 증명되지 않으므로 `proven`이 거짓이다. 그것도 없으면 증명 가능한
+ * 조건부 후보, 마지막으로 증명 불가 후보 전부다.
+ */
+function specificityTier(compatible: readonly RouteCandidate[]): { tier: readonly RouteCandidate[]; proven: boolean } {
+  const definite = compatible.filter(isDefinite);
+  if (definite.length > 0) return { tier: definite, proven: true };
+  const constrainedParams = compatible.filter(isConstrainedDirect);
+  if (constrainedParams.length > 0) return { tier: constrainedParams, proven: false };
+  const provable = compatible.filter(({ unprovable }) => !unprovable);
+  return provable.length > 0 ? { tier: provable, proven: true } : { tier: compatible, proven: false };
+}
+
+/**
+ * 최상위 템플릿의 match 대상이다. narrowed·경로 제약만 다른 같은 템플릿의 decl은 순위가 낮아도 모두 대상이다(평가하지
+ * 않은 정규식 제약 decl 포함). catch-all 접두사 decl은 같은 템플릿의 명시적 decl이 이기면 대상이 아니다.
+ */
+function templateTargets(
+  tier: readonly RouteCandidate[],
+  best: readonly RouteCandidate[],
+  compatible: readonly RouteCandidate[],
+): RouteDeclaration[] {
+  const templates = new Set(best.map(({ declaration }) => declaration.template));
+  const explicit = new Set(best.filter(({ declaration }) => !declaration.catchAllPrefix)
+    .map(({ declaration }) => declaration.template));
+  const eligible = new Set([...tier, ...compatible.filter(isConstrainedDirect)]);
+  return uniqueDeclarations(compatible.filter((candidate) => eligible.has(candidate) &&
+    templates.has(candidate.declaration.template) &&
+    !(candidate.declaration.catchAllPrefix && explicit.has(candidate.declaration.template)))
+    .map(({ declaration }) => declaration));
+}
+
+/**
+ * 이긴 후보와 템플릿이 다르지만 값에 따라 요청을 먼저 받을 수 있는 정규식 제약 후보다. `minimumOrder`가 1이면 더 구체적인
+ * 후보만, 0이면 순위가 같은 후보도 고른다.
+ */
+function constrainedRivals(compatible: readonly RouteCandidate[], best: readonly RouteCandidate[], minimumOrder: 0 | 1): RouteCandidate[] {
+  const templates = new Set(best.map(({ declaration }) => declaration.template));
+  return compatible.filter((candidate) => isConstrainedDirect(candidate) &&
+    !templates.has(candidate.declaration.template) && compareRanks(candidate.ranks, best[0]!.ranks) >= minimumOrder);
+}
+
+/**
  * method가 맞는 구체성 후보에서 match·모호를 가린다(`decideExact`의 구체성 규칙).
  *
- * 증명 가능한 후보 중 호출 파라미터를 decl 리터럴에 기대지 않은 후보가 있으면 그것들만, 없으면 param-to-literal
- * 후보로 구체성 최상위를 고른다.
+ * 정규식 제약 decl은 비교에서 빠지지만, 이긴 decl보다 구체적이면 값에 따라 요청을 먼저 받을 수 있다(`/orders/{re}`와
+ * `/orders/{**}`). 그런 decl은 함께 match 대상에 넣고 품질을 증명되지 않은 결합으로 낮춘다 — 등록 순서 규칙이 앞선
+ * 정규식 후보를 다루는 방식과 같다.
  */
 function decideSpecificity(probe: RouteProbe, compatible: readonly RouteCandidate[]): RouteSideOutcome {
-  const provable = compatible.filter(({ unprovable }) => !unprovable);
-  const direct = provable.filter(({ paramToLiteral }) => !paramToLiteral);
-  const tier = direct.length > 0 ? direct : provable;
-  if (tier.length === 0) {
+  const { tier, proven } = specificityTier(compatible);
+  if (!proven) {
     return {
       status: 'matched',
-      quality: compatible.some(({ regexConstrained }) => regexConstrained)
-        ? 'param-to-literal-constrained'
-        : 'param-to-literal',
-      targets: uniqueDeclarations(compatible.map(({ declaration }) => declaration)),
+      quality: unprovenQuality(tier),
+      targets: uniqueDeclarations(tier.map(({ declaration }) => declaration)),
     };
   }
   const best = topRanked(tier);
   const templates = new Set(best.map(({ declaration }) => declaration.template));
+  const preceding = constrainedRivals(compatible, best, 1);
   if (templates.size > 1) {
-    return { status: 'ambiguous', targets: uniqueDeclarations(best.map(({ declaration }) => declaration)), capped: false };
+    return { status: 'ambiguous', targets: uniqueDeclarations([...preceding, ...best].map(({ declaration }) => declaration)), capped: false };
   }
-  // narrowed·경로 제약만 다른 같은 템플릿의 decl은 순위가 낮아도 모두 match 대상이다.
+  const targets = templateTargets(tier, best, compatible);
+  if (preceding.length === 0) return { status: 'matched', quality: candidateQuality(probe, best[0]!), targets };
   return {
     status: 'matched',
-    quality: candidateQuality(probe, best[0]!),
-    // catch-all 접두사 decl은 같은 템플릿의 명시적 decl이 이기면 match 대상이 아니다.
-    targets: uniqueDeclarations(tier.filter(({ declaration }) => templates.has(declaration.template) &&
-      (!declaration.catchAllPrefix || best.some((candidate) => candidate.declaration.catchAllPrefix)))
-      .map(({ declaration }) => declaration)),
+    quality: unprovenQuality(preceding),
+    targets: uniqueDeclarations([...preceding.map(({ declaration }) => declaration), ...targets]),
   };
 }
 
@@ -517,16 +589,25 @@ function isDefinite(candidate: RouteCandidate): boolean {
   return !candidate.unprovable && !candidate.conditional;
 }
 
-/** 단위의 근거 강도다. 2: 반드시 닿는 후보, 1: 증명 가능한 조건부 후보만, 0: 증명 불가 후보만. */
+/** 정규식 제약만 증명하지 못한 후보다: 호출 쪽 미정 값이 decl 리터럴·부분 세그먼트에 기대지 않는다. */
+function isConstrainedDirect(candidate: RouteCandidate): boolean {
+  return candidate.regexConstrained && !candidate.conditional;
+}
+
+/**
+ * 단위의 근거 강도다. 3: 반드시 닿는 후보, 2: 정규식 제약만 증명하지 못한 후보, 1: 증명 가능한 조건부 후보만,
+ * 0: 그 밖의 증명 불가 후보만.
+ */
 function unitStrength(candidates: readonly RouteCandidate[]): number {
-  if (candidates.some(isDefinite)) return 2;
+  if (candidates.some(isDefinite)) return 3;
+  if (candidates.some(isConstrainedDirect)) return 2;
   return candidates.some(({ unprovable }) => !unprovable) ? 1 : 0;
 }
 
 /**
  * registration-order decl이 섞인 root 후보(모두 method가 맞음)에서 결과를 정한다.
  *
- * 1) 후보를 디스패치 단위로 나누고, 근거 강도(반드시 닿음 > 조건부 > 증명 불가)가 가장 높은 단위만 남긴다 — 한
+ * 1) 후보를 디스패치 단위로 나누고, 근거 강도(반드시 닿음 > 정규식 제약 > 조건부 > 증명 불가)가 가장 높은 단위만 남긴다 — 한
  *    단위 안에서 조건부 후보보다 반드시 닿는 후보를 고르는 구체성 규칙과 같은 방향이다.
  * 2) 남은 단위가 하나면 그 단위의 규칙(구체성 또는 등록 순서)으로 정한다.
  * 3) 둘 이상이면 서로 순서를 비교할 근거가 없으므로 모호함이다. 모두 증명 불가 후보뿐이면 구체성 규칙처럼 모호함으로
@@ -536,23 +617,23 @@ function unitStrength(candidates: readonly RouteCandidate[]): number {
 function decideAcrossUnits(probe: RouteProbe, compatible: readonly RouteCandidate[]): RouteSideOutcome {
   const units = new Map<string, RouteCandidate[]>();
   for (const candidate of compatible) {
-    const key = dispatchUnit(candidate.declaration);
-    units.set(key, [...(units.get(key) ?? []), candidate]);
+    append(units, dispatchUnit(candidate.declaration), candidate);
   }
-  const strength = Math.max(...[...units.values()].map(unitStrength));
+  let strength = 0;
+  for (const candidates of units.values()) strength = Math.max(strength, unitStrength(candidates));
   const kept = [...units.entries()].filter(([, candidates]) => unitStrength(candidates) === strength);
   if (kept.length === 1) {
     const [key, candidates] = kept[0]!;
     return key === 'specificity' ? decideSpecificity(probe, candidates) : decideRegistration(probe, candidates);
   }
-  const candidates = kept.flatMap(([, unitCandidates]) => unitCandidates);
-  if (strength === 0) {
-    return { status: 'matched', quality: unprovenQuality(candidates), targets: uniqueDeclarations(candidates.map(({ declaration }) => declaration)) };
-  }
   const targets = kept.flatMap(([key, unitCandidates]) => {
     const outcome = key === 'specificity' ? decideSpecificity(probe, unitCandidates) : decideRegistration(probe, unitCandidates);
     return outcome.status === 'matched' || outcome.status === 'ambiguous' ? outcome.targets : [];
   });
+  if (strength === 0 || strength === 2) {
+    const quality = unprovenQuality(kept.flatMap(([, unitCandidates]) => unitCandidates));
+    return { status: 'matched', quality, targets: uniqueDeclarations(targets) };
+  }
   return { status: 'ambiguous', targets: uniqueDeclarations(targets), capped: false };
 }
 
@@ -570,7 +651,8 @@ function unprovenQuality(candidates: readonly RouteCandidate[]): RouteMatchQuali
  *   않는 요청은 다음 등록으로 넘어감)는 호출을 먼저 받았을 수 있어 함께 match 대상으로 둔다. 앞의 증명 불가 후보가
  *   있으면 품질을 증명되지 않은 결합으로 낮춘다. 앞 index의 조건부 후보(호출 파라미터가 decl 리터럴과 같을 때만
  *   닿음)는 구체성 규칙과 같이 건너뛴다.
- * - 멈출 후보가 없으면: 반드시 닿는(narrowed) 후보가 있으면 지나온 후보 전부가 match 대상이고, 없으면 모든 후보가
+ * - 멈출 후보가 없으면: 반드시 닿는(narrowed) 후보나 정규식 제약만 증명하지 못한 후보가 있으면 지나온 후보 전부가 match
+ *   대상이고, 없으면 모든 후보가
  *   match 대상이다. 이때 조건부 후보의 템플릿이 둘 이상이면 호출 값에 따라 받는 decl이 달라지므로 모호함이다(구체성
  *   규칙의 param-to-literal 동률과 같다).
  */
@@ -599,6 +681,9 @@ function decideRegistration(probe: RouteProbe, candidates: readonly RouteCandida
       targets: uniqueDeclarations(passed.map(({ declaration }) => declaration)),
     };
   }
+  if (passed.some(isConstrainedDirect)) {
+    return { status: 'matched', quality: unprovenQuality(passed), targets: uniqueDeclarations(passed.map(({ declaration }) => declaration)) };
+  }
   const declarations = uniqueDeclarations(candidates.map(({ declaration }) => declaration));
   const conditionalTemplates = new Set(candidates.filter(({ unprovable }) => !unprovable)
     .map(({ declaration }) => declaration.template));
@@ -619,35 +704,36 @@ function registrationQuality(probe: RouteProbe, earlier: readonly RouteCandidate
  * 따른다. 그래서 root↔root와 같은 규칙으로 구체성 최상위를 고른다: method가 맞는 후보 중
  * 증명 가능한 후보, 그중 호출 파라미터를 decl 리터럴에 기대지 않은 후보를 먼저 보고, 순위는
  * 호출 세그먼트에 맞춰 비교한다. 최상위가 한 템플릿일 때만 `suffix` match이고 동률이면 모호하다.
+ * 이긴 decl보다 구체적인 정규식 제약 decl은 root↔root와 같이 함께 대상에 넣는다.
  * 증명 불가 후보만 남으면 템플릿이 하나일 때만 match다. 상한을 넘으면 모호하다. suffix 위의
  * method 불일치는 error 근거가 아니다.
  */
 function decideSuffix(probe: RouteProbe, collection: SuffixCollection): RouteSideOutcome {
   // 등록 순서는 같은 요청을 두고 다투는 decl 사이에서만 뜻이 있고, suffix 후보는 알 수 없는 base 때문에 서로 다른
   // 요청일 수 있어 순서로 고르지 않는다. 대신 어떤 요청도 받지 못하는(가려진) decl은 어느 base에서도 호출을 받지
-  // 않으므로 후보에서 빼고, 나머지는 문서화된 구체성 규칙으로 정한다(suffix는 error 근거가 아니다).
-  collection = { ...collection, candidates: collection.candidates.filter(({ declaration }) => declaration.unreachable !== true) };
-  const compatible = collection.candidates.filter(({ declaration }) =>
+  // 않으므로 수집할 때 빠져 있고, 나머지는 문서화된 구체성 규칙으로 정한다(suffix는 error 근거가 아니다).
+  const candidates = [...collection.candidates.values()];
+  const compatible = candidates.filter(({ declaration }) =>
     methodQuality(probe.method, declaration.method) !== undefined);
   if (collection.capped) {
     return { status: 'ambiguous', targets: uniqueDeclarations(compatible.map(({ declaration }) => declaration)), capped: true };
   }
-  if (collection.candidates.length === 0) return { status: 'missing' };
+  if (candidates.length === 0) return { status: 'missing' };
   if (compatible.length === 0) {
     return {
       status: 'method-mismatch',
-      candidates: uniqueDeclarations(collection.candidates.map(({ declaration }) => declaration)),
+      candidates: uniqueDeclarations(candidates.map(({ declaration }) => declaration)),
       provable: false,
     };
   }
-  const provable = compatible.filter(({ unprovable }) => !unprovable);
-  const direct = provable.filter(({ paramToLiteral }) => !paramToLiteral);
-  const tier = direct.length > 0 ? direct : provable;
-  const best = tier.length > 0 ? topRanked(tier) : compatible;
+  const { tier, proven } = specificityTier(compatible);
+  const best = proven ? topRanked(tier) : tier;
   const templates = new Set(best.map(({ declaration }) => declaration.template));
-  const targets = uniqueDeclarations((tier.length > 0 ? tier : compatible)
-    .filter(({ declaration }) => templates.has(declaration.template)).map(({ declaration }) => declaration));
-  if (templates.size > 1) return { status: 'ambiguous', targets, capped: false };
+  const competing = proven ? constrainedRivals(compatible, best, 0) : [];
+  const targets = uniqueDeclarations([...competing.map(({ declaration }) => declaration), ...templateTargets(tier, best, compatible)]);
+  // 순위가 같은 정규식 decl은 base가 달라 서로 다른 요청일 수 있다 — 정규식이 없는 동률과 같이 모호하다.
+  const tied = competing.some(({ ranks }) => compareRanks(ranks, best[0]!.ranks) === 0);
+  if (templates.size > 1 || tied) return { status: 'ambiguous', targets, capped: false };
   return { status: 'matched', quality: 'suffix', targets };
 }
 
@@ -720,7 +806,6 @@ interface SegmentResult {
   /** 호출 쪽 미정 값(`{}`·부분 세그먼트)이 decl 리터럴·부분 세그먼트에 기댔다. */
   readonly conditional?: boolean;
   readonly unprovable: boolean;
-  readonly regexConstrained: boolean;
 }
 
 /**
@@ -752,6 +837,7 @@ export function evaluateSegments(
       if (remaining.length === 0) return undefined;
       const onlyEmpty = remaining.length === 1 && remaining[0]!.kind === 'literal' && remaining[0]!.value === '';
       unprovable ||= onlyEmpty;
+      regexConstrained ||= declaration.constraints.get(index + offset) === 'regex';
       ranks.push(RANK_CATCH_ALL);
       catchAll = true;
       callIndex = callSegments.length;
@@ -759,13 +845,15 @@ export function evaluateSegments(
     }
     const callSegment = callSegments[callIndex];
     if (callSegment === undefined) return undefined;
-    const result = matchSegment(declSegment, callSegment, declaration.constraints.get(index + offset), fold);
+    const constraint = declaration.constraints.get(index + offset);
+    const result = matchSegment(declSegment, callSegment, constraint, fold);
     if (result === undefined) return undefined;
+    // 정규식은 평가하지 않으므로 호출이 리터럴·`{}`·부분 세그먼트 중 무엇이든 증명 불가다.
+    regexConstrained ||= constraint === 'regex' && declSegment.kind !== 'literal';
     ranks.push(result.rank);
     paramToLiteral ||= result.paramToLiteral;
     conditional ||= result.conditional === true;
     unprovable ||= result.unprovable;
-    regexConstrained ||= result.regexConstrained;
     callIndex += 1;
   }
   if (callIndex !== callSegments.length) return undefined;
@@ -819,7 +907,7 @@ function matchSegment(
     if (!compatible) return undefined;
     return {
       rank: declSegment.kind === 'literal' ? RANK_LITERAL : RANK_PARTIAL,
-      paramToLiteral: true, conditional: true, unprovable: true, regexConstrained: false,
+      paramToLiteral: true, conditional: true, unprovable: true,
     };
   }
   return undefined;
@@ -827,17 +915,16 @@ function matchSegment(
 
 /** 증명 가능한 결과다. */
 function plain(rank: number): SegmentResult {
-  return { rank, paramToLiteral: false, unprovable: false, regexConstrained: false };
+  return { rank, paramToLiteral: false, unprovable: false };
 }
 
 /**
  * 파라미터 자리에 온 리터럴 값에 경로 제약을 적용한다.
  *
  * 닫힌 종류는 값이 명백히 어길 때만 후보에서 뺀다(퍼센트 인코딩이 있으면 해석하지 않고
- * 남긴다). 정규식은 평가하지 않고 증명 불가 후보로 둔다.
+ * 남긴다). 정규식은 평가하지 않는다 — 호출자가 증명 불가 후보로 표시한다.
  */
 function constrained(value: string, constraint: RouteParamConstraint['kind'] | undefined, baseRank: number): SegmentResult | undefined {
-  if (constraint === 'regex') return { rank: baseRank, paramToLiteral: false, unprovable: true, regexConstrained: true };
   if (!isClosedKind(constraint)) return plain(baseRank);
   if (!value.includes('%') && clearlyViolates(value, constraint)) return undefined;
   return plain(baseRank === RANK_PARAM ? RANK_CONSTRAINED : baseRank);
@@ -913,6 +1000,13 @@ function foldSegments(segments: readonly RouteSegment[]): RouteSegment[] {
   });
 }
 
+/** Map의 목록에 값 하나를 더한다. 목록을 복사하지 않아 같은 키가 많아도 선형이다. */
+function append<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+  const group = map.get(key);
+  if (group === undefined) map.set(key, [value]);
+  else group.push(value);
+}
+
 /** Map 값 목록을 하나로 편다. */
 function allValues<T>(map: ReadonlyMap<string, readonly T[]>): T[] {
   return [...map.values()].flat();
@@ -979,9 +1073,10 @@ function walk(
   const found: Array<readonly [RouteDeclaration, readonly RouteSegment[]]> = [];
   const visit = (node: TrieNode, index: number): void => {
     step();
-    if (index < segments.length) found.push(...node.catchAll);
+    // 한 노드의 선언 수에는 상한이 없으므로 인자로 펼치지 않는다(호출 스택 한도).
+    if (index < segments.length) for (const entry of node.catchAll) found.push(entry);
     if (index === segments.length) {
-      found.push(...node.terminal);
+      for (const entry of node.terminal) found.push(entry);
       return;
     }
     const segment = segments[index]!;

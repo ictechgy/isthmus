@@ -440,6 +440,21 @@ test('trace 구성은 한쪽 http 문서만으로도 조인하지만 strict 구�
   assert.equal(joinBridgeDocuments(documents, { composition: 'trace' }).routes?.scopes.length, 1);
 });
 
+test('원문인지 escape인지 모르는 dart 컬럼은 같은 철자의 선언으로 잇지 않는다', () => {
+  const columns = (platform: string) => report((value) => {
+    value.docs.persistence.platform = platform;
+    const base = value.docs.persistence.facts.find(({ channel }: { channel: string }) => channel.endsWith('users'));
+    value.docs.persistence.facts.push({ ...base, method: 'a%2Eb', location: { path: 'lib/users.x', line: 8, column: 1 } });
+    value.docs.sql.facts.push({ kind: 'relation-decl', channel: 'main.users', method: 'a%2Eb', dynamic: false,
+      symbol: { qualifiedName: 'main.users.a%2Eb', usr: 'main.users.a%2Eb' } });
+    value.context.selection = { relations: ['main.users'] };
+  });
+  const resolved = (document: ReturnType<typeof report>) => document.chains[0]?.relationUses.map(({ resolved: found }) => found?.column);
+  assert.ok(resolved(columns('python'))?.includes('a%2Eb'));
+  assert.ok(!resolved(columns('dart'))?.includes('a%2Eb'));
+  assert.ok(columns('dart').gaps.some(({ code, detail }) => code === 'column-use-without-decl' && /percent-escaped/.test(detail)));
+});
+
 test('조인하지 못한 relation-use와 모호한 선택은 hop 대신 gap이다', () => {
   const unjoined = report((value) => {
     const base = value.docs.persistence.facts[0];

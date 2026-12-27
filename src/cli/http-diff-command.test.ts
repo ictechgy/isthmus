@@ -78,6 +78,29 @@ test('workspace: 매니페스트 기준 상대 경로를 읽고 before는 선언
   assert.equal(seen.filter((path) => path === '/fx/workspace/client/android.http.json').length, 1);
 });
 
+test('workspace: 범위 밖 서비스가 있어도 service를 밝힌 호출의 삭제는 --strict를 막는다', async () => {
+  const project = '/work/example';
+  const document = (roles: string[], facts: object[]) => JSON.stringify({ format: 'bridge-facts', version: 1, tool: { name: 'synthetic', version: '1' },
+    generatedAt: '2026-12-27T00:00:00Z', platform: 'js', target: 'http', project, limitations: [], roles, ...(roles[0] === 'server' ? { dispatch: 'specificity' } : {}), facts });
+  const route = (kind: string, channel: string, service?: string) => ({ kind, method: 'GET', channel, dynamic: false, pathAnchor: 'root',
+    ...(service === undefined ? {} : { service }), location: { path: 'app.ts', line: 1, column: 1 } });
+  const manifest = (server: string) => JSON.stringify({ format: 'isthmus-workspace', version: 1,
+    members: [{ name: 'api', project, revision: 'r1', documents: [server] }, { name: 'app', project, revision: 'r1', documents: ['client.json'] }],
+    links: [{ name: 'app-api', client: 'app', server: 'api', match: { services: ['api'] } }] });
+  const kept = [route('route-decl', '/ping', 'api'), route('route-decl', '/health', 'billing')];
+  const overrides = (extra: object[]) => ({ 'before.json': manifest('old.json'), 'after.json': manifest('new.json'),
+    'old.json': document(['server'], [route('route-decl', '/x', 'api'), ...kept]), 'new.json': document(['server'], [...kept, ...extra]),
+    'client.json': document(['client'], [route('route-call', '/x', 'api')]) });
+  const args = ['diff', '--http', '--before', '/fx/before.json', '--after', '/fx/after.json', '--strict'];
+  const broken = await runDiffCommand(args, reader(overrides([])));
+  assert.equal(broken.exitCode, 1, broken.standardError);
+  assert.equal(JSON.parse(broken.standardOutput).summary.provenBrokenCalls, 1);
+  // 서비스를 밝히지 않은 선언이 그 호출을 받을 수 있으면 확정하지 않는다.
+  const mixed = await runDiffCommand(args, reader(overrides([route('route-decl', '/x')])));
+  assert.equal(mixed.exitCode, 0, mixed.standardError);
+  assert.equal(JSON.parse(mixed.standardOutput).summary.provenBrokenCalls, 0);
+});
+
 test('입력 구성 오류는 원인 문구와 코드 2이고 stdout을 비운다', async () => {
   const manifest = JSON.parse(files.get('workspace/before.workspace.json')!);
   const cases: Array<[string[], Record<string, string>, RegExp]> = [

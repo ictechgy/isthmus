@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { buildToolchain, parseToolchainManifest } from './build-preflight-toolchain.mjs';
+import { buildToolchain, parseToolchainManifest, toolchainEnvironment } from './build-preflight-toolchain.mjs';
 
 const manifest = (root) => ({ format: 'isthmus-toolchain-build', version: 1, destination: join(root, 'built'),
   repositories: Object.fromEntries(['isthmus', 'cartograph', 'dartograph'].map((name) => [name,
@@ -19,6 +19,15 @@ test('도구 구축은 세 저장소의 고정 commit과 별도 출력 경로를
     { ...manifest('/test'), repositories: { ...manifest('/test').repositories, cartograph: { path: '/test', revision: 'main' } } },
     { ...manifest('/test'), repositories: { isthmus: manifest('/test').repositories.isthmus } },
   ]) assert.throws(() => parseToolchainManifest(input));
+});
+
+test('도구 빌드 환경은 러너 파일 명령을 항상 빼고 토큰은 의존성 설치에만 준다', () => {
+  const parent = { PATH: '/bin', GITHUB_ENV: 'x', GITHUB_PATH: 'x', GITHUB_OUTPUT: 'x', GIT_DIR: '/other/.git', GH_TOKEN: 't',
+    GITHUB_TOKEN: 't', NPM_TOKEN: 't', NODE_AUTH_TOKEN: 't' };
+  const own = ['CI', 'FLUTTER_SUPPRESS_ANALYTICS', 'GIT_TERMINAL_PROMPT', 'LLVM_PROFILE_FILE'];
+  assert.deepEqual(Object.keys(toolchainEnvironment(parent, '/evidence')).sort(), [...own, 'PATH'].sort());
+  assert.deepEqual(Object.keys(toolchainEnvironment(parent, '/evidence', { credentials: true })).sort(),
+    [...own, 'PATH', 'GH_TOKEN', 'GITHUB_TOKEN', 'NPM_TOKEN', 'NODE_AUTH_TOKEN'].sort());
 });
 
 test('Android 도구 구축은 Swift 저장소 없이 Kotlin producer를 선택할 수 있다', () => {

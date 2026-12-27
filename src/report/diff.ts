@@ -3,6 +3,7 @@ import {
   isBridgeCallerDocument,
   isBridgeDomainDocument,
   isBridgeReceiverDocument,
+  isReceiverPlatform,
 } from '../exchange/parse.ts';
 import { compareStrings } from '../compare.ts';
 import type {
@@ -12,7 +13,7 @@ import type {
   MatchedMethod,
 } from '../join/join.ts';
 import { BridgeJoinValidationError, isBridgeJoinDeferred, joinBridgeDocuments } from '../join/join.ts';
-import type { BridgeMessageDocument } from '../exchange/messages.ts';
+import type { BridgeMessageDocument, BridgeMessageTransport } from '../exchange/messages.ts';
 import type { MessageBridgeJoin, MessageBridgeRoute } from '../join/messages.ts';
 import { joinMessageBridges } from '../join/messages.ts';
 import type { CheckIssue } from './check-report.ts';
@@ -26,6 +27,8 @@ export interface DiffProducerVersion {
   readonly version: string;
   readonly generatedAt: string;
   readonly sourceModifiedAt?: string;
+  /** v2 메시지 문서에만 있다. 같은 도구가 전송 방식마다 문서를 따로 낸다. */
+  readonly transport?: BridgeMessageTransport;
 }
 
 /**
@@ -79,7 +82,7 @@ export interface BridgeDiffDocument {
  * 동일 프로젝트의 관찰 결과를 비교하며 삭제 안전성이나 rename을 추측하지 않는다.
  *
  * `beforeMessages`·`afterMessages`를 주면 Basic·Event v2 경계도 비교한다. 두 스냅샷
- * 모두 있어야 하며 transport 집합이 같아야 한다 — 한쪽만 있으면 관찰 차이가 아니라
+ * 모두 있어야 하며 transport·플랫폼·도구별 문서 구성이 같아야 한다 — 다르면 관찰 차이가 아니라
  * 입력 구성 차이다.
  */
 export function createBridgeDiff(
@@ -90,6 +93,7 @@ export function createBridgeDiff(
 ): BridgeDiffDocument {
   validateSnapshots(before, after);
   validateMessageSnapshots(beforeMessages, afterMessages);
+  validateNativeLanguage([...before, ...after], [...(beforeMessages ?? []), ...(afterMessages ?? [])]);
   const project = before[0]?.project ?? after[0]!.project;
   const oldJoin = joinBridgeDocuments(before);
   const newJoin = joinBridgeDocuments(after);
@@ -158,7 +162,10 @@ export function createBridgeDiff(
       added: difference(newReport.limitations, oldReport.limitations, limitationKey),
       removed: difference(oldReport.limitations, newReport.limitations, limitationKey),
     },
-    producers: { before: producerVersions(before), after: producerVersions(after) },
+    producers: {
+      before: producerVersions([...before, ...(beforeMessages ?? [])]),
+      after: producerVersions([...after, ...(afterMessages ?? [])]),
+    },
   };
 }
 
@@ -182,10 +189,10 @@ function messageBoundaryKey(route: MessageBridgeRoute): string {
 }
 
 /**
- * v2 입력은 두 스냅샷 모두 있거나 모두 없어야 하며, transport 집합이 같아야 한다.
+ * v2 입력은 두 스냅샷 모두 있거나 모두 없어야 하며, transport·플랫폼·도구별 문서 구성이 같아야 한다.
  *
- * 한쪽에만 v2가 있으면 그 transport의 경계 전부가 추가·삭제로 보인다 — 관찰 차이가
- * 아니라 입력 구성 차이므로 입력 오류로 거부한다.
+ * 한쪽에만 문서가 있거나 수신 언어가 바뀌면 그 경계 전부가 추가·삭제로 보인다 — 관찰 차이가
+ * 아니라 입력 구성 차이므로 입력 오류로 거부한다. 도구 버전과 생성 시각의 차이는 허용한다.
  */
 function validateMessageSnapshots(
   before: readonly BridgeMessageDocument[] | undefined,
@@ -202,6 +209,27 @@ function validateMessageSnapshots(
   if (transports(before) !== transports(after)) {
     throw new BridgeJoinValidationError(
       'Diff message inputs must observe the same transports in both snapshots.',
+    );
+  }
+  const inventory = (docs: readonly BridgeMessageDocument[]): string =>
+    JSON.stringify(docs.map((doc) => JSON.stringify([doc.transport, doc.platform, doc.tool.name])).sort(compareStrings));
+  if (inventory(before) !== inventory(after)) {
+    throw new BridgeJoinValidationError(
+      'Diff message inputs must have matching caller/native producer inventories for each transport in both '
+      + 'snapshots; rebuild both snapshots with the same producers.',
+    );
+  }
+}
+
+/** v1과 v2 수신 문서를 통틀어 두 시점의 native 언어가 하나인지 확인한다. */
+function validateNativeLanguage(
+  documents: readonly BridgeFactsDocument[], messages: readonly BridgeMessageDocument[],
+): void {
+  const languages = new Set([...documents.filter(isBridgeReceiverDocument), ...messages]
+    .map(({ platform }) => platform).filter(isReceiverPlatform));
+  if (languages.size > 1) {
+    throw new BridgeJoinValidationError(
+      'Diff compares one native language at a time; method and message documents must come from the same native platform.',
     );
   }
 }
@@ -258,8 +286,8 @@ function producerInventory(docs: readonly BridgeFactsDocument[]): string[] {
 }
 
 /** 추출기 업그레이드가 관찰 차이의 원인인지 검토할 버전 근거다. */
-function producerVersions(docs: readonly BridgeFactsDocument[]) {
-  return docs.map((doc) => ({ platform: doc.platform, ...doc.tool, generatedAt: doc.generatedAt,
+function producerVersions(docs: ReadonlyArray<BridgeFactsDocument | BridgeMessageDocument>): DiffProducerVersion[] {
+  return docs.map((doc) => ({ platform: doc.platform, ...doc.tool, ...(doc.version === 2 ? { transport: doc.transport } : {}), generatedAt: doc.generatedAt,
     ...(doc.sourceModifiedAt === undefined ? {} : { sourceModifiedAt: doc.sourceModifiedAt }) }))
     .sort((a, b) => compareStrings(JSON.stringify(a), JSON.stringify(b)));
 }
@@ -269,8 +297,10 @@ function logicalKey(item: { readonly target: BridgeTarget; readonly channel: str
   return JSON.stringify([item.target, item.channel, item.method ?? null]);
 }
 
-function limitationKey(item: { readonly platform: string; readonly target: string | null; readonly tool: string; readonly message: string; readonly channels?: readonly string[]; readonly origin?: 'consumer' }): string {
-  return JSON.stringify([item.platform, item.target, item.tool, item.message, item.channels ?? null, item.origin ?? null]);
+/** 한계의 신원이다. v2 한계만 transport를 더해, 같은 문장이 다른 경계로 옮겨 간 것을 추가·삭제로 본다. */
+function limitationKey(item: JoinLimitation): string {
+  return JSON.stringify([item.platform, item.target, item.tool, item.message, item.channels ?? null, item.origin ?? null,
+    ...(item.transport === undefined ? [] : [item.transport])]);
 }
 
 /** 키 집합 차이를 안정적으로 정렬하고 원래 증거를 보존한다. */

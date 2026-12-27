@@ -19,7 +19,7 @@ export type JsTokenKind =
 /** 소스 텍스트의 한 어휘다. line·column은 1부터 센다. */
 export interface JsToken {
   readonly kind: JsTokenKind;
-  /** 소스에 있던 원문이다. */
+  /** 소스에 있던 원문이다. 유니코드 이스케이프를 쓴 식별자(`\u004d`)만 해석한 이름이다. */
   readonly text: string;
   /**
    * 리터럴로 확정된 문자열 값이다. string과 보간 없는 template에만 있다 —
@@ -28,6 +28,8 @@ export interface JsToken {
   readonly value?: string;
   /** 소스 시작점부터의 문자 오프셋이다. */
   readonly offset: number;
+  /** 원문 끝(배타적) 오프셋이다. `text`가 원문과 길이가 다른 이스케이프 식별자에만 있다(tokenEnd). */
+  readonly end?: number;
   readonly line: number;
   readonly column: number;
 }
@@ -58,10 +60,13 @@ const multiCharPuncts = [
  *
  * JS 문법상 나눗셈과 정규식은 앞 토큰으로만 구분된다 — 식별자·숫자·문자열·
  * `)`·`]`·`}` 뒤의 `/`는 나눗셈이다. 잘못 판정하면 `/` 이후가 문자열로 삼켜져
- * 위치가 어긋나므로 보수적으로 나눗셈 쪽으로 본다.
+ * 위치가 어긋나므로 보수적으로 나눗셈 쪽으로 본다. 이름으로 쓰인 문맥 키워드(`get / 2`)도 피연산자다.
+ * `of`도 이름일 수 있지만, for 머리의 구분자(`loopOf`)면 뒤에 식이 시작된다(`for (x of /re/…)`).
  */
-function isRegexPosition(previous: JsToken | undefined): boolean {
+function isRegexPosition(previous: JsToken | undefined, loopOf: boolean): boolean {
   if (previous === undefined) return true;
+  if (previous.kind === 'keyword' && nameLikeKeywords.has(previous.text)) return false;
+  if (previous.kind === 'keyword' && previous.text === 'of') return loopOf;
   if (previous.kind === 'identifier' || previous.kind === 'number' ||
     previous.kind === 'string' || previous.kind === 'template') {
     return false;
@@ -74,6 +79,11 @@ function isRegexPosition(previous: JsToken | undefined): boolean {
     return false;
   }
   return true;
+}
+
+/** 토큰 원문의 끝(배타적) 오프셋이다. */
+export function tokenEnd(token: JsToken): number {
+  return token.end ?? token.offset + token.text.length;
 }
 
 /** 소스를 토큰 열로 바꾼다. 해석 불가 구간도 위치를 보존한 채 other로 남긴다. */
@@ -96,29 +106,30 @@ export function tokenizeJsSource(source: string): JsToken[] {
   };
   const advance = (end: number): void => {
     while (index < end) {
-      if (source[index] === '\n') {
-        line++;
-      }
+      if (breaksLine(source, index)) line++;
       index++;
     }
   };
+  // for 머리의 `of` 구분자는 정규식 판정에 쓰고, 스캐너도 같은 결과를 읽는다(loopSeparators).
+  const loops = new LoopSeparatorScan();
+  separatorTables.set(tokens, loops.found);
   while (index < source.length) {
     // 어휘 분기가 index를 한 번에 옮겨도, 위치 계산은 원문을 한 번만 훑는다.
     while (columnOffset < index) {
       const point = source.codePointAt(columnOffset)!;
-      byteColumn = point === 10 ? 1 : byteColumn + (point > 0xffff ? 4 : point >= 0x800 ? 3 : point >= 0x80 ? 2 : 1);
+      byteColumn = breaksLine(source, columnOffset) ? 1 : byteColumn + (point > 0xffff ? 4 : point >= 0x800 ? 3 : point >= 0x80 ? 2 : 1);
       columnOffset += point > 0xffff ? 2 : 1;
     }
     const start = index;
     const startLine = line;
     const startColumn = byteColumn;
     const char = source[index]!;
-    if (char === ' ' || char === '\t' || char === '\r' || char === '\n') {
+    if (isWhitespace(char)) {
       advance(index + 1);
       continue;
     }
     if (char === '/' && source[index + 1] === '/') {
-      while (index < source.length && source[index] !== '\n') index++;
+      while (index < source.length && !isLineTerminator(source[index])) index++;
       continue;
     }
     if (char === '/' && source[index + 1] === '*') {
@@ -126,7 +137,7 @@ export function tokenizeJsSource(source: string): JsToken[] {
       advance(close === -1 ? source.length : close + 2);
       continue;
     }
-    if (char === '/' && isRegexPosition(tokens.at(-1))) {
+    if (char === '/' && isRegexPosition(tokens.at(-1), loops.found.has(tokens.length - 1))) {
       // 정규식 본문을 훑는다. 문자 클래스 안의 `/`는 종료가 아니다.
       let cursor = index + 1;
       let inClass = false;
@@ -136,7 +147,7 @@ export function tokenizeJsSource(source: string): JsToken[] {
         else if (c === '[') { inClass = true; cursor++; }
         else if (c === ']') { inClass = false; cursor++; }
         else if (c === '/' && !inClass) { cursor++; break; }
-        else if (c === '\n') break;
+        else if (isLineTerminator(c)) break;
         else cursor++;
       }
       advance(cursor);
@@ -157,28 +168,55 @@ export function tokenizeJsSource(source: string): JsToken[] {
       push('template', start, startLine, startColumn, template.value);
       continue;
     }
-    if (isIdentifierStart(char)) {
-      while (index < source.length && isIdentifierPart(source[index]!)) index++;
-      const text = source.slice(start, index);
-      push(keywords.has(text) ? 'keyword' : 'identifier',
-        start, startLine, startColumn);
+    // 비공개 이름(`#default`, `#C`)은 `#`까지 이름 하나다. 예약어나 바깥 바인딩과 철자가 같아도 관계없다.
+    const hidden = char === '#' ? readIdentifier(source, index + 1) : undefined;
+    if (hidden?.valid === true) {
+      index = hidden.end;
+      tokens.push({ kind: 'identifier', text: `#${hidden.name}`, offset: start, ...(hidden.escaped ? { end: index } : {}), line: startLine, column: startColumn });
+      continue;
+    }
+    const word = readIdentifier(source, index);
+    if (word !== undefined) {
+      index = word.end;
+      if (!word.escaped) {
+        // 멤버 접근 뒤의 낱말(`range.from`·`module.default`)은 예약어와 같아도 속성 이름이다.
+        const property = ['.', '?.'].includes(tokens.at(-1)?.text ?? '');
+        push(!property && keywords.has(word.name) ? 'keyword' : 'identifier', start, startLine, startColumn);
+        loops.note(tokens, tokens.length - 1);
+      } else if (word.valid) {
+        // 이스케이프로 쓴 예약어는 키워드로 동작하지 않는다 — 이름으로만 읽는다.
+        tokens.push({ kind: 'identifier', text: word.name, offset: start, end: index, line: startLine, column: startColumn });
+      } else {
+        // 해석하지 못하는 이스케이프가 든 이름은 통째로 보류한다 — 앞뒤 조각을 다른 이름으로 읽지 않는다.
+        push('other', start, startLine, startColumn);
+      }
       continue;
     }
     if (char >= '0' && char <= '9') {
-      while (index < source.length &&
-        /[A-Za-z0-9_.xXbBoO]/.test(source[index]!)) index++;
+      numericLiteral.lastIndex = index;
+      index += numericLiteral.exec(source)![0].length;
       push('number', start, startLine, startColumn);
       continue;
     }
-    const multi = multiCharPuncts.find((punct) => source.startsWith(punct, index));
+    // `.5`·`.25e-3`는 숫자 하나다. 점을 따로 두면 멤버 접근으로 읽힌다.
+    if (char === '.' && isDigit(source[index + 1])) {
+      leadingDotDecimal.lastIndex = index;
+      index += leadingDotDecimal.exec(source)![0].length;
+      push('number', start, startLine, startColumn);
+      continue;
+    }
+    // `flag?.5:1`의 `?.`은 선택 접근이 아니라 삼항의 `?`와 숫자다.
+    const multi = multiCharPuncts.find((punct) => source.startsWith(punct, index) && !(punct === '?.' && isDigit(source[index + 2])));
     if (multi !== undefined) {
       advance(index + multi.length);
       push('punct', start, startLine, startColumn);
+      loops.note(tokens, tokens.length - 1);
       continue;
     }
     if (isPunct(char)) {
       index++;
       push('punct', start, startLine, startColumn);
+      loops.note(tokens, tokens.length - 1);
       continue;
     }
     index++;
@@ -187,12 +225,228 @@ export function tokenizeJsSource(source: string): JsToken[] {
   return tokens;
 }
 
-/** 식별자 시작 문자다. */
-function isIdentifierStart(char: string): boolean {
-  return /[A-Za-z_$]/.test(char);
+/**
+ * 숫자로 시작하는 리터럴이다. `1e-3`의 부호는 지수의 것이고 `0x1e-3`은 뺄셈이다. 소수부나 지수, `n` 뒤의 점은 멤버 접근이다
+ * (`3..valueOf()`, `1e3.x`, `1n.x`). 바로 붙은 글자는 잘못된 수의 일부로 함께 읽는다.
+ */
+const numericLiteral = /(?:0[xXbBoO][A-Za-z0-9_]*|[0-9][0-9_]*(?:n|(?:\.[0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?))[A-Za-z0-9_]*/y;
+
+/** 점으로 시작하는 소수 리터럴이다(지수와 숫자 구분자 `_` 포함). */
+const leadingDotDecimal = /\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?/y;
+
+/** 값의 이름으로 쓰일 수 있고, 키워드로 쓰여도 뒤에 정규식이 오지 않는 낱말이다. */
+const nameLikeKeywords = new Set(['async', 'from', 'as', 'get', 'set', 'static', 'let']);
+
+/** for 머리에서 `of` 앞의 토큰이 반복 대상(이름·멤버·패턴·괄호·non-null `!`)을 끝내는지 본다. */
+function endsLoopTarget(token: JsToken | undefined): boolean {
+  if (token === undefined) return false;
+  if (token.kind === 'keyword') return token.text === 'of' || (token.text !== 'let' && nameLikeKeywords.has(token.text));
+  return token.kind === 'identifier' || (token.kind === 'punct' && [')', ']', '}', '!'].includes(token.text));
 }
 
-/** 식별자 후속 문자다. */
+/** 뒤에 항상 타입이 이어지는 낱말이다. 이 낱말 바로 뒤의 `of`는 타입 이름이다. */
+const typePrefixes = new Set(['keyof', 'typeof', 'readonly', 'unique', 'extends', 'new']);
+
+/** 타입 인수를 받지 않는 타입 이름이다. 뒤의 `<`는 값의 비교다(`Platform.Version as number < 31`). */
+export const plainTypeNames = new Set([
+  'number', 'string', 'boolean', 'any', 'unknown', 'never', 'void', 'bigint', 'symbol', 'object', 'undefined', 'null', 'true', 'false',
+  'this', 'const',
+]);
+
+/** 완결된 타입 뒤에서만 다음 타입을 잇는 낱말이다. 타입이 시작될 자리에서는 타입 이름이다(`x as as of xs`). */
+const typeInfixes = new Set(['as', 'satisfies', 'is']);
+
+/** 타입을 끝낼 수 있는 구두점이다. */
+const typeEnds = new Set([')', ']', '}', '>', '>>', '>>>']);
+
+/** for 머리의 단언 타입(그 앞 토큰 위치 `opener`)이 위치 `at`의 토큰에서 끝날 수 있는지 본다. */
+function endsLoopType(tokens: readonly JsToken[], opener: number, at: number): boolean {
+  const { kind, text } = tokens[at]!;
+  if (at === opener) return false;
+  if (kind === 'punct') return typeEnds.has(text);
+  const before = tokens[at - 1]!;
+  // 점 뒤의 낱말은 한정 이름의 속성이다(`typeof item.is`).
+  if (['.', '?.'].includes(before.text)) return true;
+  // `typeof` 뒤의 낱말은 값의 이름이다(`x as typeof keyof of xs`).
+  if (before.text === 'typeof' && !['.', '?.'].includes(tokens[at - 2]?.text ?? '')) return true;
+  if (typeInfixes.has(text)) return at === opener + 1 || typePrefixes.has(before.text) || (before.kind === 'punct' && !typeEnds.has(before.text));
+  return !typePrefixes.has(text);
+}
+
+/** 반복 대상의 단언 타입 안에도 올 수 없는 연산자다. `<…>` 안에서도 타입이 아니다. 최상위에 있으면 그 머리는 `for (초기식; 조건; 갱신)`이다. */
+const loopOperators = new Set([
+  ';', '=', '+', '*', '/', '%', '**', '&&', '||', '??', '==', '===', '!=', '!==', '<=', '>=', '++', '--', '^', '~',
+  '+=', '-=', '*=', '/=', '%=', '**=', '<<=', '>>=', '>>>=', '&=', '|=', '^=', '&&=', '||=', '??=',
+]);
+
+/** 타입에는 올 수 있지만 반복 대상에는 올 수 없는 연산자다. */
+const loopValueOperators = new Set(['-', '&', '|', '?', '=>']);
+
+/** 연 괄호 하나의 상태다. */
+interface LoopGroup {
+  /** for 머리의 여는 괄호인지다. */
+  readonly loop: boolean;
+  /** 구분자를 지났거나 for-of 머리가 아니라고 정했는지다. */
+  settled: boolean;
+  /** 최상위 단언(`as T`)이나 주석의 타입 안이면 그 타입을 연 토큰의 위치다. 아니면 -1이다. */
+  type: number;
+  /** 그 타입이나 값의 타입 인수(`box<A, B>()`)에서 열린 `<` 수다. */
+  angles: number;
+  /** 아직 `?`를 만나지 않은 조건 타입의 `extends` 수다. */
+  conditions: number;
+}
+
+/**
+ * 토큰을 차례로 받아 for 머리마다 `of` 구분자 하나를 찾는다. 반복 대상에는 단언(`x as Box<string>`)이 붙을 수 있고, 대입·연산자가
+ * 나온 머리의 `of`는 이름이다(`for (let i = +!of / 2; …)`). 토큰마다 한 번만 보므로 선형이다.
+ */
+class LoopSeparatorScan {
+  readonly found = new Set<number>();
+  readonly #groups: LoopGroup[] = [];
+
+  /** 위치 `at`의 토큰을 반영한다. */
+  note(tokens: readonly JsToken[], at: number): void {
+    const { kind, text } = tokens[at]!;
+    const before = tokens[at - 1];
+    if (kind === 'punct' && (text === ')' || text === ']' || text === '}')) {
+      this.#groups.pop();
+      return;
+    }
+    const group = this.#groups.at(-1);
+    if (group?.loop === true && !group.settled) this.#noteHeader(group, tokens, at);
+    if (kind === 'punct' && (text === '(' || text === '[' || text === '{')) {
+      const head = before?.text === 'await' ? tokens[at - 2] : before;
+      this.#groups.push({ loop: text === '(' && head?.kind === 'keyword' && head.text === 'for', settled: false, type: -1, angles: 0, conditions: 0 });
+    }
+  }
+
+  /** for 머리 최상위의 토큰 하나를 반영한다. */
+  #noteHeader(group: LoopGroup, tokens: readonly JsToken[], at: number): void {
+    const { kind, text } = tokens[at]!;
+    const before = tokens[at - 1]!;
+    const typed = group.type !== -1;
+    if (kind === 'punct') {
+      if (text === '<' || text === '<<') {
+        if (comparesAfter(tokens, at - 1, group.type, group.angles > 0)) group.settled = true;
+        group.angles += text.length;
+      } else if (/^>+$/.test(text)) {
+        // 짝이 없는 `>`는 비교다. 반복 대상에는 올 수 없다.
+        group.angles -= text.length;
+        if (group.angles < 0) group.settled = true;
+      } else if (text === '?' && (typed ? endsLoopType(tokens, group.type, at - 1) : group.angles > 0)) {
+        // `extends`가 없는 `?`는 조건 타입이 아니라 값의 삼항이다(`3 < 1 ? 0 : 3 > of`).
+        if (--group.conditions < 0) group.settled = true;
+      } else if (loopOperators.has(text) || (group.angles === 0 && (text === ',' || (!typed && loopValueOperators.has(text)))) ||
+        (text === '!' && !endsLoopTarget(before))) group.settled = true;
+      else if (text === ':' && !typed && group.angles === 0) group.type = at;
+      return;
+    }
+    if (text === 'extends' && before.text !== '.') group.conditions++;
+    if (group.angles === 0 && kind === 'keyword' && (text === 'in' || text === 'instanceof')) group.settled = true;
+    if (group.settled || group.angles > 0 || !(typed ? endsLoopType(tokens, group.type, at - 1) : endsLoopTarget(before))) return;
+    if (kind === 'keyword' && text === 'of') {
+      group.settled = true;
+      this.found.add(at);
+    } else if (text === 'as' || text === 'satisfies') {
+      group.type = at;
+      group.conditions = 0;
+    }
+  }
+}
+
+/**
+ * 위치 `at`의 값이나 타입(그 타입을 연 위치 `opener`, 값이면 -1) 뒤의 `<`가 타입 인수가 아니라 비교인지 본다. 괄호·인덱스·호출로
+ * 끝난 값은 타입 인수를 받을 수 있고(`(box)<string>()`), 끝난 타입과 타입 인수 안(`inside`)의 괄호는 받지 못한다.
+ */
+function comparesAfter(tokens: readonly JsToken[], at: number, opener: number, inside: boolean): boolean {
+  const { kind, text } = tokens[at]!;
+  if (kind === 'punct') return typeEnds.has(text) && (opener !== -1 || inside || text.startsWith('>'));
+  if (kind === 'template') return opener !== -1 || inside;
+  if (kind !== 'identifier' && kind !== 'keyword') return true;
+  // 타입 인수를 받지 않는 타입 뒤다(`n as number < 3`). 한정 이름과 `typeof` 뒤의 이름은 값이라 받을 수 있다.
+  return opener !== -1 && at !== opener && plainTypeNames.has(text) && !['.', 'typeof'].includes(tokens[at - 1]!.text);
+}
+
+/** 토큰 열마다 찾은 for-of 구분자 위치다. */
+const separatorTables = new WeakMap<readonly JsToken[], ReadonlySet<number>>();
+
+/** 토큰 열의 for-of 구분자 위치다. 어휘 분석이 이미 찾았으면 그 결과를 쓴다. */
+export function loopSeparators(tokens: readonly JsToken[]): ReadonlySet<number> {
+  let found = separatorTables.get(tokens);
+  if (found === undefined) {
+    const scan = new LoopSeparatorScan();
+    for (let at = 0; at < tokens.length; at++) scan.note(tokens, at);
+    found = scan.found;
+    separatorTables.set(tokens, found);
+  }
+  return found;
+}
+
+/** ASCII 숫자 한 글자인지 본다. */
+function isDigit(char: string | undefined): boolean {
+  return char !== undefined && char >= '0' && char <= '9';
+}
+
+/**
+ * 위치 `start`의 식별자를 코드 포인트 단위로 읽는다. 식별자가 아니면 undefined다.
+ *
+ * ECMAScript의 ID_Start·ID_Continue와 `$`·`_`·ZWNJ·ZWJ, 유니코드 이스케이프를 받는다. ASCII만 이름으로 읽으면
+ * `가NativeModules`나 `Camera한글`이 다른 이름의 조각으로 갈라져 없는 접근을 만든다. `valid`는 이스케이프가 모두 이름에
+ * 올 수 있는 글자로 해석됐는지다.
+ */
+function readIdentifier(source: string, start: number):
+  { readonly end: number; readonly name: string; readonly escaped: boolean; readonly valid: boolean } | undefined {
+  let cursor = start;
+  let pieces = '';
+  let copied = start;
+  let escaped = false;
+  let valid = true;
+  while (cursor < source.length) {
+    const char = source[cursor]!;
+    if (isIdentifierPart(char)) {
+      if (cursor === start && char >= '0' && char <= '9') return undefined;
+      cursor++;
+      continue;
+    }
+    if (char === '\\') {
+      if (source[cursor + 1] !== 'u') break;
+      const cooked = cookEscape(source, cursor);
+      // 해석하지 못한 이스케이프(`\u{`·`\u00`)는 cookEscape가 `u` 한 글자로 돌려주고 두 글자만 지난다.
+      const recognized = cooked.end > cursor + 2;
+      valid &&= recognized && (cursor === start ? identifierStart : identifierPart).test(cooked.text);
+      pieces += source.slice(copied, cursor) + cooked.text;
+      escaped = true;
+      cursor = cooked.end;
+      copied = cursor;
+      continue;
+    }
+    if (char.charCodeAt(0) < 0x80) break;
+    const point = String.fromCodePoint(source.codePointAt(cursor)!);
+    if (!(cursor === start ? identifierStart : identifierPart).test(point)) break;
+    cursor += point.length;
+  }
+  return cursor === start ? undefined
+    : { end: cursor, name: escaped ? pieces + source.slice(copied, cursor) : source.slice(start, cursor), escaped, valid };
+}
+
+/** 식별자를 시작할 수 있는 코드 포인트 하나다. */
+const identifierStart = /^[$_\p{ID_Start}]$/u;
+
+/** 식별자를 이을 수 있는 코드 포인트 하나다. */
+const identifierPart = /^[$_\u200c\u200d\p{ID_Continue}]$/u;
+
+/** ECMAScript 공백과 줄 끝 글자다(BOM 포함). */
+function isWhitespace(char: string): boolean {
+  return char === ' ' || char === '\n' || char === '\t' || char === '\r' || char === '\v' || char === '\f' ||
+    (char.charCodeAt(0) >= 0x80 && /\s/u.test(char));
+}
+
+/** 그 글자 뒤에서 새 줄이 시작되는지 본다. CRLF는 `\n`에서 한 번만 센다. */
+function breaksLine(source: string, index: number): boolean {
+  return isLineTerminator(source[index]) && !(source[index] === '\r' && source[index + 1] === '\n');
+}
+
+/** ASCII 식별자 후속 문자다. */
 function isIdentifierPart(char: string): boolean {
   return /[A-Za-z0-9_$]/.test(char);
 }
@@ -220,7 +474,8 @@ function readQuoted(
       continue;
     }
     if (char === quote) return { end: cursor + 1, closed: true, text };
-    if (char === '\n') return { end: cursor, closed: false, text };
+    // U+2028·U+2029는 문자열 리터럴 안에 그대로 올 수 있다(ES2019).
+    if (char === '\n' || char === '\r') return { end: cursor, closed: false, text };
     text += char;
     cursor++;
   }
@@ -309,7 +564,7 @@ class RegexFailureMemo {
   }
 }
 
-/** 정규식 리터럴이 넘지 못하는 줄 끝 글자다. */
+/** ECMAScript의 줄 끝 글자다. 줄 주석·정규식 리터럴이 넘지 못한다. */
 function isLineTerminator(char: string | undefined): boolean {
   return char === '\n' || char === '\r' || char === '\u2028' || char === '\u2029';
 }
@@ -472,7 +727,7 @@ function skipInterpolation(source: string, start: number, memo: RegexFailureMemo
     }
     // 보간 안의 주석도 중괄호 깊이에 섞이면 안 된다.
     else if (char === '/' && source[cursor + 1] === '/') {
-      while (cursor < source.length && source[cursor] !== '\n') cursor++;
+      while (cursor < source.length && !isLineTerminator(source[cursor])) cursor++;
       continue;
     }
     else if (char === '/' && source[cursor + 1] === '*') {
@@ -565,8 +820,14 @@ export function templateInterpolationCode(text: string): string[] {
       cursor++;
       continue;
     } else if (char === '/' && (text[cursor + 1] === '/' || text[cursor + 1] === '*')) {
-      const close = text[cursor + 1] === '/' ? text.indexOf('\n', cursor) : text.indexOf('*/', cursor + 2);
-      const end = close === -1 ? text.length : text[cursor + 1] === '/' ? close : close + 2;
+      let end: number;
+      if (text[cursor + 1] === '/') {
+        end = cursor;
+        while (end < text.length && !isLineTerminator(text[end])) end++;
+      } else {
+        const close = text.indexOf('*/', cursor + 2);
+        end = close === -1 ? text.length : close + 2;
+      }
       segment.push(text.slice(cursor, end));
       cursor = end;
       continue;
@@ -590,6 +851,8 @@ function cookEscape(
 ): { readonly end: number; readonly text: string } {
   const char = source[start + 1];
   if (char === undefined) return { end: start + 1, text: '' };
+  // 줄 이음(`\` 뒤 줄 끝)은 값에 글자를 남기지 않는다.
+  if (isLineTerminator(char)) return { end: start + (char === '\r' && source[start + 2] === '\n' ? 3 : 2), text: '' };
   const simple: Record<string, string> = {
     n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', '0': '\0',
   };

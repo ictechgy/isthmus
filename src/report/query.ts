@@ -36,6 +36,8 @@ export interface BridgeQuerySubject {
   readonly name: string;
   readonly qualifiedName: string;
   readonly kind: 'channel' | 'method' | 'module' | 'component' | 'message' | 'stream' | 'event' | 'relation' | 'route';
+  /** v2 주체에만 있다. `prefix`면 이름이 확정된 주소가 아니라 동적 주소의 증명된 접두사다. */
+  readonly matching?: 'literal' | 'prefix';
 }
 
 /** relation 주체의 컬럼 하나에서 본 사용·선언 증거다. 사용이 관찰된 컬럼만 싣는다. */
@@ -200,13 +202,14 @@ function declaredRelationResult(
     ...joined.matchedColumns,
     ...joined.columnUsesWithoutDecls.map((item) => ({ ...item, decls: [] })),
   ].filter(({ channel }) => channel === declChannel);
-  for (const { column, uses, decls: columnDecls } of columnEvidence) {
-    // 대소문자만 다른 컬럼 철자는 조인과 같이 한 컬럼으로 합치고 최소 철자를 보고한다.
-    const key = relationDeclKey(declChannel, column);
+  for (const { column, uses, decls: columnDecls, ...evidence } of columnEvidence) {
+    // 대소문자만 다른 컬럼 철자는 조인과 같이 한 컬럼으로 합치고 최소 철자를 보고한다. 뜻을 정하지 못한 철자는 같은 철자의
+    // 선언과 잇지 않은 채 따로 둔다.
+    const key = JSON.stringify([relationDeclKey(declChannel, column), 'ambiguousEncoding' in evidence]);
     const entry = columns.get(key) ?? { column, usedBy: [], dependsOn: [] };
     if (compareStrings(column, entry.column) < 0) entry.column = column;
-    entry.usedBy.push(...uses);
-    entry.dependsOn.push(...columnDecls);
+    for (const endpoint of uses) entry.usedBy.push(endpoint);
+    for (const endpoint of columnDecls) entry.dependsOn.push(endpoint);
     columns.set(key, entry);
   }
   return {
@@ -292,15 +295,21 @@ function ambiguousQuery(
   };
 }
 
-/** v2 메시지·스트림 경계를 query result로 만든다. 양쪽 증거를 그대로 보존한다. */
+/**
+ * v2 메시지·스트림 경계를 query result로 만든다. 양쪽 증거를 그대로 보존한다.
+ *
+ * 같은 문자열의 literal 주소와 접두사는 다른 주체다. 접두사는 kind 세그먼트를 `<kind>-prefix`로 나눠, 모호한 이름이
+ * 돌려준 후보를 다시 질의하면 언제나 하나만 나오게 한다. literal의 식별자는 그대로다.
+ */
 function messageResults(messages: MessageBridgeJoin): BridgeQueryResult[] {
   return messages.routes.map((route) => {
     const kind = route.transport === 'react-native-event' ? 'event' : route.transport === 'event-channel' ? 'stream' : 'message';
     return {
       subject: {
         name: route.channel,
-        qualifiedName: `${messageTarget(route.transport)}:${kind}:${encodeSubjectComponent(route.channel)}`,
+        qualifiedName: `${messageTarget(route.transport)}:${kind}${route.matching === 'prefix' ? '-prefix' : ''}:${encodeSubjectComponent(route.channel)}`,
         kind,
+        matching: route.matching,
       },
       usedBy: route.senders,
       dependsOn: route.handlers,
@@ -396,8 +405,8 @@ function nameResults(
     const key = `${target}\u0000${name}`;
     const entry = merged.get(key) ??
       { target, name, usedBy: [], dependsOn: [] };
-    entry.usedBy.push(...usedBy);
-    entry.dependsOn.push(...dependsOn);
+    for (const endpoint of usedBy) entry.usedBy.push(endpoint);
+    for (const endpoint of dependsOn) entry.dependsOn.push(endpoint);
     merged.set(key, entry);
   };
   for (const { target, channel, callers, receivers } of matched) {

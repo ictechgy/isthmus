@@ -88,7 +88,102 @@
   the budget are unchanged. Ambiguous targets cost one evaluation each, so the budget also bounds
   how many targets one join retains.
 
+- `check` adds four warning codes for receiver facts whose caller may sit in JavaScript that was not
+  scanned: `handler-without-invocation-unverified`, `module-export-without-import-unverified`,
+  `component-export-without-require-unverified` and `event-emit-without-listen-unverified`. They replace
+  the plain code for React Native targets when a JS document reports the new `skipped-js-sources:`
+  limitation. A baseline entry that accepts the plain code does not accept the `-unverified` one.
+
+- `extract-js` reports `skipped-js-sources:` with the number of build-output (`dist`, `build`, `coverage`,
+  `out`) or hidden directories it skipped below the project root and the number of symbolic links it did
+  not follow, including every link whose target cannot be checked. The
+  same directories directly under the project root, and `node_modules`, VCS and tool-cache
+  directories anywhere, stay silent; a skipped directory passed as an input is read.
+
+- `extract-js` fails with exit code 2 instead of writing a document its consumers reject: more than
+  100,000 facts, output over the document size limit, or a file path the contract does not accept (a drive
+  prefix such as `A:photo.js`, a control character). The fact and size limits apply while facts are collected,
+  before the document is sorted and serialized, and the size counts indentation, separators and header fields. Directory traversal stops at 200,000 entries or 64
+  levels.
+
+- `diff` refuses v2 snapshots whose receiver language or per-transport, per-platform, per-tool document
+  counts differ, and lists v2 documents in `producers` with their `transport`. Limitations reported by v2
+  documents carry `transport` in every output, and `diff` reports one that moves between transports as added
+  and removed. One native language is
+  required across v1 and v2 documents together.
+
+- `query` names a dynamic prefix subject `<target>:message-prefix:<prefix>` (`stream-prefix` for
+  EventChannel) and sets `subject.matching`, so it no longer shares a `qualifiedName` with the literal
+  channel of the same spelling. Limitations for unresolved v2 addresses are the same in `check`, `query`,
+  `graph` and `retentions`.
+
+- `check --update-baseline` and `init` refuse a symbolic link target and keep the permissions of
+  an existing file. New files are still created with mode 0600.
+
+- MCP `tools/call` answers -32602 for `arguments` that is not an object, for arrays below the advertised
+  `minItems`, and for inherited names such as `toString`. The `check.strict` and `impact` descriptions now
+  state what the commands do.
+
+- The GitHub Action and `capture-preflight` run git and producer processes in isolation. See
+  [docs/CI.md](docs/CI.md) and [docs/PREFLIGHT.md](docs/PREFLIGHT.md) for the environment they receive.
+  The Action deletes files that the base capture created before it captures head, and fails when that
+  capture changed an untracked file it cannot restore. Untracked files that a producer adds to the index are
+  kept, and the original index is restored even after a failure. Tracked files are restored after both captures; a
+  cleanup failure or a change it cannot undo is added to the capture error. `capture-preflight` requires the output, its
+  `.sources.json` and the cache to be three different files.
+
 ### Fixed
+
+- The GitHub Action no longer lets a hook or git configuration written by a producer run in later git
+  calls, no longer passes `GITHUB_ENV`/`GITHUB_PATH` to git, and stops a child that ignores SIGTERM with
+  SIGKILL after five seconds. The comment request times out after 30 seconds.
+
+- `capture-preflight` recomputes the `since` selection after `prepare` and before publishing, so files that
+  `prepare` generates are analyzed. An inherited `GIT_DIR` no longer redirects it to another repository,
+  and a rebuilt Swift index store no longer reuses the previous cache.
+
+- HTTP joins treat an unevaluated regex constraint, and a base-anchored declaration that could receive the
+  call, as unproven, so neither supports an error. Partial segments keep their specificity rank, trailing
+  slashes are honored in suffix matches and in limitation scopes, unreachable declarations no longer fill the
+  64-candidate limit, and the result does not depend on document order. Test-source declarations no longer
+  take part in OpenAPI drift or in either side of `diff --http`, where their `service` still defines the scope of a surface comparison. In a workspace link
+  a test-only service does not push out production declarations without a service, and a call is not a proven break when a head
+  declaration that was left out because its service is unknown could receive it, or when the call itself names no service and the
+  server declares services outside `match.services` (new reason `after-service-ambiguous`). Left-out declarations are compared
+  one service at a time, so a route of one service does not hide a slash or case near miss of another. Only calls that lost their
+  binding are compared, a call found ambiguous is not compared with the remaining services, one result is held at a time, and all left-out services of a link share one comparison limit; exceeding it is an
+  input error. Other calls keep their errors even
+  if the link reports `link-service-ambiguous`. A suffix match keeps a regex-constrained
+  declaration that is more specific than the winner, and a declaration found through both trailing-slash forms
+  counts once toward the limit.
+
+- A v2 dynamic prefix lowers only literals on the opposite side of the same transport, and a receiver gap
+  affects only the transport that reported it, except `objective-c-sources:`. A `catalog-coverage:`
+  limitation with channel scopes applies only to those relations.
+
+- Persistence relation names decode consecutive `%XX` as UTF-8, so `%C3%A4` joins `ä`. Column names are raw and
+  are no longer decoded, so the columns `price%C3%A4` and `priceä` stay distinct. A Dart column use containing
+  `%25` or `%2E` may be raw or escaped by older producers; it is never counted as a match, is reported as
+  `column-use-without-decl-unverified`, and is counted in the new `ambiguous-column-encoding:` limitation, whose `channels` name the relations it affects. The candidates of an
+  ambiguous unqualified use are reported as `relation-decl-without-use-unverified`.
+
+- Observations at the same location that differ in optionality, mechanism or handler completeness are no
+  longer merged, `graph` links only compatible mechanisms, `retentions` merges callers of both targets, and
+  `impact` finds gaps for a selected React Native name or relation. `preflight` narrows a boundary only when
+  every attributable handler is complete.
+
+- `extract-js` no longer attributes calls it cannot prove: a shadowed, redeclared, imported or reassigned `require` (including
+  `TurboModuleRegistry`, `requireNativeModule` and the component APIs taken from it), a computed
+  name built from a constant that is reassigned (also through an alias or a closure), a comma expression in a
+  computed member, and a method that is overwritten in place (counted in `js-binding-scope:`), also when the overwrite goes through
+  another binding or alias of the same module (including a local alias of an import, also inside parentheses, a fallback, an assignment expression, a generic type
+  assertion or a destructuring default, and a namespace import), or happens in the
+  exporting file or a barrel on the import path; the module's other methods stay attributed. A rejected `require` affects only the
+  bindings that hold its result (also through a destructuring default), not the same name in another function, and a nested
+  `function require() {}` hides the loader only in its own scope. The document size limit counts the whole serialized
+  document, including the `target` value and `limitations`, before sorting. Unicode and
+  escaped identifiers are read whole, `import { type A as B }` is skipped whole, and every ECMAScript line terminator ends a line comment. Untraced
+  `import()`/`require()` entries are counted per call.
 
 - `extract-js` decides whether a name is a module object from the declaration that covers each position, in addition
   to the name. This covers the react-native module object (`import * as RN`, `import RN`,

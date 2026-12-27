@@ -59,15 +59,22 @@ type Token =
 /** 0개 이상 세그먼트 토큰이다. */
 const star: Token = { kind: 'star' };
 
-/** 스코프가 있는 한계 하나의 비교 형태다. */
-interface CompiledScope {
-  /** 스코프를 붙인 한계 문구다. 같은 문구가 여럿이면 항목마다 따로 둔다. */
-  readonly message: string;
-  readonly methods?: ReadonlySet<HttpMethod>;
-  /** 모든 원소(정확 템플릿·접두사·접미사)를 첫 토큰으로 묶은 것이다. 리터럴이 아니면 `*` 키다. */
-  readonly byHead: ReadonlyMap<string, readonly (readonly Token[])[]>;
-  /** 모든 원소를 마지막 토큰(빈 리터럴 제외)으로 묶은 것이다. 리터럴이 아니면 `*` 키다. */
-  readonly byTail: ReadonlyMap<string, readonly (readonly Token[])[]>;
+/** 스코프 원소 하나의 비교 형태다. `scope`는 스코프 있는 한계 목록의 번호다. */
+interface CompiledElement {
+  readonly scope: number;
+  readonly tokens: readonly Token[];
+}
+
+/**
+ * 같은 method 조건의 원소 묶음이다. 원소마다 끝 슬래시가 없는 형태와 있는 형태를 모두 담는다 — 경로 쪽만 변형을
+ * 만들면 빈 값을 받는 `{}`가 스코프의 빈 끝 세그먼트와 겹치는 경우를 한쪽 방향에서만 찾는다.
+ */
+interface ElementBucket {
+  readonly all: CompiledElement[];
+  /** 첫 토큰으로 묶은 것이다. 리터럴이 아니면 `*` 키다. */
+  readonly byHead: Map<string, CompiledElement[]>;
+  /** 마지막 토큰(빈 리터럴 제외)으로 묶은 것이다. 리터럴이 아니면 `*` 키다. */
+  readonly byTail: Map<string, CompiledElement[]>;
 }
 
 /** 스코프 비교에 넣는 요청 측 경로(호출) 또는 선언 측 경로(decl·contract)다. */
@@ -132,7 +139,14 @@ export class RouteLimitationScopeIndex {
   /** 모든 한계 문구다. 스코프가 없으면 어느 요청에나 이 목록이 적용된다. */
   readonly messages: readonly string[];
   readonly #unscoped: readonly string[];
-  readonly #scoped: readonly CompiledScope[];
+  /** 스코프 있는 한계 문구다. 원소의 `scope` 번호가 이 목록을 가리킨다. */
+  readonly #scoped: readonly string[];
+  /** 모든 원소다. method로 좁힐 수 없는 요청(동적 동사·OPTIONS·`ANY`)이 쓴다. */
+  readonly #anyMethod: ElementBucket = createBucket();
+  /** method 조건이 없는 원소다. 모든 요청이 본다. */
+  readonly #unrestricted: ElementBucket = createBucket();
+  /** method 조건이 있는 원소를 method마다 묶은 것이다. */
+  readonly #byMethod = new Map<HttpMethod, ElementBucket>();
   readonly #budget: { remaining: number };
 
   /** 문서들의 한계(또는 공백 항목)를 색인한다. 예산은 같은 조인의 모든 색인이 공유한다. */
@@ -140,17 +154,35 @@ export class RouteLimitationScopeIndex {
     this.#budget = budget;
     const limitations: RouteScopeLimitation[] = [];
     const unscoped: string[] = [];
-    const scoped: CompiledScope[] = [];
+    const scoped: string[] = [];
     const entries = sources.flatMap((source) => (isDocument(source) ? documentEntries(source) : [source]));
     for (const { message, range } of entries) {
       limitations.push({ message, scoped: range !== undefined });
-      if (range === undefined) unscoped.push(message);
-      else scoped.push(compileScope(message, range));
+      if (range === undefined) {
+        unscoped.push(message);
+        continue;
+      }
+      this.#index(scoped.length, range);
+      scoped.push(message);
     }
     this.limitations = limitations;
     this.messages = limitations.map(({ message }) => message);
     this.#unscoped = unscoped;
     this.#scoped = scoped;
+  }
+
+  /** 스코프 하나의 원소를 method 묶음마다 넣는다. */
+  #index(scope: number, range: RouteLimitationRange): void {
+    const buckets = [this.#anyMethod];
+    if (range.methods === undefined) buckets.push(this.#unrestricted);
+    for (const method of new Set(range.methods ?? [])) {
+      const bucket = this.#byMethod.get(method) ?? createBucket();
+      this.#byMethod.set(method, bucket);
+      buckets.push(bucket);
+    }
+    for (const tokens of rangeElements(range)) {
+      for (const bucket of buckets) addElement(bucket, { scope, tokens });
+    }
   }
 
   /** 스코프 있는 한계가 하나라도 있는지다. 없으면 모든 요청에 `messages`가 적용된다. */
@@ -160,26 +192,31 @@ export class RouteLimitationScopeIndex {
 
   /**
    * 요청·선언 하나에 적용되는 한계 문구다: 스코프 없는 한계 전부와, 스코프가 겹치는 한계.
-   * 스코프가 없는 색인은 공유 배열을 그대로 돌려준다.
+   * 스코프가 없는 색인은 공유 배열을 그대로 돌려준다. `compared`가 있으면 그 접두사의
+   * 한계만 비교하고 싣는다 — 판정하지 않는 측의 공백과 문서 정보(`producer-note:` 등)는 비교 예산을 쓰지 않는다.
    */
-  applicable(probe: RouteScopeProbe): readonly string[] {
+  applicable(probe: RouteScopeProbe, compared?: readonly string[]): readonly string[] {
     if (this.#scoped.length === 0) return this.messages;
-    const variants = probeVariants(probe);
-    const matched = this.#scoped.filter((scope) =>
-      methodApplies(scope.methods, probe) && variants.some((tokens) => this.#covers(scope, tokens)));
-    return matched.length === 0 ? this.#unscoped : [...this.#unscoped, ...matched.map(({ message }) => message)];
+    const variants = pathVariants([...(probe.anchor === 'base' ? [star] : []), ...probe.segments.map(segmentToken)]);
+    const matched = new Set<number>();
+    for (const bucket of this.#buckets(probe)) {
+      for (const tokens of variants) {
+        forEachCandidate(bucket, tokens, ({ scope, tokens: element }) => {
+          if (matched.has(scope) || compared?.some((prefix) => this.#scoped[scope]!.startsWith(prefix)) === false) return;
+          if (overlaps(element, tokens, this.#budget)) matched.add(scope);
+        });
+      }
+    }
+    if (matched.size === 0) return this.#unscoped;
+    // 문구는 신고한 순서로 싣는다.
+    return [...this.#unscoped, ...[...matched].sort((left, right) => left - right).map((scope) => this.#scoped[scope]!)];
   }
 
-  /**
-   * 스코프 원소 중 하나라도 이 경로와 겹치는지 본다. 경로의 첫 토큰이 리터럴이면 첫 토큰 색인으로, 아니면(base
-   * 앵커 등) 끝 토큰 색인으로 비교 대상을 줄인다. 두 리터럴이 다르면 그 자리를 맞출 수 없어 겹칠 수 없다 — 원소
-   * 쪽이 그 끝에 `star`나 비리터럴을 두면 `*` 묶음에 있어 항상 비교한다.
-   */
-  #covers(scope: CompiledScope, tokens: readonly Token[]): boolean {
-    const head = tokens[0];
-    const tail = lastMeaningful(tokens);
-    const candidates = head?.kind === 'literal' ? bucket(scope.byHead, head) : bucket(scope.byTail, tail);
-    return candidates.some((element) => overlaps(element, tokens, this.#budget));
+  /** 요청의 method가 닿을 수 있는 원소 묶음이다. method가 다른 원소는 열지 않는다. */
+  #buckets(probe: RouteScopeProbe): ElementBucket[] {
+    const methods = reachableMethods(probe);
+    if (methods === undefined) return [this.#anyMethod];
+    return [this.#unrestricted, ...methods.flatMap((method) => this.#byMethod.get(method) ?? [])];
   }
 }
 
@@ -193,34 +230,37 @@ function routeRanges(document: BridgeFactsDocument): Map<number, RouteLimitation
   return ranges;
 }
 
-/** 스코프 하나를 비교 형태로 바꾼다. */
-function compileScope(message: string, range: RouteLimitationRange): CompiledScope {
-  const byHead = new Map<string, Token[][]>();
-  const byTail = new Map<string, Token[][]>();
-  const add = (tokens: Token[]): void => {
-    for (const [map, key] of [[byHead, keyOf(tokens[0])], [byTail, keyOf(lastMeaningful(tokens))]] as const) {
-      const group = map.get(key);
-      if (group === undefined) map.set(key, [tokens]);
-      else group.push(tokens);
-    }
-  };
-  for (const template of range.templates ?? []) add(templateTokens(template));
-  for (const prefix of range.templatePrefixes ?? []) add([...templateTokens(prefix), star]);
-  for (const suffix of range.templateSuffixes ?? []) add([star, ...templateTokens(suffix)]);
-  return {
-    message,
-    ...(range.methods === undefined ? {} : { methods: new Set(range.methods) }),
-    byHead,
-    byTail,
-  };
+/** 빈 원소 묶음을 만든다. */
+function createBucket(): ElementBucket {
+  return { all: [], byHead: new Map(), byTail: new Map() };
 }
 
-/** 검증된 템플릿을 토큰으로 바꾼다. 빈 끝 세그먼트 하나는 떼어 낸다(끝 슬래시 무관 비교). */
+/** 원소 하나를 첫·끝 토큰 색인과 함께 묶음에 넣는다. */
+function addElement(bucket: ElementBucket, element: CompiledElement): void {
+  bucket.all.push(element);
+  const keyed = [[bucket.byHead, keyOf(element.tokens[0])], [bucket.byTail, keyOf(lastMeaningful(element.tokens))]] as const;
+  for (const [map, key] of keyed) {
+    const group = map.get(key);
+    if (group === undefined) map.set(key, [element]);
+    else group.push(element);
+  }
+}
+
+/** 스코프의 원소(정확 템플릿·접두사·접미사)를 끝 슬래시 변형까지 펼친 토큰열이다. */
+function rangeElements(range: RouteLimitationRange): Token[][] {
+  return [
+    ...(range.templates ?? []).flatMap((template) => pathVariants(templateTokens(template))),
+    ...(range.templatePrefixes ?? []).map((prefix) => [...trimTrailingEmpty(templateTokens(prefix)), star]),
+    ...(range.templateSuffixes ?? []).flatMap((suffix) => pathVariants([star, ...templateTokens(suffix)])),
+  ];
+}
+
+/** 검증된 템플릿을 토큰으로 바꾼다. */
 function templateTokens(template: string): Token[] {
   const parsed = parseRouteTemplate(template);
   // 파서가 이미 검증한 템플릿이라 실패하면 내부 불변 위반이다.
   if (!parsed.ok) throw new Error('Validated scope template failed to parse.');
-  return trimTrailingEmpty(parsed.segments.map(segmentToken));
+  return parsed.segments.map(segmentToken);
 }
 
 /** 세그먼트 하나의 토큰이다. 리터럴은 ASCII 소문자로 접는다. */
@@ -245,29 +285,25 @@ function trimTrailingEmpty(tokens: Token[]): Token[] {
 }
 
 /**
- * 요청·선언 경로의 비교 변형이다. 끝 슬래시 하나를 뗀 형태와 붙인 형태를 모두 비교해 끝 슬래시 차이로 겹침을
- * 놓치지 않는다. base 앵커는 알 수 없는 앞부분을 0개 이상 세그먼트로 둔다.
+ * 경로의 비교 변형이다. 끝 슬래시 하나를 뗀 형태와 붙인 형태를 모두 비교해 끝 슬래시 차이로 겹침을 놓치지 않는다.
+ * 스코프 원소와 요청·선언 경로가 같은 변형을 쓰므로 겹침은 두 쪽을 바꿔도 같다.
  */
-function probeVariants(probe: RouteScopeProbe): Token[][] {
-  const trimmed = trimTrailingEmpty(probe.segments.map(segmentToken));
-  const lead = probe.anchor === 'base' ? [star] : [];
-  const base = [...lead, ...trimmed];
+function pathVariants(tokens: readonly Token[]): Token[][] {
+  const base = trimTrailingEmpty([...tokens]);
   if (base.at(-1)?.kind === 'star') return [base];
   return [base, [...base, { kind: 'literal', value: '' }]];
 }
 
 /**
- * 스코프의 method 조건이 요청·선언에 맞는지다.
+ * 요청·선언이 닿을 수 있는 스코프 method다. undefined면 method로 좁힐 수 없어 모든 원소를 본다.
  *
- * 호출: 동사가 동적이면 항상 맞는다. HEAD는 GET도, OPTIONS는 경로만 맞으면 된다(조인의 head-as-get·options-any와
- * 같은 방향). 선언: `ANY`는 항상, GET 선언은 HEAD 호출로도, 모든 선언은 OPTIONS 호출로도 닿을 수 있다.
+ * 호출: 동사가 동적이면 모두 본다. HEAD는 GET도, OPTIONS는 경로만 맞으면 된다(조인의 head-as-get·options-any와
+ * 같은 방향). 선언: `ANY`는 모두, GET 선언은 HEAD 호출로도, 모든 선언은 OPTIONS 호출로도 닿을 수 있다.
  */
-function methodApplies(methods: ReadonlySet<HttpMethod> | undefined, probe: RouteScopeProbe): boolean {
-  if (methods === undefined || probe.method === undefined || probe.method === 'ANY') return true;
-  const method = probe.method;
-  if (methods.has(method)) return true;
-  if (probe.side === 'call') return method === 'OPTIONS' || (method === 'HEAD' && methods.has('GET'));
-  return methods.has('OPTIONS') || (method === 'GET' && methods.has('HEAD'));
+function reachableMethods({ method, side }: RouteScopeProbe): HttpMethod[] | undefined {
+  if (method === undefined || method === 'ANY' || method === 'OPTIONS' && side === 'call') return undefined;
+  if (side === 'call') return method === 'HEAD' ? ['HEAD', 'GET'] : [method];
+  return [...new Set<HttpMethod>([method, 'OPTIONS', ...(method === 'GET' ? ['HEAD' as const] : [])])];
 }
 
 /** 색인 키다. 리터럴이면 그 값, 아니면 `*`다. */
@@ -281,10 +317,30 @@ function lastMeaningful(tokens: readonly Token[]): Token | undefined {
   return last?.kind === 'literal' && last.value === '' ? tokens.at(-2) : last;
 }
 
-/** 경로 토큰의 첫(또는 끝) 토큰으로 비교할 원소 묶음을 고른다. 리터럴이 아니면 전체다. */
-function bucket(map: ReadonlyMap<string, readonly (readonly Token[])[]>, token: Token | undefined): readonly (readonly Token[])[] {
-  if (token?.kind !== 'literal') return [...map.values()].flat();
-  return [...(map.get(`=${token.value}`) ?? []), ...(map.get('*') ?? [])];
+/**
+ * 경로와 겹칠 수 있는 원소만 고른다. 두 리터럴이 다르면 그 자리를 맞출 수 없으므로 첫·끝 토큰이 리터럴인 쪽의 색인을
+ * 쓰고, 둘 다 리터럴이면 후보가 적은 쪽을 쓴다. 원소가 그 끝에 `star`나 비리터럴을 두면 `*` 묶음에 있어 항상 비교한다.
+ * 경로의 두 끝이 모두 리터럴이 아니면 전체다.
+ */
+function forEachCandidate(bucket: ElementBucket, tokens: readonly Token[], visit: (element: CompiledElement) => void): void {
+  const groups = [candidateGroups(bucket.byHead, tokens[0]), candidateGroups(bucket.byTail, lastMeaningful(tokens))]
+    .filter((candidates) => candidates !== undefined)
+    .sort((left, right) => groupSize(left) - groupSize(right));
+  for (const group of groups[0] ?? [bucket.all]) for (const element of group) visit(element);
+}
+
+/** 토큰이 리터럴이면 같은 리터럴 묶음과 `*` 묶음이다. 리터럴이 아니면 색인으로 좁힐 수 없다. */
+function candidateGroups(
+  map: ReadonlyMap<string, readonly CompiledElement[]>,
+  token: Token | undefined,
+): Array<readonly CompiledElement[]> | undefined {
+  if (token?.kind !== 'literal') return undefined;
+  return [map.get(keyOf(token)) ?? [], map.get('*') ?? []];
+}
+
+/** 묶음들의 원소 수다. */
+function groupSize(groups: ReadonlyArray<readonly CompiledElement[]>): number {
+  return groups.reduce((total, { length }) => total + length, 0);
 }
 
 /**

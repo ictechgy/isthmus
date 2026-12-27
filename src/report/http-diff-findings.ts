@@ -82,7 +82,7 @@ export interface HttpDiffCall {
 /** error 전제 중 증명하지 못한 것이다(docs/HTTP-DIFF.md의 error 전제 표). */
 export type HttpDiffReason =
   | 'before-binding-unproven' | 'base-anchored-call' | 'method-dynamic' | 'test-source' | 'masked-call'
-  | 'after-unattributed' | 'after-not-evaluated' | 'after-outcome-unproven' | 'after-declaration-gap'
+  | 'after-service-ambiguous' | 'after-unattributed' | 'after-not-evaluated' | 'after-outcome-unproven' | 'after-declaration-gap'
   | 'contract-not-authoritative';
 
 /** finding 하나다. 코드에 해당하는 필드만 싣는다. */
@@ -114,6 +114,11 @@ export interface HttpDiffScopePair {
   readonly contractAuthoritative: boolean;
   /** 서비스 범위를 정하지 못한 시점별 설명이다(workspace link). */
   readonly serviceIssues?: { readonly before?: string; readonly after?: string };
+  /**
+   * head에서 서비스를 정하지 못해 뺀 선언을 서비스마다 `needs`가 고른 (호출, 측)만 조인해 하나씩 낸다(workspace link). 뺀 선언이
+   * 없으면 없다. `needs`는 서비스마다 다시 물으므로 답이 줄어들 수 있다. 받은 결과는 바로 접고 붙들지 않는다 — 모두 붙들면 (서비스 수 × 호출 수)만큼 메모리를 쓴다.
+   */
+  readonly afterExcluded?: (needs: (call: BridgeEndpoint, side: HttpDiffSide) => boolean) => Iterable<RouteScope>;
 }
 
 /** 증명된 결합으로 보는 base 매칭 품질이다. suffix·param-to-literal 계열은 증명된 결합이 아니다. */
@@ -130,7 +135,8 @@ export function createHttpDiffFindings(pairs: readonly HttpDiffScopePair[]): Htt
 /** scope 한 쌍의 surface·impact·incompleteness finding이다. */
 function pairFindings(pair: HttpDiffScopePair): HttpDiffFinding[] {
   const surface = sides.flatMap((side) => surfaceFindings(pair, side));
-  const impact = sides.flatMap((side) => impactFindings(pair, side));
+  const ambiguousCalls = excludedCandidates(pair);
+  const impact = sides.flatMap((side) => impactFindings(pair, side, ambiguousCalls[side]));
   // 결합이 바뀔 수 있는 scope(표면 또는 결합 변화가 보인 곳)에는 호출 측 공백을 반드시 밝힌다.
   const clientGaps = surface.length + impact.length > 0 ? clientIncompleteness(pair) : [];
   return [...surface, ...impact, ...clientGaps, ...declarationIncompleteness(pair)];
@@ -143,7 +149,7 @@ export function finding(code: HttpDiffCode, fields: Omit<HttpDiffFinding, 'code'
 
 /* ───────────── surface ───────────── */
 
-/** 한 측의 선언 사실 목록이다. */
+/** 한 측의 선언 사실 목록이다. 테스트 소스 decl은 조인 전에 빠져 있어(http-diff.ts) 표면과 호출 결합이 같은 선언을 본다. */
 function sideFacts(scope: RouteScope | undefined, side: HttpDiffSide): readonly RouteDeclarationFact[] {
   if (scope === undefined) return [];
   return side === 'decl' ? scope.decls : scope.contracts;
@@ -247,7 +253,7 @@ interface ImpactGroup {
 }
 
 /** 한 측에서 base에 결합하던 호출이 head에서 결합하지 않거나 다른 route에 결합하는 곳이다. */
-function impactFindings(pair: HttpDiffScopePair, side: HttpDiffSide): HttpDiffFinding[] {
+function impactFindings(pair: HttpDiffScopePair, side: HttpDiffSide, ambiguousCalls: ReadonlySet<string>): HttpDiffFinding[] {
   if (pair.before === undefined) return [];
   const afterKeys = new Set(sideFacts(pair.after, side).map(({ declaration }) => keyString(declarationKey(declaration))));
   const afterCalls = new Map((pair.after?.calls ?? []).map((call) => [callIdentity(call), call]));
@@ -256,7 +262,7 @@ function impactFindings(pair: HttpDiffScopePair, side: HttpDiffSide): HttpDiffFi
     const bound = boundRoutes(call[side]);
     if (bound === undefined) continue;
     const afterCall = afterCalls.get(callIdentity(call));
-    const verdict = judgeCall(pair, side, call, bound, afterCall);
+    const verdict = judgeCall(pair, side, call, bound, afterCall, ambiguousCalls);
     if (verdict !== undefined) addImpact(groups, verdict, bound.routes, afterKeys);
   }
   return [...groups.values()].map(({ code, route, calls }) => finding(code, {
@@ -295,14 +301,15 @@ interface CallVerdict {
 
 /** base에 결합하던 호출이 head에서 어떻게 되었는지 판정한다. */
 function judgeCall(pair: HttpDiffScopePair, side: HttpDiffSide, call: RouteCallResult,
-  bound: { routes: HttpRouteKey[]; outcome: HttpDiffCallOutcome }, afterCall: RouteCallResult | undefined): CallVerdict | undefined {
+  bound: { routes: HttpRouteKey[]; outcome: HttpDiffCallOutcome }, afterCall: RouteCallResult | undefined,
+  ambiguousCalls: ReadonlySet<string>): CallVerdict | undefined {
   const after = afterOutcome(afterCall, side);
   if (after.status === 'matched') {
     const beforeKeys = new Set(bound.routes.map(keyString));
     if (after.routes!.some((key) => beforeKeys.has(keyString(key)))) return undefined;
     return { kind: 'rebound', call: { call: call.endpoint, before: bound.outcome, after }, afterRoutes: after.routes! };
   }
-  const reasons = unprovenPremises(pair, side, call, bound.outcome, afterCall);
+  const reasons = unprovenPremises(pair, side, call, bound.outcome, afterCall, ambiguousCalls);
   return {
     kind: 'broken',
     call: { call: call.endpoint, before: bound.outcome, after, ...(reasons.length === 0 ? {} : { reasons }) },
@@ -334,11 +341,12 @@ function afterOutcome(afterCall: RouteCallResult | undefined, side: HttpDiffSide
  * 깨진 호출의 error 전제 중 증명하지 못한 것들이다. 비어 있으면 error다.
  *
  * check의 error 전제를 diff에 옮겼다: base 결합이 증명됐고, 호출이 root·확정 동사·비테스트·비마스킹이며, head에서도
- * 같은 scope에 귀속돼 그 측을 스캔한 선언 측과 비교했고, 결과가 증명된 미결합이며, head 그 측에 공백이 없다.
+ * 서비스 범위가 정해진 같은 scope에 귀속돼 그 측을 스캔한 선언 측과 비교했고, 결과가 증명된 미결합이며, head 그 측에 공백이 없다.
  * contract 측은 계약이 authoritative일 때만 error다 — 스펙에서 빠져도 서버가 받을 수 있다.
  */
 function unprovenPremises(pair: HttpDiffScopePair, side: HttpDiffSide, call: RouteCallResult,
-  before: HttpDiffCallOutcome, afterCall: RouteCallResult | undefined): HttpDiffReason[] {
+  before: HttpDiffCallOutcome, afterCall: RouteCallResult | undefined,
+  ambiguousCalls: ReadonlySet<string>): HttpDiffReason[] {
   const outcome = afterCall?.[side];
   const checks: ReadonlyArray<[HttpDiffReason, boolean]> = [
     ['before-binding-unproven', before.status !== 'matched' || !provenQualities.has(before.quality!)],
@@ -346,6 +354,7 @@ function unprovenPremises(pair: HttpDiffScopePair, side: HttpDiffSide, call: Rou
     ['method-dynamic', call.method === undefined],
     ['test-source', call.testSource],
     ['masked-call', call.masked],
+    ['after-service-ambiguous', serviceAmbiguous(pair, call, afterCall, ambiguousCalls)],
     ['after-unattributed', afterCall === undefined],
     ['after-not-evaluated', afterCall !== undefined && outcome === undefined],
     ['after-outcome-unproven', outcome !== undefined && !provenUnbound(outcome)],
@@ -355,13 +364,64 @@ function unprovenPremises(pair: HttpDiffScopePair, side: HttpDiffSide, call: Rou
   return checks.filter(([, failed]) => failed).map(([reason]) => reason);
 }
 
+/**
+ * head에서 이 호출이 어느 서비스의 선언에 닿는지 정하지 못했는지다. 귀속하지 않은 호출은 link에 서비스 issue가 있으면
+ * 그렇다(범위 밖 서비스가 있어 뺀 service 없는 호출). 귀속한 호출은 서비스를 몰라 뺀 선언이 받았을 수 있을 때만 그렇다 —
+ * 범위 밖 서비스가 있다는 issue는 service를 밝힌 호출의 증명을 막지 않는다.
+ */
+function serviceAmbiguous(pair: HttpDiffScopePair, call: RouteCallResult,
+  afterCall: RouteCallResult | undefined, ambiguousCalls: ReadonlySet<string>): boolean {
+  return afterCall === undefined ? pair.serviceIssues?.after !== undefined : ambiguousCalls.has(callIdentity(call));
+}
+
+/**
+ * head에서 뺀 선언의 서비스 중 하나라도 받을 수 있거나 미결합을 증명하지 못한 호출의 신원을 측마다 모은다. 서비스마다 따로
+ * 보고 신원만 남긴다. base에서 결합하던 호출이 head에서 결합하지 않은 것만 묻고, 정해진 호출은 그 측을 남은 서비스에 묻지 않는다.
+ */
+function excludedCandidates(pair: HttpDiffScopePair): Record<HttpDiffSide, ReadonlySet<string>> {
+  const ambiguous = { decl: new Set<string>(), contract: new Set<string>() };
+  if (pair.afterExcluded === undefined) return ambiguous;
+  const afterCalls = new Map((pair.after?.calls ?? []).map((call) => [callIdentity(call), call]));
+  const open = { decl: new Set<string>(), contract: new Set<string>() };
+  // 측마다, 끝점마다 아직 정하지 못한 신원 수다.
+  const endpoints = { decl: new Map<string, number>(), contract: new Map<string, number>() };
+  for (const call of pair.before?.calls ?? []) {
+    const identity = callIdentity(call);
+    const afterCall = afterCalls.get(identity);
+    if (afterCall === undefined) continue;
+    for (const side of sides) {
+      if (boundRoutes(call[side]) === undefined || afterCall[side]?.status === 'matched') continue;
+      open[side].add(identity);
+      const endpoint = JSON.stringify(call.endpoint);
+      endpoints[side].set(endpoint, (endpoints[side].get(endpoint) ?? 0) + 1);
+    }
+  }
+  if (sides.every((side) => endpoints[side].size === 0)) return ambiguous;
+  for (const scope of pair.afterExcluded((endpoint, side) => endpoints[side].has(JSON.stringify(endpoint)))) {
+    for (const call of scope.calls) {
+      const identity = callIdentity(call);
+      for (const side of sides) {
+        const outcome = call[side];
+        if (outcome === undefined || !open[side].has(identity) || (provenUnbound(outcome) && !sideGap(scope, side, call))) continue;
+        open[side].delete(identity);
+        ambiguous[side].add(identity);
+        const endpoint = JSON.stringify(call.endpoint);
+        const left = endpoints[side].get(endpoint)! - 1;
+        if (left > 0) endpoints[side].set(endpoint, left);
+        else endpoints[side].delete(endpoint);
+      }
+    }
+  }
+  return ambiguous;
+}
+
 /** head 결과가 증명된 미결합인지다: 선언 없음, 또는 모든 경로 후보가 증명 가능한 method 불일치. */
 function provenUnbound(outcome: RouteSideOutcome): boolean {
   return outcome.status === 'missing' || (outcome.status === 'method-mismatch' && outcome.provable);
 }
 
 /**
- * 한 scope의 한 측에 공백(공백 접두사 한계나 dynamic 선언)이 있는지다. 호출이 있으면 그 호출에 적용되는 한계와 dynamic
+ * 한 scope의 한 측에 공백(공백 접두사 한계, dynamic 선언, 호출을 받을 수 있는 base 앵커 선언)이 있는지다. 호출이 있으면 그 호출에 적용되는 한계와 dynamic
  * 선언만 본다(스코프 있는 한계·`dynamicScope`는 스코프가 호출과 겹칠 때만). 호출이 없으면(head에서 귀속되지 않음) 모든
  * 한계와 모든 dynamic 선언을 본다.
  */
@@ -369,7 +429,7 @@ function sideGap(scope: RouteScope, side: HttpDiffSide, call?: RouteCallResult):
   const messages = call?.serverLimitations ?? scope.serverLimitations.map(({ message }) => message);
   const prefixes: readonly string[] = side === 'decl' ? serverRouteGapPrefixes : contractRouteGapPrefixes;
   const dynamic = call === undefined ? dynamicCount(scope, side) > 0
-    : side === 'decl' ? call.dynamicDeclGap : call.dynamicContractGap;
+    : side === 'decl' ? call.dynamicDeclGap || call.baseDeclGap : call.dynamicContractGap || call.baseContractGap;
   return prefixes.some((prefix) => messages.some((message) => message.startsWith(prefix))) || dynamic;
 }
 

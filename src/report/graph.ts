@@ -11,7 +11,7 @@ import type {
   JoinLimitation,
   MatchedBoundaryName,
 } from '../join/join.ts';
-import { compareLimitations, isBridgeJoinDeferred } from '../join/join.ts';
+import { boundaryCompatible, compareLimitations, isBridgeJoinDeferred } from '../join/join.ts';
 import type { MessageBridgeJoin } from '../join/messages.ts';
 import { messageTarget } from '../exchange/messages.ts';
 import { compareStrings } from '../compare.ts';
@@ -156,6 +156,7 @@ function limitationComment(limitation: JoinLimitation): string {
     `${limitation.platform}/${limitation.target}/${limitation.tool}: `
     + limitation.message
     + (limitation.origin === undefined ? '' : ' [origin: consumer]')
+    + (limitation.transport === undefined ? '' : ` [transport: ${limitation.transport}]`)
     + (limitation.channels === undefined ? '' : ` [channels: ${JSON.stringify(limitation.channels)}]`);
   return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/gu, ' ');
 }
@@ -196,14 +197,14 @@ export function createBridgeGraph(
   const edges: BridgeGraphEdge[] = [];
   addChannelEdges(joined, nodes, edges);
   addMethodEdges(joined, nodes, edges);
-  addNameEdges(joined.matchedModules, 'module', nodes, edges);
-  addNameEdges(joined.matchedComponents, 'component', nodes, edges);
+  addNameEdges(joined.matchedModules, 'module', 'module-import', nodes, edges);
+  addNameEdges(joined.matchedComponents, 'component', 'component-require', nodes, edges);
   if (messages !== undefined) addMessageEdges(messages, nodes, edges);
   return {
     format: 'isthmus-graph',
     version: 1,
     nodes: [...nodes.values()].sort((left, right) => compareStrings(left.id, right.id)),
-    edges: edges.sort(compareEdges),
+    edges: uniqueEdges(edges.sort(compareEdges)),
     limitations: messages === undefined
       ? joined.limitations
       : [...joined.limitations, ...messages.limitations].sort(compareLimitations),
@@ -247,12 +248,10 @@ export function assertBridgeGraphSize(
     ...joined.matchedMethods.map(({ invocations, handlers }) =>
       [invocations.length, handlers.length] as const,
     ),
-    ...joined.matchedModules.map(({ callers, receivers }) =>
-      [callers.length, receivers.length] as const,
-    ),
-    ...joined.matchedComponents.map(({ callers, receivers }) =>
-      [callers.length, receivers.length] as const,
-    ),
+    ...joined.matchedModules.flatMap((match) => compatibleGroups(match, 'module-import'))
+      .map(({ callers, receivers }) => [callers.length, receivers.length] as const),
+    ...joined.matchedComponents.flatMap((match) => compatibleGroups(match, 'component-require'))
+      .map(({ callers, receivers }) => [callers.length, receivers.length] as const),
     ...(messages?.routes ?? [])
       .filter((route) => route.matching === 'literal')
       .map(({ senders, handlers }) =>
@@ -317,28 +316,50 @@ function addMethodEdges(
   }
 }
 
+/**
+ * 매치된 이름 하나를 실제로 이어지는 mechanism 조합별 호출자·수신자 묶음으로 나눈다.
+ *
+ * 조인의 `callers`·`receivers`는 상대가 하나라도 있는 참여자 집합이라 그대로 곱하면 코어 호출×Expo export 같은
+ * 이어지지 않는 쌍까지 간선이 된다. 호출자마다 묶음 하나에만 들므로 같은 쌍을 두 번 만들지 않는다.
+ */
+function compatibleGroups(
+  match: MatchedBoundaryName,
+  callerKind: 'module-import' | 'component-require',
+): Array<Pick<MatchedBoundaryName, 'callers' | 'receivers'>> {
+  return (['core', 'expo'] as const).map((mechanism) => ({
+    callers: match.callers.filter((caller) => (caller.mechanism ?? 'core') === mechanism),
+    receivers: match.receivers.filter((receiver) => boundaryCompatible(callerKind, mechanism, receiver.mechanism ?? 'core')),
+  }));
+}
+
 /** 매치된 모듈·컴포넌트 이름의 호출→export 간선을 추가한다. */
 function addNameEdges(
   matches: readonly MatchedBoundaryName[],
   kind: 'module' | 'component',
+  callerKind: 'module-import' | 'component-require',
   nodes: Map<string, BridgeGraphNode>,
   edges: BridgeGraphEdge[],
 ): void {
   for (const match of matches) {
-    for (const caller of match.callers) {
-      for (const receiver of match.receivers) {
-        const from = addNode(nodes, caller);
-        const to = addNode(nodes, receiver);
-        edges.push({
-          from,
-          to,
-          kind,
-          target: match.target,
-          channel: match.channel,
-        });
+    for (const { callers, receivers } of compatibleGroups(match, callerKind)) {
+      for (const caller of callers) {
+        for (const receiver of receivers) {
+          edges.push({
+            from: addNode(nodes, caller),
+            to: addNode(nodes, receiver),
+            kind,
+            target: match.target,
+            channel: match.channel,
+          });
+        }
       }
     }
   }
+}
+
+/** 정렬된 간선에서 완전히 같은 것을 하나로 합친다. 한 위치의 서로 다른 관찰은 노드가 같아 같은 간선이 된다. */
+function uniqueEdges(edges: readonly BridgeGraphEdge[]): BridgeGraphEdge[] {
+  return edges.filter((edge, index) => index === 0 || compareEdges(edges[index - 1]!, edge) !== 0);
 }
 
 /** 증거 위치를 그래프 노드로 추가하고 안정 ID를 돌려준다. */
@@ -399,6 +420,9 @@ function compareEdges(left: BridgeGraphEdge, right: BridgeGraphEdge): number {
   return (
     compareStrings(left.kind, right.kind) ||
     compareStrings(left.from, right.from) ||
-    compareStrings(left.to, right.to)
+    compareStrings(left.to, right.to) ||
+    compareStrings(left.target, right.target) ||
+    compareStrings(left.channel, right.channel) ||
+    compareStrings(left.method ?? '', right.method ?? '')
   );
 }

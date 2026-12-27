@@ -104,6 +104,7 @@ const extractJsFileSystem: ExtractJsFileSystem = {
       name: entry.name,
       isFile: entry.isFile(),
       isDirectory: entry.isDirectory(),
+      isSymbolicLink: entry.isSymbolicLink(),
     })),
   realPath: (path) => realpath(path),
 };

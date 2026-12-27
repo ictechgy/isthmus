@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CaptureConfigValidationError, validateCaptureConfig } from '../dist/exchange/capture-config.js';
 import { parseImpactSelection } from '../dist/exchange/impact-selection.js';
@@ -15,7 +15,8 @@ import { createPreflightReport, hasPreflightBlockers } from '../dist/report/pref
 import { encodeSortedJson } from '../dist/report/sorted-json.js';
 import { writeTextAtomically } from '../dist/cli/atomic-write.js';
 import {
-  CONFIG_NAMES_QUERY, filterDriverNames, GIT_ISOLATION_ENVIRONMENT, GitIsolationError, isolatedGitArguments, lazyFetchArguments,
+  CONFIG_NAMES_QUERY, filterDriverNames, GitIsolationError, isolatedGitArguments, isolatedGitEnvironment, lazyFetchArguments,
+  producerEnvironment,
 } from './git-isolation.mjs';
 import { runChild } from './run-child.mjs';
 
@@ -36,21 +37,24 @@ export async function capturePreflight(config, { execute = runChild } = {}) {
   const producerNames = ['dartograph', ...natives.map(([, name]) => name)];
   const output = resolve(project, config.output);
   const cachePath = resolve(project, config.cache);
-  const selection = {};
+  await requireDistinctOutputs([output, `${output}.sources.json`, cachePath]);
+  const explicitSelection = {};
   for (const platform of Object.keys(config.selection ?? {})) {
     if (platform !== 'dart' && !natives.some(([language]) => language === platform)) {
       throw new CaptureError('Selection requires a configured producer for its platform.');
     }
-    selection[platform] = parseImpactSelection({ format: 'isthmus-changes', version: 1, ...config.selection[platform] });
+    explicitSelection[platform] = parseImpactSelection({ format: 'isthmus-changes', version: 1, ...config.selection[platform] });
   }
   const timings = [];
-  async function run(command, args, step, accepted = [0]) {
+  /** `credentials`는 사용자가 적은 준비 명령(의존성 설치)에만 준다. */
+  async function run(command, args, step, accepted = [0], credentials = false) {
     const start = performance.now();
     const result = await execute(command[0], [...command.slice(1), ...args], {
       cwd: project, timeout: 300_000, maxBuffer: 64 * 1024 * 1024,
-      // git 조회에는 부분 clone의 promisor lazy fetch가 분석 대상 설정의 명령을 실행하지 못하게 끄는 환경을 더한다.
-      env: { ...process.env, CI: 'true', DART_SUPPRESS_ANALYTICS: 'true', FLUTTER_SUPPRESS_ANALYTICS: 'true',
-        ...(command[0] === 'git' ? GIT_ISOLATION_ENVIRONMENT : {}) },
+      // 부모(git hook 등)가 물려준 GIT_DIR·GIT_WORK_TREE는 project 대신 다른 저장소를 읽게 하므로 어느 자식에도 주지 않는다.
+      // git 조회에는 전송과 부분 clone의 promisor lazy fetch도 끈 환경을 준다.
+      env: { ...(command[0] === 'git' ? isolatedGitEnvironment() : producerEnvironment(process.env, { credentials })),
+        CI: 'true', DART_SUPPRESS_ANALYTICS: 'true', FLUTTER_SUPPRESS_ANALYTICS: 'true' },
     });
     timings.push({ step, milliseconds: Math.round(performance.now() - start) });
     if (result.error || result.signal || !accepted.includes(result.status)) throw new CaptureError(`Preflight producer step failed: ${step}.`);
@@ -76,15 +80,24 @@ export async function capturePreflight(config, { execute = runChild } = {}) {
     }
     return run(['git'], [...lazyFetchArguments(listing), ...isolatedGitArguments(drivers, subcommand, args)], step);
   }
-  const limitations = [];
+  // base commit은 한 번만 정한다. prepare가 HEAD나 브랜치를 옮겨도 비교 기준이 바뀌지 않게 하기 위해서다.
   let selectionBase = null;
   if (config.since !== undefined) {
-    // 격리한 diff는 index를 고쳐 쓰지 않아 stat만 바뀐 파일도 변경으로 고르고(빠뜨리지 않는 쪽), 서브모듈은 기록된
-    // commit과 다를 때만 변경으로 본다.
     selectionBase = (await git('rev-parse', ['--verify', '--end-of-options', `${config.since}^{commit}`], 'git-base')).trim();
     if (!/^[a-f0-9]{40,64}$/.test(selectionBase)) throw new CaptureError('Git did not resolve a commit for the selection.');
-    const diff = await git('diff', ['--name-status', '-z', '--find-renames', selectionBase, '--'], 'git-changes');
-    const untracked = await git('ls-files', ['--others', '--exclude-standard', '-z'], 'git-untracked');
+  }
+  /**
+   * 지금 작업 트리의 선택과 그 한계다. 명시한 선택은 그대로다. `since`는 부를 때마다 고정한 base와 다시 비교한다 —
+   * prepare가 만들거나 고친 파일을 빠뜨리지 않으려면 캐시 조회 전 결과를 수집에 쓰면 안 된다.
+   */
+  async function currentSelection(phase = '') {
+    if (selectionBase === null) return { selection: explicitSelection, limitations: [] };
+    const selection = {};
+    const limitations = [];
+    // 격리한 diff는 index를 고쳐 쓰지 않아 stat만 바뀐 파일도 변경으로 고르고(빠뜨리지 않는 쪽), 서브모듈은 기록된
+    // commit과 다를 때만 변경으로 본다.
+    const diff = await git('diff', ['--name-status', '-z', '--find-renames', selectionBase, '--'], `git-changes${phase}`);
+    const untracked = await git('ls-files', ['--others', '--exclude-standard', '-z'], `git-untracked${phase}`);
     const paths = gitChangePaths(diff);
     for (const path of nulFields(untracked)) if (/\.(dart|swift|m|mm|kt|java)$/.test(path)) paths.add(path);
     const files = { dart: [], swift: [], kotlin: [] };
@@ -104,7 +117,9 @@ export async function capturePreflight(config, { execute = runChild } = {}) {
       selection[platform] = parseImpactSelection({ format: 'isthmus-changes', version: 1, files: files[platform], symbols: [] });
     }
     if (outsideModel) limitations.push(`unmodeled-changes: ${outsideModel} tracked configuration/resource change(s) require separate review`);
+    return { selection, limitations };
   }
+  let selected = await currentSelection();
   const tools = {};
   for (const name of producerNames) {
     const value = (await run(config[name], ['--version'], `${name}-version`)).trim();
@@ -132,8 +147,7 @@ export async function capturePreflight(config, { execute = runChild } = {}) {
   }
   const keyConfig = { project, inputs: config.inputs, toolInputs: config.toolInputs, prepare: config.prepare,
     dartograph: config.dartograph, cartograph: config.cartograph ?? null, kartograph: config.kartograph ?? null,
-    // 입력 선택의 한계만 지문에 넣는다. 수집 결과로 추가되는 한계는 입력 변경이 아니다.
-    kartographSnapshot: config.kartographSnapshot ?? null, selection, selectionBase, limitations: [...limitations],
+    kartographSnapshot: config.kartographSnapshot ?? null, selectionBase,
     indexStore: config.indexStore ?? null, messageCommands: messageCommands ?? null, eventCommands: eventCommands ?? null, tools,
     host: { node: process.version, platform: process.platform, arch: process.arch },
     toolchainEnvironment: digest(Object.fromEntries(['PATH', 'SDKROOT', 'DEVELOPER_DIR', 'FLUTTER_ROOT', 'DART_SDK', 'SWIFT_EXEC',
@@ -142,6 +156,12 @@ export async function capturePreflight(config, { execute = runChild } = {}) {
   async function fingerprint() {
     const entries = [];
     let bytes = 0;
+    /** 파일 내용의 해시다. 호출자가 일반 파일임을 확인한다. */
+    async function contentHash(path) {
+      const hash = createHash('sha256');
+      for await (const data of createReadStream(path)) hash.update(data);
+      return hash.digest('hex');
+    }
     async function visit(path, label) {
       if (entries.length >= 100_000) throw new CaptureError('Fingerprint inputs exceed the capture budget.');
       let stat;
@@ -157,21 +177,22 @@ export async function capturePreflight(config, { execute = runChild } = {}) {
       } else if (stat.isFile()) {
         bytes += stat.size;
         if (bytes > 512 * 1024 * 1024 || entries.length >= 100_000) throw new CaptureError('Fingerprint inputs exceed the capture budget.');
-        const hash = createHash('sha256');
-        for await (const data of createReadStream(path)) hash.update(data);
-        entries.push([label, hash.digest('hex')]);
+        entries.push([label, await contentHash(path)]);
       } else throw new CaptureError('Fingerprint input is not a regular file or directory.');
     }
     for (const path of [...config.inputs].sort()) await visit(resolve(project, path), `source:${path}`);
     if (config.kartographSnapshot !== undefined) {
       await visit(resolve(project, config.kartographSnapshot), 'kartograph:snapshot');
     }
+    if (config.indexStore !== undefined) entries.push(...await indexStoreEntries(resolve(project, config.indexStore), contentHash));
     for (const path of [...config.toolInputs].sort()) await visit(resolve(project, path), `tool:${path}`);
     // 같은 버전 문자열의 개발 빌드도 adapter·수집 정책이 바뀌면 다시 수집한다.
     await visit(fileURLToPath(new URL('../dist', import.meta.url)), 'isthmus:dist');
     await visit(fileURLToPath(import.meta.url), 'isthmus:capture');
     await visit(fileURLToPath(new URL('./run-child.mjs', import.meta.url)), 'isthmus:runner');
-    return { key: digest({ config: keyConfig, entries }), entries };
+    await visit(fileURLToPath(new URL('./git-isolation.mjs', import.meta.url)), 'isthmus:git-isolation');
+    // 입력 선택의 한계만 지문에 넣는다. 수집 결과로 추가되는 한계는 입력 변경이 아니다.
+    return { key: digest({ config: { ...keyConfig, selection: selected.selection, limitations: selected.limitations }, entries }), entries };
   }
   let state = await fingerprint();
   let cached;
@@ -192,7 +213,11 @@ export async function capturePreflight(config, { execute = runChild } = {}) {
       }
     } catch (error) { if (error instanceof CaptureError) throw error; }
   }
-  for (const [index, command] of config.prepare.entries()) await run(command, [], `prepare-${index + 1}`);
+  for (const [index, command] of config.prepare.entries()) await run(command, [], `prepare-${index + 1}`, [0], true);
+  // prepare가 만든 파일까지 포함해 선택과 그 한계를 다시 정한 뒤, 그 상태로 지문을 만든다.
+  selected = await currentSelection('-prepared');
+  const { selection } = selected;
+  const limitations = [...selected.limitations];
   state = await fingerprint();
   const scratch = await mkdtemp(join(tmpdir(), 'isthmus-preflight-input-'));
   try {
@@ -344,6 +369,8 @@ export async function capturePreflight(config, { execute = runChild } = {}) {
     }
     const context = makeContext();
     const report = createPreflightReport(context);
+    // 선언한 입력 밖의 변경 파일도 선택에 들어가므로 발행 직전에 선택과 지문을 함께 확인한다.
+    selected = await currentSelection('-confirmed');
     const confirmed = await fingerprint();
     if (confirmed.key !== state.key) throw new CaptureError('Declared inputs changed during capture.');
     const evidence = { format: 'isthmus-capture-evidence', version: 1, revision: context.revision,
@@ -357,6 +384,73 @@ export async function capturePreflight(config, { execute = runChild } = {}) {
 }
 
 function digest(value) { return createHash('sha256').update(encodeSortedJson(value, true)).digest('hex'); }
+
+/** index store에서 확인하는 항목 상한이다. */
+const MAX_INDEX_ENTRIES = 500_000;
+
+/**
+ * Swift index store의 지문 항목이다. 소스가 그대로여도 다시 빌드해 채운 store는 다른 결과를 내므로 키가 달라져야 한다.
+ *
+ * 컴파일러가 쓰는 `v<버전>/units`(어느 파일이 어느 record를 쓰는지)는 내용을, `records`(이름에 내용 해시가 든다)는 이름과
+ * 크기를 본다. 리더가 옆에 만드는 데이터베이스는 수집 자체가 바꾸므로 보지 않는다. 항목이 많아 `units`·`records` 루트마다
+ * 요약 하나만 남긴다. 요약은 순회가 끝난 뒤 한 번만 계산한다 — 하위 디렉터리마다 하면 누적 목록을 디렉터리 수만큼 다시 해시한다.
+ */
+export async function indexStoreEntries(store, contentHash, summarize = digest) {
+  const label = 'swift:index-store';
+  let versions;
+  try { versions = (await readdir(store)).filter((name) => /^v\d+$/.test(name)).sort(); }
+  catch (error) {
+    if (error.code === 'ENOENT') return [[label, 'missing']];
+    throw new CaptureError('Unable to read the configured index store.');
+  }
+  let count = 0;
+  /** 디렉터리 아래 파일을 `rows`에 모은다. 루트가 없으면 false다. */
+  async function collect(directory, prefix, hashContent, rows) {
+    let children;
+    try { children = await readdir(directory, { withFileTypes: true }); }
+    catch (error) {
+      if (error.code === 'ENOENT' && prefix === '') return false;
+      throw new CaptureError('Unable to read the configured index store.');
+    }
+    for (const child of children.sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      if (++count > MAX_INDEX_ENTRIES) throw new CaptureError('The index store exceeds the capture budget.');
+      const path = join(directory, child.name);
+      const name = `${prefix}${child.name}`;
+      if (child.isDirectory()) await collect(path, `${name}/`, hashContent, rows);
+      else if (child.isFile()) {
+        try { rows.push([name, hashContent ? await contentHash(path) : (await lstat(path)).size]); }
+        catch { throw new CaptureError('The index store changed during capture.'); }
+      } else throw new CaptureError('The index store must contain only regular files and directories.');
+    }
+    return true;
+  }
+  /** 루트 하나의 요약이다. */
+  async function summary(directory, hashContent) {
+    const rows = [];
+    return await collect(directory, '', hashContent, rows) ? summarize(rows) : 'missing';
+  }
+  const entries = [[label, versions.length === 0 ? 'empty' : 'directory']];
+  for (const version of versions) {
+    entries.push([`${label}/${version}/units`, await summary(join(store, version, 'units'), true)]);
+    entries.push([`${label}/${version}/records`, await summary(join(store, version, 'records'), false)]);
+  }
+  return entries;
+}
+
+/** 이름이 달라도 디렉터리 링크로 같은 파일이 되는 발행 경로를 거부한다. 하나가 다른 하나를 덮어쓰기 때문이다. */
+async function requireDistinctOutputs(paths) {
+  const actual = await Promise.all(paths.map(async (path) => {
+    const rest = [basename(path)];
+    for (let directory = dirname(path); ; directory = dirname(directory)) {
+      try { return join(await realpath(directory), ...rest); }
+      catch (error) {
+        if (error.code !== 'ENOENT' || dirname(directory) === directory) throw new CaptureError('Unable to resolve an output directory.');
+        rest.unshift(basename(directory));
+      }
+    }
+  }));
+  if (new Set(actual).size !== actual.length) throw new CaptureError('Output, evidence and cache paths must resolve to different files.');
+}
 
 function nulFields(text) {
   if (text === '') return [];

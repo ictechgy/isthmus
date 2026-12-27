@@ -57,6 +57,18 @@ test('게시자가 고르면 핸들러 usr와 한계 원문을 싣는다(핸들�
   assert.deepEqual(facts[0]!.symbol, { qualifiedName: 'ts:api/orders.get', usr: 'ts:api/orders.get' });
 });
 
+test('mixed-targets 한계는 조인과 같은 낱말 경계로 찾는다', () => {
+  const withLimitation = (message: string): BridgeFactsDocument =>
+    ({ ...server23, limitations: [...server23.limitations, message] });
+  // 조인이 보류하는 문구 변형을 내보내기가 통과시키면 조직 밖에서만 추측한 정적 연결이 생긴다.
+  for (const message of ['mixed-targets: http and flutter', ' Mixed-Targets workspace', 'note: mixed-targets project']) {
+    assert.throws(() => createHttpSurface([withLimitation(message)], options), HttpSurfaceExportError, message);
+  }
+  for (const message of ['mixed-targets-like: note', 'non-mixed-targets workspace']) {
+    assert.doesNotThrow(() => createHttpSurface([withLimitation(message)], options), message);
+  }
+});
+
 test('dynamic 선언의 원문과 router group 이름을 싣지 않는다', () => {
   const django: BridgeFactsDocument = parseBridgeFactsDocument({
     format: 'bridge-facts', version: 1, tool: { name: 'synthetic', version: '0.0.0' }, generatedAt: '2026-09-30T00:00:00Z',

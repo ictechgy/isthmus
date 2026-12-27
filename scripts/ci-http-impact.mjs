@@ -4,6 +4,10 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realp
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import {
+  discardChanges, readGitIndex, readGitMetadata, restoreGitMetadata, SnapshotError, snapshotTree,
+} from './checkout-snapshot.mjs';
+import { isolatedGitEnvironment, producerEnvironment } from './git-isolation.mjs';
 import { RenderInputError, renderPrComment, validateCommentKey } from './render-pr-comment.mjs';
 import { runChild } from './run-child.mjs';
 
@@ -34,7 +38,7 @@ const CAPTURE_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 /** isthmus diff·trace의 시간 제한(ms)이다. */
 const ISTHMUS_TIMEOUT_MS = 30 * 60 * 1000;
 /** 생산자에게 넘기지 않는 환경 변수다. 후속 단계 조작(GITHUB_ENV 등)과 토큰 노출을 줄인다. */
-const WITHHELD_ENV_PATTERN = /^(GITHUB_(ENV|OUTPUT|PATH|STATE|STEP_SUMMARY|TOKEN)|ACTIONS_(RUNTIME|ID_TOKEN|CACHE|RESULTS)_\w*|ACTIONS_RUNTIME_\w*|INPUT_\w*|ISTHMUS_CI_\w*)$/u;
+const WITHHELD_ENV_PATTERN = /^(GITHUB_(ENV|OUTPUT|PATH|STATE|STEP_SUMMARY|TOKEN)|GH_TOKEN|(GH|GITHUB)_ENTERPRISE_TOKEN|ACTIONS_(RUNTIME|ID_TOKEN|CACHE|RESULTS)_\w*|ACTIONS_RUNTIME_\w*|INPUT_\w*|ISTHMUS_CI_\w*)$/u;
 /** 정확한 npm 버전 문자열이다(범위·태그는 받지 않는다 — 재현 가능한 설치를 위해). */
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u;
 /** git commit id다. */
@@ -183,9 +187,14 @@ function readPullRequest(env) {
 
 // ── 자식 실행 ──────────────────────────────────────────────────────────────────
 
-/** 생산자·isthmus 자식에게 넘길 환경이다. 워크플로 파일 명령 경로와 토큰류를 뺀다. */
-export function childEnvironment(env) {
-  return Object.fromEntries(Object.entries(env).filter(([key]) => !WITHHELD_ENV_PATTERN.test(key)));
+/**
+ * 생산자·isthmus·git 자식에게 넘길 환경이다. 워크플로 파일 명령 경로, 토큰류, 다른 저장소를 가리키는 `GIT_*`를 뺀다.
+ * `credentials`는 PR 코드를 실행하지 않으면서 레지스트리 인증이 필요할 수 있는 자식(고정 버전 npm 설치)에만 준다 —
+ * `NPM_TOKEN`·`NODE_AUTH_TOKEN`이 남고 GitHub 토큰은 어느 쪽에도 남지 않는다.
+ */
+export function childEnvironment(env, { credentials = false } = {}) {
+  return Object.fromEntries(Object.entries(producerEnvironment(env, { credentials }))
+    .filter(([key]) => !WITHHELD_ENV_PATTERN.test(key)));
 }
 
 /**
@@ -252,7 +261,7 @@ export function prepareIsthmus(options, { execute = defaultExecute, env = proces
   const home = join(dirname(options.outputDir), `isthmus-cli-${version}`);
   mkdirSync(home, { recursive: true });
   const result = execute('npm', ['install', '--prefix', home, '--no-save', '--no-audit', '--no-fund', '--no-package-lock',
-    '--ignore-scripts', `isthmus-cli@${version}`], { env: childEnvironment(env), timeout: 10 * 60 * 1000 });
+    '--ignore-scripts', `isthmus-cli@${version}`], { env: childEnvironment(env, { credentials: true }), timeout: 10 * 60 * 1000 });
   if (result.status !== 0) {
     throw new CiStepError('install', `npm could not install isthmus-cli@${version} (${describeExit(result)}); check the version `
       + 'and npm registry access, or set isthmus-path to a built checkout.');
@@ -329,41 +338,79 @@ export function resolveBaseSha(execute, options) {
   throw new CiStepError('inputs', 'Could not determine the base commit; set base-sha.');
 }
 
-/** git을 인자 배열로 실행한다. 실패하면 단계 오류다. */
+/**
+ * 모든 git 호출에 앞세우는 설정이다. 같은 job에서 PR 코드(생산자)가 돈 뒤에도 checkout을 바꾸므로 hook·fsmonitor를 끄고
+ * 서브모듈로 들어가지 않는다. 시스템·전역 설정을 읽지 않으므로(아래 환경) checkout 경로의 소유자 확인은 명령줄로 허용한다.
+ */
+function gitArguments(repositoryPath, args) {
+  let owned = repositoryPath;
+  try { owned = realpathSync(repositoryPath); } catch { /* 없는 경로는 git이 자기 오류로 끝난다. */ }
+  return ['-C', repositoryPath, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false',
+    '-c', `safe.directory=${owned}`, '-c', 'advice.detachedHead=false', ...args];
+}
+
+/**
+ * 네트워크를 쓰지 않는 git 하나를 격리해 실행한다. 러너 파일 명령·토큰·상속한 `GIT_*`를 주지 않고, 시스템·전역 설정을 읽지
+ * 않으며, 어떤 전송도 허용하지 않는다(부분 clone의 lazy fetch도 막힌다). checkout의 filter는 저장소 설정의 것만 돈다 —
+ * 그 설정은 생산자가 돌기 전 내용으로 되돌린 뒤 쓴다({@link restoreGitMetadata}). stdin은 비어 있다(runChild).
+ */
+function localGit(execute, repositoryPath, args, timeout = 5 * 60 * 1000) {
+  return execute('git', gitArguments(repositoryPath, args), { timeout, env: {
+    ...isolatedGitEnvironment(childEnvironment(process.env)), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
+}
+
+/** {@link localGit}을 실행하고, 실패하면 단계 오류다. */
 function git(execute, repositoryPath, args, step, message) {
-  const result = execute('git', ['-C', repositoryPath, '-c', 'advice.detachedHead=false', ...args], { timeout: 5 * 60 * 1000 });
+  const result = localGit(execute, repositoryPath, args);
   if (result.status !== 0) throw new CiStepError(step, message);
   return result.stdout ?? '';
 }
 
 /** commit이 로컬에 없으면 origin에서 그 commit만 가져온다(얕은 checkout 대비). */
 function ensureCommit(execute, repositoryPath, sha, label) {
-  const present = execute('git', ['-C', repositoryPath, 'cat-file', '-e', `${sha}^{commit}`], { timeout: 60 * 1000 });
+  const present = localGit(execute, repositoryPath, ['cat-file', '-e', `${sha}^{commit}`], 60 * 1000);
   if (present.status === 0) return;
-  git(execute, repositoryPath, ['fetch', '--no-tags', '--depth=1', 'origin', sha], 'checkout',
-    `The ${label} commit is not available and could not be fetched; use actions/checkout with fetch-depth: 0.`);
+  // 생산자가 돌기 전에만 부른다. 인증·프록시가 전역 설정에 있을 수 있어 그 설정은 읽되, 전송은 https·ssh만 허용한다.
+  const fetched = execute('git', gitArguments(repositoryPath,
+    ['fetch', '--no-tags', '--no-recurse-submodules', '--depth=1', 'origin', sha]), { timeout: 5 * 60 * 1000,
+    env: { ...childEnvironment(process.env), GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: 'https:ssh' } });
+  if (fetched.status !== 0) {
+    throw new CiStepError('checkout',
+      `The ${label} commit is not available and could not be fetched; use actions/checkout with fetch-depth: 0.`);
+  }
 }
 
 /** 원래 checkout(브랜치 이름이 있으면 그 이름, 아니면 commit)이다. 끝나고 같은 상태로 되돌리기 위해 기록한다. */
 function originalCheckout(execute, repositoryPath) {
   const sha = git(execute, repositoryPath, ['rev-parse', 'HEAD'], 'checkout', 'git rev-parse failed.').trim();
-  const branch = execute('git', ['-C', repositoryPath, 'symbolic-ref', '-q', '--short', 'HEAD'], { timeout: 60 * 1000 });
+  const branch = localGit(execute, repositoryPath, ['symbolic-ref', '-q', '--short', 'HEAD'], 60 * 1000);
   const name = branch.status === 0 ? String(branch.stdout ?? '').trim() : '';
   return { sha, branch: name.length > 0 ? name : undefined };
 }
 
+/** 이미 난 오류의 문구 뒤에 정리 과정의 경고를 붙인다. 원래 원인이 앞에 남는다. */
+function appendWarning(error, warning) {
+  error.message = `${error.message}${/[.!?]$/u.test(error.message) ? '' : '.'} ${warning}`;
+}
+
 /**
  * 원래 checkout으로 되돌린다. 브랜치였으면 브랜치로(detached HEAD로 남기지 않는다), 아니면 그 commit으로.
- * 앞선 단계가 이미 실패했으면 복원 실패가 원래 원인을 가리지 않게 원래 오류 문구에 덧붙인다.
+ * index는 checkout이 실패해도 원래 바이트로 되돌린다. 앞선 단계가 이미 실패했으면 복원 실패가 원래 원인을 가리지 않게 원래 오류 문구에 덧붙인다.
  */
-function restoreCheckout(execute, repositoryPath, original, failure) {
-  const target = original.branch === undefined ? ['checkout', '--quiet', '--detach', original.sha] : ['checkout', '--quiet', original.branch];
+function restoreCheckout(execute, repositoryPath, original, index, failure) {
+  const target = original.branch === undefined ? ['--detach', original.sha] : [original.branch];
+  let problem;
   try {
-    git(execute, repositoryPath, target, 'checkout', 'Could not restore the original checkout.');
-  } catch (error) {
-    if (failure === undefined) throw error;
-    failure.message = `${failure.message} Restoring the original checkout also failed.`;
-  }
+    git(execute, repositoryPath, ['checkout', '--quiet', '--no-overwrite-ignore', ...target], 'checkout', 'Could not restore the original checkout.');
+    const head = git(execute, repositoryPath, ['rev-parse', 'HEAD'], 'checkout', 'git rev-parse failed.').trim();
+    if (head !== original.sha) throw new CiStepError('checkout', 'A producer moved the original branch, so the checkout is not at its original commit.');
+  } catch (error) { problem = error; }
+  // 같은 commit이라도 index에는 `git add -N`·skip-worktree 같은 사용자의 표시가 있으므로 원래 바이트로 되돌린다.
+  try { restoreGitMetadata(index); }
+  catch (error) { problem ??= error; }
+  if (problem === undefined) return;
+  if (failure === undefined) throw problem;
+  appendWarning(failure, 'Restoring the original checkout also failed.');
 }
 
 /** 작업 트리에 추적 파일 변경이 없는지 확인한다(revision을 바꾸면 변경을 잃거나 섞는다). */
@@ -373,6 +420,55 @@ function requireCleanTree(execute, repositoryPath) {
   if (status.trim().length > 0) {
     throw new CiStepError('checkout', 'The checkout has modified tracked files; run the action before steps that change them.');
   }
+}
+
+/** checkout의 git 디렉터리다. worktree는 자기 index를 따로 갖고 설정은 공통 디렉터리의 것을 쓴다. */
+function gitDirectories(execute, repositoryPath) {
+  const directory = (option) => resolve(repositoryPath,
+    git(execute, repositoryPath, ['rev-parse', option], 'checkout', 'git rev-parse failed.').replace(/\r?\n$/u, ''));
+  return { gitDirectory: directory('--absolute-git-dir'), commonDirectory: directory('--git-common-dir') };
+}
+
+/** `revision`이 추적하는 경로다. */
+function treePaths(execute, repositoryPath, revision) {
+  return git(execute, repositoryPath, ['ls-tree', '-r', '-z', '--name-only', '--full-tree', revision], 'checkout', 'git ls-tree failed.')
+    .split('\0').filter(Boolean);
+}
+
+/**
+ * 한 시점을 수집하기 직전의 상태다. 생산자가 index를 바꿔도 무엇이 사용자 파일인지 이 기록으로 판단한다. skip-worktree·
+ * assume-unchanged로 표시한 파일은 git이 다시 쓰지 않으므로 추적 파일로 치지 않는다(표식이 `H`인 것만 되돌릴 수 있다).
+ */
+function recordSide(execute, repositoryPath, gitDirectory, excluded) {
+  return { index: readGitIndex(gitDirectory),
+    tracked: git(execute, repositoryPath, ['ls-files', '-v', '-z'], 'checkout', 'git ls-files failed.').split('\0')
+      .flatMap((entry) => (entry.startsWith('H ') ? [entry.slice(2)] : [])),
+    tree: withSnapshotErrors(() => snapshotTree(repositoryPath, excluded)) };
+}
+
+/** 작업 트리 목록 작업의 실패를 단계 오류로 바꾼다. */
+function withSnapshotErrors(body) {
+  try { return body(); }
+  catch (error) {
+    if (error instanceof SnapshotError) throw new CiStepError('checkout', error.message);
+    throw error;
+  }
+}
+
+/**
+ * 한 시점의 수집이 남긴 변화를 없앤다: 추적 파일은 그 commit으로 되돌리고 새 파일(무시 파일 포함)은 지운다. `blocking`을
+ * 주면 그 경로들의 checkout을 막는 새 파일만 지운다. 되돌릴 수 없는 변경(수집 전부터 있던 추적하지 않는 파일)의 경고를
+ * 돌려준다(없으면 undefined).
+ *
+ * index는 호출 전에 수집 전 내용으로 되돌아와 있어야 한다. 강제 checkout은 index가 추적하고 대상 commit에 없는 파일을
+ * 지우므로, 생산자가 `git add`한 사용자 파일이 index에 남아 있으면 사라진다.
+ */
+function resetSide(execute, repositoryPath, side, sha, before, excluded, blocking) {
+  const { unrecoverable } = withSnapshotErrors(() => discardChanges(repositoryPath, before.tree, before.tracked, excluded, blocking));
+  git(execute, repositoryPath, ['checkout', '--quiet', '--force', '--detach', sha], 'checkout', `Could not reset the ${side} checkout.`);
+  requireCleanTree(execute, repositoryPath);
+  return unrecoverable === 0 ? undefined
+    : `The ${side} capture changed ${unrecoverable} untracked or ignored file(s) that existed before it and cannot be restored.`;
 }
 
 /** head commit에서 capture 설정을 읽는다. 두 시점이 같은 설정을 쓰게 한다(설정 차이는 인벤토리 차이를 만든다). */
@@ -394,7 +490,11 @@ function runCapture(execute, isthmus, configPath, side, env, log) {
 
 /**
  * base와 head를 **같은 checkout 경로**에서 차례로 수집한다(`project`가 checkout 경로라 worktree를 둘 쓰면 diff가
- * project 불일치로 거부한다 — HTTP-DIFF base..head CI 절차). 끝나면 원래 commit으로 되돌린다.
+ * project 불일치로 거부한다 — HTTP-DIFF base..head CI 절차). 어느 시점이든 수집이 끝나거나 실패하면 추적 파일과 index를
+ * 수집 전으로 되돌린다. base 수집이 새로 만든 파일은 head checkout 전에 모두 지우고, head 수집이 새로 만든 파일은 원래
+ * checkout을 막는 것만 지운다. 끝나면 원래 commit과 index로 되돌린다. 수집 전부터 있던 추적하지 않는 파일은 생산자가
+ * `git add`해도, 수집이 실패해도 지우지 않는다. 생산자가 그런 파일을 바꿨으면 base 성공 뒤에는 두 시점을 섞지 않도록
+ * 실패하고, 실패한 수집에서는 원래 오류에 덧붙이고, head 성공 뒤에는 로그로 알린다.
  */
 export function captureBothSides(options, isthmus, { execute = defaultExecute, env = process.env, log = () => {} } = {}) {
   const { repositoryPath, headSha } = options;
@@ -407,20 +507,44 @@ export function captureBothSides(options, isthmus, { execute = defaultExecute, e
   const config = readConfigAtHead(execute, options, headSha);
   const captureRoot = join(options.outputDir, 'capture');
   mkdirSync(captureRoot, { recursive: true });
+  const directories = gitDirectories(execute, repositoryPath);
+  const metadata = readGitMetadata(directories);
+  const originalIndex = readGitIndex(directories.gitDirectory);
+  const excluded = [options.outputDir];
+  const blocking = { base: undefined, head: original.sha === headSha ? [] : treePaths(execute, repositoryPath, original.sha) };
   let failure;
   try {
     for (const [side, sha] of [['base', baseSha], ['head', headSha]]) {
-      git(execute, repositoryPath, ['checkout', '--quiet', '--detach', sha], 'checkout', `Could not check out the ${side} commit.`);
+      // 무시 대상인 사용자 파일이 그 commit에서는 추적 파일일 수 있다. 기본값은 조용히 덮어쓰므로 끈다.
+      git(execute, repositoryPath, ['checkout', '--quiet', '--no-overwrite-ignore', '--detach', sha], 'checkout',
+        `Could not check out the ${side} commit; partial clones need every blob of both commits (use actions/checkout without filter).`);
+      const before = recordSide(execute, repositoryPath, directories.gitDirectory, excluded);
       const configPath = join(options.outputDir, `capture-config.${side}.json`);
       writeFileSync(configPath, `${JSON.stringify(rewriteCaptureConfig(config, { repositoryPath, outputRoot: captureRoot, side,
         files: options.traceFiles }), null, 2)}\n`);
-      runCapture(execute, isthmus, configPath, side, env, log);
+      try { runCapture(execute, isthmus, configPath, side, env, log); }
+      catch (error) {
+        restoreGitMetadata([...metadata, ...before.index]);
+        // 실패한 수집이 바꾼 추적 파일도 되돌려야 원래 checkout으로 돌아갈 수 있다. 원인은 수집 실패로 남긴다.
+        let warning;
+        try { warning = resetSide(execute, repositoryPath, side, sha, before, excluded, blocking[side]); }
+        catch (cleanup) { warning = `Cleaning up after the ${side} capture also failed: ${cleanup.message}`; }
+        if (warning !== undefined) appendWarning(error, warning);
+        throw error;
+      }
+      restoreGitMetadata([...metadata, ...before.index]);
+      const warning = resetSide(execute, repositoryPath, side, sha, before, excluded, blocking[side]);
+      if (warning !== undefined && side === 'base') {
+        throw new CiStepError('checkout', `${warning} The head capture would read base outputs; remove those build outputs `
+          + 'before the action or write them outside the checkout.');
+      }
+      if (warning !== undefined) log(warning);
     }
   } catch (error) {
     failure = error;
     throw error;
   } finally {
-    restoreCheckout(execute, repositoryPath, original, failure);
+    restoreCheckout(execute, repositoryPath, original, originalIndex, failure);
   }
   return { base: join(captureRoot, 'base', 'trace-context.json'), head: join(captureRoot, 'head', 'trace-context.json'),
     revisions: { base: baseSha, head: headSha } };

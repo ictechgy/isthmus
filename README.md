@@ -277,6 +277,13 @@ isthmus check js-bridges.json ios-bridges.json android-bridges.json
 The output is the same `bridge-facts` version 1 document the sister tools
 produce, so every consuming command accepts it unchanged.
 
+Directory inputs skip `node_modules`, VCS and tool-cache directories anywhere, and
+`dist`/`build`/`coverage`/`out` and hidden directories directly under the project root. The same
+names deeper in the tree may hold sources, so skipping them, like skipping a symbolic link, is
+reported as `skipped-js-sources:`, and `check` then reports unused native handlers, exports and
+events as `-unverified`. Pass such a directory as an extra input to have it read. More than
+10,000 files, 200,000 directory entries, 64 levels, or 100,000 facts exits 2.
+
 ### SARIF output
 
 To upload check results to GitHub code scanning (or any SARIF 2.1.0 consumer), ask for SARIF
@@ -569,7 +576,8 @@ The output is `isthmus-check` version 1 JSON, reporting these facts:
   native registration does
 - `registration-without-creation` (warning): a native channel registration exists but no
   caller-side creation does
-- `handler-without-invocation` (warning): a native handler exists but no caller-side use does
+- `handler-without-invocation` (warning): a native handler exists but no caller-side use does.
+  `-unverified` (warning) means the JS document reported `skipped-js-sources:`
 - `unhandled-invocation-unverified` (warning): the same fact as the first item, but the
   receiver reported that it may have missed handlers, so "absent" and "not seen" cannot be
   distinguished
@@ -592,9 +600,9 @@ matching `export` is an error, an `export` with no caller is a warning:
 - `module-import-without-export` (error) / `-unverified` (warning)
 - `module-import-without-export-optional` (warning): every caller used an absence-tolerant
   API, so the app degrades rather than crashes when the export is missing
-- `module-export-without-import` (warning)
+- `module-export-without-import` / `-unverified` (warnings)
 - `component-require-without-export` (error) / `-unverified` (warning)
-- `component-export-without-require` (warning)
+- `component-export-without-require` / `-unverified` (warnings)
 - `module-import-mechanism-mismatch`, `module-export-mechanism-mismatch`,
   `component-require-mechanism-mismatch`, `component-export-mechanism-mismatch` (warnings):
   the name exists on the other side but only through an incompatible core/Expo
@@ -617,7 +625,7 @@ dynamic address with no proven prefix is counted as `unresolved-message-addresse
 boundary whose missing side is covered by a prefix candidate is downgraded the same way
 rather than reported as an error. The summary adds `matchedMessages`/`matchedStreams` (literal
 matches only) when v2 inputs are present. `query` resolves v2 boundaries as `message`/`stream`
-kind subjects, `graph` emits `message`/`stream` edges for literal matches, and `diff` reports
+kind subjects (a dynamic prefix as `message-prefix`/`stream-prefix`), `graph` emits `message`/`stream` edges for literal matches, and `diff` reports
 added/removed literal v2 boundaries plus v2 diagnostics. `retentions --for cartograph` keeps
 literal v2 Swift handlers with method-less evidence; `impact` still requires v1 inputs and
 rejects version 2.
@@ -742,11 +750,11 @@ the limitations to see whether a dynamic transition or an extractor change cause
 `--strict` is recognized at any argument position and cannot be given more than once.
 
 `diff` accepts caller documents (Flutter Dart or React Native JS) plus either Swift or Kotlin
-receiver documents. Keep one native language per comparison.
+receiver documents. Keep one native language per comparison, across v1 and v2 documents.
 Both sender and receiver documents are required at
 each point in time, and the two snapshots must agree on `project`, on the observed set of
 bridge targets, and on the per-platform,
-per-tool document counts. Build each revision from the same checkout path and keep the JSON.
+per-tool document counts (per transport for v2 documents). Build each revision from the same checkout path and keep the JSON.
 Do not compare a partial extraction against a full one; use the same analysis settings. Input
 files are capped at 256 total, and the text size limits match the rest of the CLI. Mixed
 targets or incomparable inputs are refused with exit code 2. `generatedAt` is the fact

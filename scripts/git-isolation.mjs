@@ -9,7 +9,7 @@
  * 명령줄 `-c`는 모든 설정 파일보다 우선하고, git은 빈 filter 명령을 실행하지 않는다(git 2.54 실측). 서브모듈에서는 git을
  * 띄우지 않는다 — 서브모듈 자신의 설정에 있는 드라이버 이름은 상위 저장소의 조회로 알 수 없다. 분석 대상이 부분 clone이면
  * 조회가 빠진 객체를 만났을 때 git이 띄우는 promisor lazy fetch도 저장소 설정의 명령을 실행하므로, 호출자는 그 환경에
- * {@link GIT_ISOLATION_ENVIRONMENT}도 함께 주고, 같은 키 목록에 promisor 설정이 보이면 {@link lazyFetchArguments}의 전역
+ * {@link isolatedGitEnvironment}의 환경을 주고, 같은 키 목록에 promisor 설정이 보이면 {@link lazyFetchArguments}의 전역
  * 옵션도 붙인다(그 환경 변수를 모르는 git이 조회를 시작하지 않고 실패하도록).
  */
 
@@ -31,7 +31,59 @@ export const CONFIG_NAMES_QUERY = Object.freeze(['config', '-z', '--name-only', 
  * 생겨 그보다 오래된 git은 조용히 무시하고 lazy fetch를 그대로 띄운다. 그래서 promisor 설정이 있는 저장소에는
  * {@link lazyFetchArguments}의 옵션도 붙여 그 git이 조회를 시작하지 못하게 한다.
  */
-export const GIT_ISOLATION_ENVIRONMENT = Object.freeze({ GIT_NO_LAZY_FETCH: '1' });
+export const GIT_ISOLATION_ENVIRONMENT = Object.freeze({
+  GIT_NO_LAZY_FETCH: '1',
+  // 로컬 조회는 어떤 전송도 쓰지 않는다. 빈 허용 목록은 저장소 설정의 `protocol.*.allow`보다 우선한다.
+  GIT_ALLOW_PROTOCOL: '', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
+});
+
+/**
+ * git이 아닌 자식에게 남겨도 되는 `GIT_*` 변수다(전송·신원·프롬프트). 나머지는 저장소·index·객체·설정의 위치를 바꾸므로
+ * 이름을 하나씩 적는 대신 허용 목록 밖을 모두 뺀다(새 git이 더하는 변수도 기본으로 빠지게).
+ */
+const NON_STEERING_GIT_VARIABLE = /^GIT_(?:SSH|SSH_COMMAND|SSH_VARIANT|ASKPASS|TERMINAL_PROMPT|SSL_\w+|HTTP_\w+|PROXY_\w+|PROTOCOL|ALLOW_PROTOCOL|PROTOCOL_FROM_USER|NO_LAZY_FETCH|OPTIONAL_LOCKS|(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL|DATE))$/u;
+
+/** 러너의 단계 간 파일 명령이다. 자식이 쓰면 뒤 단계의 환경·PATH·출력을 바꾼다. */
+const RUNNER_COMMAND_VARIABLE = /^GITHUB_(?:ENV|PATH|OUTPUT|STATE|STEP_SUMMARY)$/u;
+
+/** 자격 증명이 필요 없는 자식에게 넘기지 않는 토큰 변수다. */
+const CREDENTIAL_VARIABLE = /^(?:GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN|NPM_TOKEN|NODE_AUTH_TOKEN)$/u;
+
+/** 조건에 맞지 않는 이름만 남긴 환경 사본이다. Windows처럼 이름의 대소문자를 가리지 않는 환경도 같게 다룬다. */
+function withoutVariables(environment, withheld) {
+  return Object.fromEntries(Object.entries(environment).filter(([name]) => !withheld(name.toUpperCase())));
+}
+
+/**
+ * 부모(git hook·다른 도구)가 물려준 저장소 지정 `GIT_*`를 뺀 환경이다. `GIT_DIR`은 `-C`와 cwd보다 우선하므로 남기면
+ * 자식 git이 지정한 project가 아니라 부모의 저장소를 읽는다.
+ * @param {NodeJS.ProcessEnv} [environment]
+ * @returns {NodeJS.ProcessEnv}
+ */
+export function withoutRepositorySteering(environment = process.env) {
+  return withoutVariables(environment, (name) => name.startsWith('GIT_') && !NON_STEERING_GIT_VARIABLE.test(name));
+}
+
+/**
+ * 생산자·준비 명령에 주는 환경이다. 저장소 지정 `GIT_*`와 러너 파일 명령을 빼고, `credentials`가 참이 아니면 흔한 토큰도
+ * 뺀다. 사용자가 적은 준비 명령(의존성 설치)처럼 레지스트리 인증이 필요한 자식만 `credentials: true`를 준다.
+ * @param {NodeJS.ProcessEnv} [environment]
+ * @param {{credentials?: boolean}} [options]
+ * @returns {NodeJS.ProcessEnv}
+ */
+export function producerEnvironment(environment = process.env, { credentials = false } = {}) {
+  return withoutVariables(withoutRepositorySteering(environment),
+    (name) => RUNNER_COMMAND_VARIABLE.test(name) || (!credentials && CREDENTIAL_VARIABLE.test(name)));
+}
+
+/**
+ * 네트워크를 쓰지 않는 git 자식의 환경이다. 상속한 `GIT_*`를 모두 빼고 {@link GIT_ISOLATION_ENVIRONMENT}만 다시 넣는다.
+ * @param {NodeJS.ProcessEnv} [environment]
+ * @returns {NodeJS.ProcessEnv}
+ */
+export function isolatedGitEnvironment(environment = process.env) {
+  return { ...withoutVariables(producerEnvironment(environment), (name) => name.startsWith('GIT_')), ...GIT_ISOLATION_ENVIRONMENT };
+}
 
 /**
  * promisor remote를 만드는 설정 키다. git은 `extensions.partialClone`, 참인 `remote.<이름>.promisor`, 그리고 값과 무관하게
@@ -113,7 +165,7 @@ const SUBCOMMAND_RULES = new Map([
 /**
  * 격리한 git 하위 명령 하나의 인자 배열이다(`git` 뒤에, `-C <dir>`를 쓰면 그 뒤에 붙인다).
  *
- * 공통으로 `core.fsmonitor`와 `log.showSignature`를 끄고, 드라이버마다 `clean`·`smudge`·`process`를 빈 명령으로,
+ * 공통으로 `core.fsmonitor`·hook·`log.showSignature`를 끄고, 드라이버마다 `clean`·`smudge`·`process`를 빈 명령으로,
  * `required`를 false로 덮는다(빈 명령의 필터가 실패로 취급되어 git이 멈추지 않게).
  * @param {string[]} drivers 바로 앞 조회의 {@link filterDriverNames} 결과
  * @param {string} subcommand `rev-parse`·`ls-files`·`diff`·`status`
@@ -124,7 +176,7 @@ const SUBCOMMAND_RULES = new Map([
 export function isolatedGitArguments(drivers, subcommand, args) {
   const rule = SUBCOMMAND_RULES.get(subcommand);
   if (rule === undefined) throw new TypeError(`No git isolation rule is defined for ${subcommand}.`);
-  return ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false',
+  return ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'log.showSignature=false',
     ...drivers.flatMap((name) => ['-c', `filter.${name}.clean=`, '-c', `filter.${name}.smudge=`,
       '-c', `filter.${name}.process=`, '-c', `filter.${name}.required=false`]),
     ...rule.settings, subcommand, ...rule.options, ...args];

@@ -133,6 +133,17 @@ test('숫자·복합 구두점·비해석 이스케이프를 토큰화한다', (
   assert.equal(tokens.at(-1)?.value, 'aq');
 });
 
+test('부호 있는 지수는 십진수 뒤에 숫자가 이어질 때만 수의 일부다', () => {
+  const texts = (source: string) => tokenizeJsSource(source).map(({ text }) => text);
+  for (const literal of ['1e-3', '1e+3', '1E-3', '1.25e-3', '1_000e-3', '1.e-3', '.5e-3', '1e-1_0']) assert.deepEqual(texts(`${literal};`), [literal, ';']);
+  assert.deepEqual(texts('0x1e-3'), ['0x1e', '-', '3']);
+  assert.deepEqual(texts('1e-x'), ['1e', '-', 'x']);
+  // 소수부·지수·`n` 뒤의 점은 멤버 접근이다.
+  assert.deepEqual(texts('3..x 1e3.x 1n.x 1.5.x'), ['3.', '.', 'x', '1e3', '.', 'x', '1n', '.', 'x', '1.5', '.', 'x']);
+  assert.deepEqual(texts('0b10_1 0xFFn 08.5 1_0.2_5'), ['0b10_1', '0xFFn', '08.5', '1_0.2_5']);
+  assert.deepEqual(texts('1e-3-4'), ['1e-3', '-', '4']);
+});
+
 test('닫히지 않은 템플릿과 보간 안 문자열의 중괄호를 견딘다', () => {
   const unterminated = tokenizeJsSource('`never closed');
   assert.equal(unterminated[0]?.kind, 'template');
@@ -398,4 +409,21 @@ test('보간 안의 닫히지 않는 정규식 후보가 많아도 후보마다 
   const counted = countingSource(template);
   assert.equal(templateInterpolationCode(counted.source).length, size);
   assert.ok(counted.reads() <= 8 * template.length, `character reads ${counted.reads()} for ${template.length} characters`);
+});
+
+test('점으로 시작하는 소수는 숫자 토큰 하나다', () => {
+  const read = (source: string) => tokenizeJsSource(source).map(({ kind, text }) => `${kind}:${text}`);
+  for (const number of ['.5', '.25e3', '.25E-3', '.1_0', '.5e+1_0']) assert.deepEqual(read(`${number};`), [`number:${number}`, 'punct:;']);
+  assert.deepEqual(read('a?.5:b'), ['identifier:a', 'punct:?', 'number:.5', 'punct::', 'identifier:b']);
+  assert.deepEqual(read('a?.b'), ['identifier:a', 'punct:?.', 'identifier:b']);
+  assert.deepEqual(read('[...x]'), ['punct:[', 'punct:...', 'identifier:x', 'punct:]']);
+  assert.deepEqual(read('.5.toFixed'), ['number:.5', 'punct:.', 'identifier:toFixed']);
+});
+
+test('이름으로 쓴 문맥 키워드 뒤의 `/`는 나눗셈이고, for 머리의 of 뒤는 정규식이다', () => {
+  for (const name of ['get', 'set', 'from', 'of', 'as', 'async']) {
+    assert.deepEqual(tokenizeJsSource(`x = ${name} / 2, y = 1 / 2`).filter(({ text }) => text === '/').length, 2, name);
+  }
+  const texts = tokenizeJsSource('for (const x of /a[/]b/g.exec(y)) z').map(({ text }) => text);
+  assert.ok(texts.includes('y') && texts.includes('exec') && !texts.includes('b'));
 });

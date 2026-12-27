@@ -21,6 +21,7 @@ import {
   type BridgeReceiverPlatform,
 } from '../exchange/parse.ts';
 import { normalizeRouteRange } from '../exchange/route-limitation-scope.ts';
+import type { BridgeMessageTransport } from '../exchange/messages.ts';
 import type { HttpMethod } from '../exchange/route-template.ts';
 import type { RoutePathAnchor } from '../exchange/parse.ts';
 import {
@@ -212,6 +213,8 @@ export interface JoinLimitation {
   readonly routeScope?: JoinRouteScope;
   /** 소비자가 직접 센 한계에만 부여하며 생산 문서에서는 복사하지 않는다. */
   readonly origin?: 'consumer';
+  /** 한계를 신고한 v2 문서의 transport다. 같은 문장도 transport마다 다른 공백이다. v1 문서와 소비자 한계에는 없다. */
+  readonly transport?: BridgeMessageTransport;
 }
 
 /** 조인 한계에 싣는 http 경로 스코프다. 원소 배열은 중복 없이 문자열 순이다. */
@@ -244,6 +247,10 @@ export interface RelationDeclWithoutUse {
   readonly target: BridgeTarget;
   readonly channel: string;
   readonly decls: readonly BridgeEndpoint[];
+  /**
+   * 모호한 비한정 사용의 후보라 실제로 쓰일 수 있는 선언이면 있다. 사용됨으로 세지는 않지만 미참조로 확정할 수도 없다.
+   */
+  readonly ambiguouslyUsed?: true;
 }
 
 /**
@@ -272,6 +279,11 @@ export interface ColumnUseWithoutDecl {
   readonly channel: string;
   readonly column: string;
   readonly uses: readonly BridgeEndpoint[];
+  /**
+   * 사용 측 컬럼 이름이 원문인지 escape된 것인지 알 수 없어 선언과 대조하지 못했다(isAmbiguousColumnName). 선언이 없다는
+   * 확정 근거가 아니다.
+   */
+  readonly ambiguousEncoding?: true;
 }
 
 /** 검증된 교환 문서들의 논리 조인 결과다. */
@@ -332,6 +344,11 @@ export interface JoinOptions {
    * 호출자가 member 단위로 project를 검사한다 — http 귀속은 link 규칙이 정한다.
    */
   readonly link?: RouteLinkRule;
+  /**
+   * 테스트 소스 서버 선언(`testSource`)을 결합하지 않는다. 그 선언의 service는 여전히 scope를 정한다. `link`가 있으면
+   * 쓰지 않는다(link 규칙의 `includesDeclaration`이 정한다).
+   */
+  readonly excludeTestDeclarations?: boolean;
 }
 
 /** 위치가 아니라 문자열 키로 검증된 교환 문서를 조인한다. */
@@ -361,7 +378,7 @@ export function joinBridgeDocuments(
   if (documents.some(hasMixedTargets)) {
     return emptyJoinResult(collectLimitations(documents, []), observedFacts);
   }
-  const routes = joinRoutes(documents, options.link);
+  const routes = joinRoutes(documents, options);
   const limitations = collectLimitations(documents, routes?.limitations ?? []);
   const groups = collectChannelGroups(documents);
   const matchedChannels = [...groups.values()]
@@ -438,10 +455,13 @@ export function joinBridgeDocuments(
  * mixed-targets 보류는 호출자가 결과를 버리므로 여기서 따로 막지 않는다. 귀속 규칙 위반과
  * suffix·정확 매칭·가림·한계 스코프 예산 초과는 원인과 해결 방향을 담은 입력 오류로 바꾼다.
  */
-function joinRoutes(documents: readonly BridgeFactsDocument[], link: RouteLinkRule | undefined): RouteJoinResult | undefined {
+function joinRoutes(documents: readonly BridgeFactsDocument[], options: JoinOptions): RouteJoinResult | undefined {
   if (!documents.some(({ target }) => target === 'http')) return undefined;
   try {
-    return link === undefined ? joinRouteFacts(documents, compareEndpoints) : joinLinkRouteFacts(documents, link, compareEndpoints);
+    const { link, excludeTestDeclarations = false } = options;
+    return link === undefined
+      ? joinRouteFacts(documents, compareEndpoints, excludeTestDeclarations)
+      : joinLinkRouteFacts(documents, link, compareEndpoints);
   } catch (error) {
     if (error instanceof RouteJoinInputError) throw new BridgeJoinValidationError(error.message);
     if (error instanceof RouteSuffixBudgetError) {
@@ -611,8 +631,8 @@ function validateHttpComposition(documents: readonly BridgeFactsDocument[]): voi
   );
 }
 
-/** 사실별 target이 없는 혼합 문서인지 확인한다. */
-function hasMixedTargets(document: BridgeFactsDocument): boolean {
+/** 사실별 target이 없는 혼합 문서인지 확인한다. 조인 보류와 surface 내보내기가 같은 판정을 쓴다. */
+export function hasMixedTargets(document: BridgeFactsDocument): boolean {
   // 단어 경계로 판정한다. 낱말 안에 붙은 표기("non-mixed-targets workspaces",
   // "mixed-targets-like")는 문구 변형이 아니라 다른 낱말이라 보류의 근거가 못 된다.
   // 앞 공백·대소문자·콜론 누락 변형은 계속 보수적으로 인정한다.
@@ -779,6 +799,12 @@ function unjoinedFactLimitations(
       'unjoined-dynamic-relations',
       'relation use facts with a non-literal name',
     ),
+    ...unjoinedLimitations(
+      documents.filter(({ platform }) => platform === 'dart'),
+      isAmbiguousDartColumnUse,
+      'ambiguous-column-encoding',
+      'column use facts whose name may be raw or percent-escaped',
+    ).map((limitation) => ({ ...limitation, channels: ambiguousColumnRelations(documents, limitation) })),
     ...unjoinedLimitations(
       documents,
       isUnjoinedDynamicExport,
@@ -952,9 +978,24 @@ function isUnjoinedDynamicExport(fact: BridgeFact): boolean {
   );
 }
 
+/** 뜻이 갈리는 컬럼을 쓴 관계 이름이다. 한계가 다른 관계의 판정에 닿지 않게 범위로 싣는다. */
+function ambiguousColumnRelations(
+  documents: readonly BridgeFactsDocument[],
+  { platform, target }: Pick<JoinLimitation, 'platform' | 'target'>,
+): string[] {
+  const relations = new Set(documents.filter((document) => document.platform === platform && limitationTarget(document) === target)
+    .flatMap(({ facts }) => facts.flatMap((fact) => (isAmbiguousDartColumnUse(fact) && fact.channel !== null ? [fact.channel] : []))));
+  return [...relations].sort(compareStrings);
+}
+
 /** 관계 이름이 리터럴이 아니어서 조인하지 못한 코드 참조 사실인지 확인한다. */
 function isUnjoinedDynamicRelation(fact: BridgeFact): boolean {
   return fact.dynamic && fact.kind === 'relation-use';
+}
+
+/** dart 문서의 컬럼 이름이 원문인지 escape된 것인지 정할 수 없어 선언과 대조하지 않은 사실인지 확인한다. */
+function isAmbiguousDartColumnUse(fact: BridgeFact): boolean {
+  return fact.kind === 'relation-use' && !fact.dynamic && fact.method !== undefined && isAmbiguousColumnName('dart', fact.method);
 }
 
 /** 생성 시각 차이가 하루를 넘을 때 교차 입력 한계를 만든다. */
@@ -990,7 +1031,8 @@ export function compareLimitations(left: JoinLimitation, right: JoinLimitation):
     compareStrings(left.message, right.message) ||
     compareOptionalStrings(left.origin, right.origin) ||
     compareStrings(JSON.stringify(left.channels ?? null), JSON.stringify(right.channels ?? null)) ||
-    compareStrings(JSON.stringify(left.routeScope ?? null), JSON.stringify(right.routeScope ?? null))
+    compareStrings(JSON.stringify(left.routeScope ?? null), JSON.stringify(right.routeScope ?? null)) ||
+    compareOptionalStrings(left.transport, right.transport)
   );
 }
 
@@ -1070,9 +1112,23 @@ export function platformUnhandledInvocations(
 /** 플랫폼별 핸들러 누락 항목 하나에 싣는 빠진 플랫폼의 채널 등록 증거 상한이다. */
 export const MAX_PLATFORM_REGISTRATION_EVIDENCE = 3;
 
-/** 증거 위치와 심볼을 정렬하고 같은 증거를 한 번만 남긴다. */
+/**
+ * 끝점의 판정에 쓰는 값이다. 위치·심볼이 같아도 이 값이 다르면 다른 관찰이다 — 필수 호출을 선택 호출의 중복으로,
+ * 불완전한 핸들러를 완전한 핸들러의 중복으로 지우면 남는 쪽이 입력 순서로 정해진다. 의존 목록의 순서는 뜻이 없다.
+ */
+function endpointSemantics(endpoint: BridgeEndpoint): string {
+  return JSON.stringify([endpoint.optional ?? false, endpoint.mechanism ?? 'core', endpoint.handlerScope ?? null,
+    endpoint.dependencies?.map((dependency) => JSON.stringify(dependency)).sort(compareStrings) ?? null]);
+}
+
+/** 표시 순서로 비교하고, 같으면 판정 값으로 비교한다. 0이면 완전히 같은 관찰이다. */
+function compareObservations(left: BridgeEndpoint, right: BridgeEndpoint): number {
+  return compareEndpoints(left, right) || compareStrings(endpointSemantics(left), endpointSemantics(right));
+}
+
+/** 증거 위치와 심볼을 정렬하고 완전히 같은 관찰을 한 번만 남긴다. */
 function sortUniqueEndpoints(endpoints: BridgeEndpoint[]): void {
-  endpoints.sort(compareEndpoints);
+  endpoints.sort(compareObservations);
   if (endpoints.length < 2) return;
   let writeIndex = 1;
   for (let readIndex = 1; readIndex < endpoints.length; readIndex++) {
@@ -1081,7 +1137,7 @@ function sortUniqueEndpoints(endpoints: BridgeEndpoint[]): void {
     if (
       previous !== undefined &&
       current !== undefined &&
-      compareEndpoints(previous, current) !== 0
+      compareObservations(previous, current) !== 0
     ) {
       endpoints[writeIndex] = current;
       writeIndex++;
@@ -1355,9 +1411,9 @@ function endpointMechanisms(endpoints: readonly BridgeEndpoint[]): BridgeMechani
  * `TurboModuleRegistry` 폴백이 있어 `expo` 호출자는 어느 mechanism의 export도
  * 만족시킨다. 코어 호출자는 코어 export만 도달한다.
  * `component-require`: `requireNativeViewManager`에는 그런 폴백이 없어
- * 같은 mechanism끼리만 잇는다. 생략된 mechanism은 `core`로 읽는다.
+ * 같은 mechanism끼리만 잇는다. 생략된 mechanism은 `core`로 읽는다. graph 간선도 이 규칙으로 쌍을 고른다.
  */
-function boundaryCompatible(
+export function boundaryCompatible(
   callerKind: 'module-import' | 'component-require',
   callerMechanism: BridgeMechanism,
   receiverMechanism: BridgeMechanism,
@@ -1457,7 +1513,7 @@ function joinRelationFacts(
   const relationUses = new Map<string, { channel: string; uses: BridgeEndpoint[] }>();
   // 컬럼 버킷은 관계 채널 철자도 함께 담는다 — 컬럼만 관측된 관계의 진단이
   // 생산자 원문 이름을 필요로 한다.
-  const columnUses = new Map<string, { channel: string; column: string; uses: BridgeEndpoint[] }>();
+  const columnUses = new Map<string, { channel: string; column: string; ambiguous: boolean; uses: BridgeEndpoint[] }>();
   for (const document of documents) {
     if (document.target !== 'persistence') continue;
     for (const fact of document.facts) {
@@ -1474,10 +1530,10 @@ function joinRelationFacts(
         entry.uses.push(endpoint);
         relationUses.set(bucketKey, entry);
       } else {
-        const column = normalizeIdentifier(fact.method);
-        const key = `${bucketKey}${COLUMN_KEY_SEPARATOR}${column}`;
+        const ambiguous = isAmbiguousColumnName(document.platform, fact.method);
+        const key = JSON.stringify([bucketKey, normalizeColumn(fact.method), ambiguous]);
         const entry = columnUses.get(key) ??
-          { channel: fact.channel, column: fact.method, uses: [] };
+          { channel: fact.channel, column: fact.method, ambiguous, uses: [] };
         if (compareStrings(fact.channel, entry.channel) < 0) {
           entry.channel = fact.channel;
         }
@@ -1505,12 +1561,14 @@ function joinRelationFacts(
   const relationUsesWithoutDecls: RelationUseWithoutDecl[] = [];
   const ambiguousRelationUses: AmbiguousRelationUse[] = [];
   const usedDeclKeys = new Set<string>();
+  const possiblyUsedDeclKeys = new Set<string>();
   for (const [bucketKey, { channel, uses }] of relationUses) {
     sortUniqueEndpoints(uses);
     const outcome = resolveUse(bucketKey);
     if (outcome.status === 'missing') {
       relationUsesWithoutDecls.push({ target: 'persistence', channel, uses });
     } else if (outcome.status === 'ambiguous') {
+      for (const key of outcome.keys) possiblyUsedDeclKeys.add(key);
       ambiguousRelationUses.push({
         target: 'persistence',
         channel,
@@ -1529,25 +1587,17 @@ function joinRelationFacts(
     }
   }
 
-  const relationDeclsWithoutUses: RelationDeclWithoutUse[] = [...objectDecls.entries()]
-    .filter(([key]) => !usedDeclKeys.has(key))
-    .map(([, group]) => ({
-      target: 'persistence' as const,
-      channel: group.channel,
-      decls: group.decls,
-    }));
-
   const matchedColumns: MatchedColumn[] = [];
   const columnUsesWithoutDecls: ColumnUseWithoutDecl[] = [];
   // 관계 수준 사용이 없는 버킷(컬럼 참조만 관측)이 미해석·모호로 끝나면
   // 관계 진단이 아무것도 없어 사실이 조용히 사라진다 — 컬럼 증거로 관계
   // 수준 진단을 채운다.
   const columnOnlyUses = new Map<string, { channel: string; uses: BridgeEndpoint[] }>();
-  for (const [columnKey, { channel, column, uses }] of columnUses) {
+  // 비한정·한정 철자가 한 관계로 해석되면 같은 논리 컬럼의 누락은 하나다.
+  const missingColumns = new Map<string, { channel: string; column: string; ambiguous: boolean; uses: BridgeEndpoint[] }>();
+  for (const { channel, column, ambiguous, uses } of columnUses.values()) {
     sortUniqueEndpoints(uses);
-    const separator = columnKey.lastIndexOf(COLUMN_KEY_SEPARATOR);
-    const bucketKey = columnKey.slice(0, separator);
-    const normalizedColumn = columnKey.slice(separator + COLUMN_KEY_SEPARATOR.length);
+    const bucketKey = relationUseBucketKey(channel);
     const outcome = resolveUse(bucketKey);
     if (outcome.status !== 'resolved') {
       if (!relationUses.has(bucketKey)) {
@@ -1555,24 +1605,31 @@ function joinRelationFacts(
         if (compareStrings(channel, entry.channel) < 0) {
           entry.channel = channel;
         }
-        entry.uses.push(...uses);
+        for (const use of uses) entry.uses.push(use);
         columnOnlyUses.set(bucketKey, entry);
       }
       continue;
     }
     const declChannel = objectDecls.get(outcome.key)!.channel;
-    const decls = columnDecls.get(
-      `${outcome.key}${COLUMN_KEY_SEPARATOR}${normalizedColumn}`,
+    const decls = ambiguous ? [] : columnDecls.get(
+      `${outcome.key}${COLUMN_KEY_SEPARATOR}${normalizeColumn(column)}`,
     ) ?? [];
     if (decls.length > 0) {
       matchedColumns.push({
         target: 'persistence', channel: declChannel, column, uses, decls,
       });
     } else {
-      columnUsesWithoutDecls.push({
-        target: 'persistence', channel: declChannel, column, uses,
-      });
+      const key = JSON.stringify([relationDeclKey(declChannel, column), ambiguous]);
+      const entry = missingColumns.get(key) ?? { channel: declChannel, column, ambiguous, uses: [] };
+      if (compareStrings(column, entry.column) < 0) entry.column = column;
+      for (const use of uses) entry.uses.push(use);
+      missingColumns.set(key, entry);
     }
+  }
+  for (const { channel, column, ambiguous, uses } of missingColumns.values()) {
+    sortUniqueEndpoints(uses);
+    columnUsesWithoutDecls.push({ target: 'persistence', channel, column, uses,
+      ...(ambiguous ? { ambiguousEncoding: true as const } : {}) });
   }
   for (const [bucketKey, { channel, uses }] of columnOnlyUses) {
     sortUniqueEndpoints(uses);
@@ -1580,6 +1637,7 @@ function joinRelationFacts(
     if (outcome.status === 'missing') {
       relationUsesWithoutDecls.push({ target: 'persistence', channel, uses });
     } else if (outcome.status === 'ambiguous') {
+      for (const key of outcome.keys) possiblyUsedDeclKeys.add(key);
       ambiguousRelationUses.push({
         target: 'persistence',
         channel,
@@ -1588,6 +1646,14 @@ function joinRelationFacts(
       });
     }
   }
+  const relationDeclsWithoutUses: RelationDeclWithoutUse[] = [...objectDecls.entries()]
+    .filter(([key]) => !usedDeclKeys.has(key))
+    .map(([key, group]) => ({
+      target: 'persistence' as const,
+      channel: group.channel,
+      decls: group.decls,
+      ...(possiblyUsedDeclKeys.has(key) ? { ambiguouslyUsed: true as const } : {}),
+    }));
 
   return {
     matchedRelations: matchedRelations.sort(compareRelationKeys),
@@ -1595,7 +1661,8 @@ function joinRelationFacts(
     ambiguousRelationUses: ambiguousRelationUses.sort(compareRelationKeys),
     relationDeclsWithoutUses: relationDeclsWithoutUses.sort(compareRelationKeys),
     matchedColumns: matchedColumns.sort(compareColumnKeys),
-    columnUsesWithoutDecls: columnUsesWithoutDecls.sort(compareColumnKeys),
+    columnUsesWithoutDecls: columnUsesWithoutDecls.sort((left, right) => compareColumnKeys(left, right) ||
+      Number(left.ambiguousEncoding ?? false) - Number(right.ambiguousEncoding ?? false)),
   };
 }
 
@@ -1639,13 +1706,14 @@ export function createRelationResolver(
     return cached;
   };
   const useRelationKey = (bucketKey: string, column: string | undefined): string =>
-    JSON.stringify(column === undefined ? ['use', bucketKey] : ['use', bucketKey, normalizeIdentifier(column)]);
+    JSON.stringify(column === undefined ? ['use', bucketKey] : ['use', bucketKey, normalizeColumn(column)]);
   return {
     resolveUse: (channel) => {
       const outcome = resolveBucket(relationUseBucketKey(channel));
+      if (outcome.status === 'missing') return outcome;
       return outcome.status === 'resolved'
         ? { status: 'resolved', channel: index.objectDecls.get(outcome.key)!.channel }
-        : outcome;
+        : { status: 'ambiguous', candidates: outcome.candidates };
     },
     useKey: (channel, column) => {
       const bucketKey = relationUseBucketKey(channel);
@@ -1668,7 +1736,33 @@ export function createRelationResolver(
  */
 export function relationDeclKey(channel: string, column?: string): string {
   const identity = ['decl', normalizeRelationKey(channel)];
-  return JSON.stringify(column === undefined ? identity : [...identity, normalizeIdentifier(column)]);
+  return JSON.stringify(column === undefined ? identity : [...identity, normalizeColumn(column)]);
+}
+
+/**
+ * 한계의 채널 범위가 가리키는 관계 이름 집합이다. 조인과 같은 정규화로 비교한다.
+ *
+ * 한쪽이라도 비한정 이름이면 어느 스키마인지 알 수 없으므로 마지막 세그먼트가 같으면 덮는다고 본다. 넓게 보면 error
+ * 하나가 `-unverified`로 내려가지만, 놓치면 신고된 공백 위에서 거짓 error가 난다.
+ */
+export class RelationNameScope {
+  readonly #qualified = new Set<string>();
+  readonly #unqualified = new Set<string>();
+  readonly #lastSegments = new Set<string>();
+
+  /** 범위에 관계 이름 하나를 더한다. */
+  add(channel: string): void {
+    const key = normalizeRelationKey(channel);
+    (channel.includes('.') ? this.#qualified : this.#unqualified).add(key);
+    this.#lastSegments.add(lastRelationSegment(key));
+  }
+
+  /** 관계 이름이 범위 안일 수 있는지 확인한다. */
+  covers(channel: string): boolean {
+    const key = normalizeRelationKey(channel);
+    const last = lastRelationSegment(key);
+    return channel.includes('.') ? this.#qualified.has(key) || this.#unqualified.has(last) : this.#lastSegments.has(last);
+  }
 }
 
 /** persistence 선언 측 인덱스다 — 조인과 관계 해석기가 같은 규칙을 공유한다. */
@@ -1688,7 +1782,7 @@ interface RelationDeclIndex {
 type RelationBucketOutcome =
   | { readonly status: 'resolved'; readonly key: string }
   | { readonly status: 'missing' }
-  | { readonly status: 'ambiguous'; readonly candidates: readonly string[] };
+  | { readonly status: 'ambiguous'; readonly keys: readonly string[]; readonly candidates: readonly string[] };
 
 /** persistence 문서의 정적 선언을 관계·컬럼 인덱스로 모으고 증거를 정렬·중복 제거한다. */
 function collectRelationDecls(documents: readonly BridgeFactsDocument[]): RelationDeclIndex {
@@ -1732,6 +1826,7 @@ function resolveRelationBucket(index: RelationDeclIndex, bucketKey: string): Rel
   // 키 순과 철자 순이 어긋날 수 있으므로 매핑 뒤에 다시 정렬한다.
   return {
     status: 'ambiguous',
+    keys: candidates,
     candidates: candidates.map((key) => index.objectDecls.get(key)!.channel).sort(compareStrings),
   };
 }
@@ -1767,7 +1862,7 @@ function collectRelationDecl(
     lastSegmentIndex.set(segment, keys);
     return;
   }
-  const key = `${qualifiedKey}${COLUMN_KEY_SEPARATOR}${normalizeIdentifier(fact.method)}`;
+  const key = `${qualifiedKey}${COLUMN_KEY_SEPARATOR}${normalizeColumn(fact.method)}`;
   const list = columnDecls.get(key) ?? [];
   list.push(endpoint);
   columnDecls.set(key, list);
@@ -1789,22 +1884,74 @@ function normalizeRelationKey(channel: string): string {
     .join(SEGMENT_SEPARATOR);
 }
 
-/** 한 식별자 세그먼트의 escape를 풀고 소문자로 접는다. 컬럼 이름도 같게 접는다. */
+/**
+ * 컬럼 이름(`method`)을 조인 키로 접는다. 컬럼은 한정 구분자가 없는 원문 이름이라 escape를 풀지 않는다 — 풀면 이름이
+ * 실제로 `price%C3%A4`인 컬럼과 `priceä`인 컬럼이 하나가 된다.
+ */
+function normalizeColumn(column: string): string {
+  return column.toLowerCase();
+}
+
+/**
+ * 사용 측 컬럼 이름이 어느 이름을 뜻하는지 정할 수 없는지 본다.
+ *
+ * `platform: "dart"`의 기존 v1 생산자는 컬럼의 `%`·`.`도 `%25`·`%2E`로 바꿔 냈고 문서에 그 표시가 없다. 그래서
+ * `a%2Eb`는 원문일 수도 `a.b`일 수도 있다. 두 해석이 같은 이름(`a.b`, `100%`)은 모호하지 않다.
+ */
+export function isAmbiguousColumnName(platform: BridgePlatform, column: string): boolean {
+  return platform === 'dart' && /%(?:25|2E)/i.test(column);
+}
+
+/** 관계 이름의 한 세그먼트의 escape를 풀고 소문자로 접는다. */
 function normalizeIdentifier(segment: string): string {
   return unescapeIdentifier(segment).toLowerCase();
 }
 
-/** 생산자가 `%XX`로 escape한 식별자 세그먼트를 원래 문자로 되돌린다. */
+/**
+ * 생산자가 `%XX`로 escape한 식별자 세그먼트를 원래 문자로 되돌린다.
+ *
+ * 이어진 `%XX`는 UTF-8 바이트열이다. 바이트마다 문자 하나로 바꾸면 `%C3%A4`가 원문 `ä`와 다른 키가 된다. UTF-8이 아닌
+ * 바이트는 어떤 문자인지 알 수 없으므로 escape 그대로 둔다.
+ */
 function unescapeIdentifier(segment: string): string {
-  return segment.replace(/%([0-9A-Fa-f]{2})/g, (_, hex: string) => {
-    const code = Number.parseInt(hex, 16);
-    // %00·%01은 디코딩하면 조인 키의 구조 구분자(SEGMENT/COLUMN)와 같은
-    // 문자가 되어 키 경계를 오염시킨다 — 식별자가 담을 수 없는 문자라
-    // escape 그대로 둔다.
-    if (code <= 1) return `%${hex}`;
-    return String.fromCharCode(code);
+  return segment.replace(/(?:%[0-9A-Fa-f]{2})+/g, (run) => {
+    const bytes = Uint8Array.from(run.slice(1).split('%'), (hex) => Number.parseInt(hex, 16));
+    let text = '';
+    for (let index = 0; index < bytes.length;) {
+      const length = utf8SequenceLength(bytes[index]!);
+      const character = decodeUtf8(bytes.subarray(index, index + length));
+      // %00·%01은 디코딩하면 조인 키의 구조 구분자(SEGMENT/COLUMN)와 같은 문자가 되어 키 경계를 오염시킨다 —
+      // 식별자가 담을 수 없는 문자라 escape 그대로 둔다.
+      if (character === undefined || character <= '\u0001') {
+        text += run.slice(index * 3, index * 3 + 3);
+        index += 1;
+      } else {
+        text += character;
+        index += length;
+      }
+    }
+    return text;
   });
 }
+
+/** UTF-8 첫 바이트가 말하는 문자 길이다. 첫 바이트가 될 수 없는 값은 1이고 디코딩이 거부한다. */
+function utf8SequenceLength(lead: number): number {
+  if (lead >= 0xf0) return 4;
+  if (lead >= 0xe0) return 3;
+  return lead >= 0xc0 ? 2 : 1;
+}
+
+/** 문자 하나의 바이트열을 엄격하게 읽는다. 잘렸거나 UTF-8이 아니면 undefined다. */
+function decodeUtf8(bytes: Uint8Array): string | undefined {
+  try {
+    return strictUtf8.decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
+/** 바이트 순서 표시도 이름의 일부로 남기는 엄격한 UTF-8 해석기다. */
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /** 정규화된 한정 키의 마지막 세그먼트다 — 비한정 사용이 여기로 잇는다. */
 function lastRelationSegment(key: string): string {

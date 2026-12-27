@@ -34,6 +34,8 @@ export const checkIssueRuleDescriptions: Record<CheckIssueCode, string> = {
     'A receiver-side channel registration has no matching caller-side channel creation.',
   'handler-without-invocation':
     'A receiver-side bridge method handler has no matching caller-side invocation.',
+  'handler-without-invocation-unverified':
+    'A receiver-side bridge method handler has no matching caller-side invocation, and JavaScript sources that were not scanned may hide it.',
   'module-import-without-export':
     'A caller-side native module import has no matching export on any receiver-side document.',
   'module-import-without-export-unverified':
@@ -44,6 +46,8 @@ export const checkIssueRuleDescriptions: Record<CheckIssueCode, string> = {
     'A caller-side native module import matches an export name, but the observed exports resolve through a different bridge mechanism.',
   'module-export-without-import':
     'A receiver-side native module export has no matching caller-side import.',
+  'module-export-without-import-unverified':
+    'A receiver-side native module export has no matching caller-side import, and JavaScript sources that were not scanned may hide it.',
   'module-export-mechanism-mismatch':
     'A receiver-side native module export matches an import name, but the observed imports resolve through a different bridge mechanism.',
   'component-require-without-export':
@@ -54,6 +58,8 @@ export const checkIssueRuleDescriptions: Record<CheckIssueCode, string> = {
     'A caller-side native component require matches an export name, but the observed exports resolve through a different bridge mechanism.',
   'component-export-without-require':
     'A receiver-side native component export has no matching caller-side require.',
+  'component-export-without-require-unverified':
+    'A receiver-side native component export has no matching caller-side require, and JavaScript sources that were not scanned may hide it.',
   'component-export-mechanism-mismatch':
     'A receiver-side native component export matches a require name, but the observed requires resolve through a different bridge mechanism.',
   'unhandled-message-send':
@@ -74,6 +80,8 @@ export const checkIssueRuleDescriptions: Record<CheckIssueCode, string> = {
     'A JavaScript React Native event subscription has no observed native emission, and native analysis gaps may hide it.',
   'event-emit-without-listen':
     'A native React Native event emission has no observed JavaScript subscription with the same global event name.',
+  'event-emit-without-listen-unverified':
+    'A native React Native event emission has no observed JavaScript subscription, and JavaScript sources that were not scanned may hide it.',
   'relation-use-without-decl':
     'A code-side relation reference has no matching declaration in the observed schema catalog.',
   'relation-use-without-decl-unverified':
@@ -87,7 +95,7 @@ export const checkIssueRuleDescriptions: Record<CheckIssueCode, string> = {
   'column-use-without-decl':
     'A code-side column reference has no matching column declaration on the resolved relation.',
   'column-use-without-decl-unverified':
-    'A code-side column reference has no matching column declaration, and the schema catalog coverage is known to be incomplete.',
+    'A code-side column reference has no confirmed column declaration, because the schema catalog coverage is known to be incomplete or the column name may be raw or percent-escaped.',
   'route-call-without-decl':
     'An attributed root-anchored HTTP call has no matching route declaration on the scanned server side. Request and response fields, query parameters, and headers are not compared.',
   'route-call-without-decl-unverified':

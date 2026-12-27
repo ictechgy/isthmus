@@ -17,10 +17,14 @@ import {
   MAX_ROUTE_SUFFIX_COMPARISONS,
   type RouteDeclaration,
   type RouteSideOutcome,
+  type SuffixBudget,
 } from './route-index.ts';
 import {
+  clientRouteGapPrefixes,
+  contractRouteGapPrefixes,
   dynamicDeclarationRange,
   RouteLimitationScopeIndex,
+  serverRouteGapPrefixes,
   RouteScopeBudgetError,
   MAX_ROUTE_SCOPE_COMPARISONS,
   type RouteScopeEntry,
@@ -92,6 +96,14 @@ export interface RouteCallResult {
   readonly dynamicDeclGap: boolean;
   /** 이 호출에 적용되는 dynamic contract 공백이 있는지다. 규칙은 `dynamicDeclGap`과 같다. */
   readonly dynamicContractGap: boolean;
+  /**
+   * base 앵커 decl이 알 수 없는 접두사 뒤에서 이 호출을 받을 수 있는지다. 접두사를 모른다는 사실은 `pathAnchor: "base"`가
+   * 이미 말하므로 문서가 `unresolved-route-prefix:`를 신고하지 않아도 미매치·method 불일치를 증명하지 못한다. 그 두 결과만
+   * 계산하고 다른 결과는 false다.
+   */
+  readonly baseDeclGap: boolean;
+  /** base 앵커 contract의 같은 공백이다. */
+  readonly baseContractGap: boolean;
 }
 
 /** 귀속된 dynamic 호출 중 증명된 리터럴 접두사가 있는 것이다. query 후보로만 쓴다. */
@@ -166,27 +178,26 @@ type CompareEndpoints = (left: BridgeEndpoint, right: BridgeEndpoint) => number;
  *
  * 선언 측 문서는 route-decl·route-contract 사실이 있거나 roles에 server가 있는 문서, 호출 측
  * 문서는 roles에 client가 있는 문서다. 선언 측이 service를 선언한 문서·사실과 선언하지 않은
- * 것이 섞이면 scope를 정할 수 없어 입력 오류다.
+ * 것이 섞이면 scope를 정할 수 없어 입력 오류다. `excludeTests`면 테스트 소스 선언은 scope만 정하고 결합하지 않는다.
  */
 export function joinRouteFacts(
   documents: readonly BridgeFactsDocument[],
   compareEndpoints: CompareEndpoints,
+  excludeTests = false,
 ): RouteJoinResult {
   const http = documents.filter(({ target }) => target === 'http');
-  const services = declarationServices(http);
+  const joins = (fact: BridgeFact) => !excludeTests || !isTestDeclaration(fact);
+  const services = declarationServices(http, joins);
   const scopeNames = services === undefined ? [DEFAULT_ROUTE_SCOPE] : [...services].sort(compareStrings);
-  const budget = { remaining: MAX_ROUTE_SUFFIX_COMPARISONS };
-  const exactBudget = { remaining: MAX_ROUTE_EXACT_STEPS };
-  const scopeBudget = { remaining: MAX_ROUTE_SCOPE_COMPARISONS };
-  const shadowBudget = { remaining: MAX_ROUTE_SHADOW_COMPARISONS };
-  const inputs = partitionScopes(http, services, scopeNames);
+  const budgets = createRouteJoinBudgets();
+  const inputs = partitionScopes(http, services, scopeNames, joins);
   const scopes = scopeNames.map((scope) =>
-    buildScope(scope, inputs.get(scope)!, { budget, exactBudget, scopeBudget, shadowBudget }, compareEndpoints));
+    buildScope(scope, inputs.get(scope)!, { ...budgets, baseGapBudget: newBaseGapBudget() }, compareEndpoints));
   return {
     driftOnly: !http.some(isClientDocument),
     scopes,
     limitations: routeConsumerLimitations(http, {
-      countsDeclarations: () => true,
+      countsDeclarations: (_document, fact) => joins(fact),
       countsCalls: () => true,
       isAttributed: (document, fact) => attributedScope(effectiveService(document, fact), services) !== undefined,
     }),
@@ -215,6 +226,10 @@ export interface RouteLinkRule {
    * link가 좁힌 서비스의 선언만 잇기 위해서다 — 다른 서비스의 선언에 호출을 잇지 않는다.
    */
   readonly includesDeclaration: (document: BridgeFactsDocument, fact: BridgeFact) => boolean;
+  /** 호출을 그 선언 측과 비교할지다. 아니면 그 측의 결과가 없다. 없으면 두 측을 모두 비교한다. */
+  readonly evaluates?: (call: BridgeEndpoint, side: 'decl' | 'contract') => boolean;
+  /** 여러 조인이 나눠 쓸 작업 예산이다. 없으면 이 조인만의 새 예산을 쓴다. */
+  readonly budgets?: RouteJoinBudgets;
 }
 
 /**
@@ -260,15 +275,13 @@ function buildLinkScope(
   const declScanned = servers.some((document) =>
     document.platform !== 'openapi' && (document.roles?.includes('server') ?? false));
   const contractDocuments = servers.filter(({ platform }) => platform === 'openapi').length;
-  const budget = { remaining: MAX_ROUTE_SUFFIX_COMPARISONS };
-  const exactBudget = { remaining: MAX_ROUTE_EXACT_STEPS };
-  const shadows = findRouteShadows(decls, { remaining: MAX_ROUTE_SHADOW_COMPARISONS });
+  const { budget, exactBudget, scopeBudget, shadowBudget, baseGapBudget } = rule.budgets ?? createRouteJoinBudgets();
+  const shadows = findRouteShadows(decls, shadowBudget);
   const declIndex = new RouteIndex(indexedDeclarations(decls, shadows), budget, exactBudget);
   const contractIndex = new RouteIndex(contracts.map(({ declaration }) => declaration), budget, exactBudget);
-  const scopeBudget = { remaining: MAX_ROUTE_SCOPE_COMPARISONS };
   const serverScopes = new RouteLimitationScopeIndex(servers, scopeBudget);
   const clientScopes = new RouteLimitationScopeIndex(clients, scopeBudget);
-  const dynamic = dynamicGaps(declarations, scopeBudget);
+  const dynamic = dynamicGaps(declarations, scopeBudget, baseGapBudget);
   const calls: RouteCallResult[] = [];
   const prefixCalls: RoutePrefixCall[] = [];
   let dynamicCalls = 0;
@@ -288,8 +301,9 @@ function buildLinkScope(
         }
         continue;
       }
-      calls.push(matchCall(fact, endpoint, declScanned ? declIndex : undefined,
-        contractDocuments > 0 ? contractIndex : undefined, serverScopes, dynamic));
+      const sides = { decl: rule.evaluates?.(endpoint, 'decl') ?? true, contract: rule.evaluates?.(endpoint, 'contract') ?? true };
+      calls.push(matchCall(fact, endpoint, declScanned && sides.decl ? declIndex : undefined,
+        contractDocuments > 0 && sides.contract ? contractIndex : undefined, serverScopes, dynamic, sides));
     }
   }
   return {
@@ -345,6 +359,11 @@ function effectiveService(document: BridgeFactsDocument, fact: BridgeFact): stri
   return fact.service ?? document.service;
 }
 
+/** 테스트 소스에서 온 서버 선언인지다. */
+export function isTestDeclaration(fact: BridgeFact): boolean {
+  return fact.kind === 'route-decl' && fact.testSource === true;
+}
+
 /** 선언 측 사실인지 확인한다. */
 function isDeclarationFact(fact: BridgeFact): boolean {
   return fact.kind === 'route-decl' || fact.kind === 'route-contract';
@@ -355,15 +374,26 @@ function isDeclarationFact(fact: BridgeFact): boolean {
  *
  * 선언 측 문서·사실 중 일부만 service를 가지면 이름 없는 선언을 어느 scope에 둘지 정할 수
  * 없다. 추측하지 않고 입력 오류로 거부한다.
+ *
+ * `joins`가 뺀 선언도 그 문서가 스캔한 service를 밝히므로 집합에 넣는다. 빼면 마지막 선언이 테스트로 옮겨 간 service의
+ * 호출이 미매치가 아니라 미귀속이 된다. 다만 결합하는 선언이 모두 이름이 없으면 단일 서비스 입력이다.
  */
-function declarationServices(documents: readonly BridgeFactsDocument[]): Set<string> | undefined {
+function declarationServices(
+  documents: readonly BridgeFactsDocument[],
+  joins: (fact: BridgeFact) => boolean,
+): Set<string> | undefined {
   const declared = new Set<string>();
+  const scanned = new Set<string>();
   let undeclared = false;
   for (const document of documents.filter(isDeclarationDocument)) {
-    const facts = document.facts.filter(isDeclarationFact);
+    const declarations = document.facts.filter(isDeclarationFact);
+    const facts = declarations.filter(joins);
+    const excluded = declarations.filter((fact) => !joins(fact))
+      .flatMap((fact) => effectiveService(document, fact) ?? []);
+    for (const service of excluded) scanned.add(service);
     if (facts.length === 0) {
-      if (document.service === undefined) undeclared = true;
-      else declared.add(document.service);
+      if (document.service !== undefined) declared.add(document.service);
+      else if (excluded.length === 0) undeclared = true;
     }
     for (const fact of facts) {
       const service = effectiveService(document, fact);
@@ -377,7 +407,9 @@ function declarationServices(documents: readonly BridgeFactsDocument[]): Set<str
       + 'set service on every route-decl/route-contract document (or fact) or remove it from all.',
     );
   }
-  return declared.size === 0 ? undefined : declared;
+  if (undeclared) return undefined;
+  const services = new Set([...declared, ...scanned]);
+  return services.size === 0 ? undefined : services;
 }
 
 /** 호출 하나가 귀속되는 scope 이름이다. 귀속되지 않으면 undefined다. */
@@ -431,12 +463,14 @@ interface ScopeInputs {
  *
  * scope마다 입력 전체를 다시 거르면 비용이 service 수 × 사실 수가 된다(service가 수백 개인 모노레포 문서). 귀속 규칙은
  * scope마다 거르던 것과 같아서 각 scope가 받는 문서·사실 집합과 입력 순서가 그대로다. 단일 서비스 입력(`services`
- * 없음)은 scope가 `default` 하나이고 모든 선언 측 문서·사실과 client 문서가 그 scope다.
+ * 없음)은 scope가 `default` 하나이고 모든 선언 측 문서·사실과 client 문서가 그 scope다. `joins`가 뺀 선언은 문서를 그
+ * scope의 서버 측 문서로 두기만 한다.
  */
 function partitionScopes(
   documents: readonly BridgeFactsDocument[],
   services: Set<string> | undefined,
   scopeNames: readonly string[],
+  joins: (fact: BridgeFact) => boolean,
 ): Map<string, ScopeInputs> {
   const inputs = new Map(scopeNames.map((scope): [string, ScopeInputs] =>
     [scope, { serverDocuments: [], clientDocuments: [], declarations: [], calls: [], unboundCalls: 0 }]));
@@ -456,7 +490,7 @@ function partitionScopes(
       if (isDeclarationFact(fact)) {
         declares = true;
         const owner = ownerOf(service);
-        owner?.declarations.push({ documentIndex, document, fact });
+        if (joins(fact)) owner?.declarations.push({ documentIndex, document, fact });
         if (owner !== undefined) owners.add(owner);
       } else if (fact.kind === 'route-call') {
         const scope = attributedScope(service, services);
@@ -498,23 +532,44 @@ function positionedDeclarations(
   return found;
 }
 
-/** 한 조인의 모든 scope가 공유하는 작업 예산이다. 어느 하나라도 넘으면 조인 전체가 부분 결과 없이 실패한다. */
-interface RouteJoinBudgets {
+/** 한 조인의 모든 scope(또는 같은 예산을 받은 여러 link 조인)가 공유하는 작업 예산이다. 어느 하나라도 넘으면 부분 결과 없이 실패한다. */
+export interface RouteJoinBudgets {
   /** base 앵커 suffix 후보 비교다. */
-  readonly budget: { remaining: number };
+  readonly budget: SuffixBudget;
   /** root↔root 정확 매칭의 trie 방문과 후보 평가다. */
   readonly exactBudget: { remaining: number };
   /** 한계 스코프 대조다. */
   readonly scopeBudget: { remaining: number };
   /** registration-order 가림 분석이다. */
   readonly shadowBudget: { remaining: number };
+  /** base 앵커 선언이 만드는 공백의 대조다. */
+  readonly baseGapBudget: { remaining: number };
+}
+
+/** 상한만큼 남은 새 작업 예산이다. */
+export function createRouteJoinBudgets(): RouteJoinBudgets {
+  return {
+    budget: { remaining: MAX_ROUTE_SUFFIX_COMPARISONS },
+    exactBudget: { remaining: MAX_ROUTE_EXACT_STEPS },
+    scopeBudget: { remaining: MAX_ROUTE_SCOPE_COMPARISONS },
+    shadowBudget: { remaining: MAX_ROUTE_SHADOW_COMPARISONS },
+    baseGapBudget: newBaseGapBudget(),
+  };
+}
+
+/**
+ * 새 base 공백 예산이다. suffix 비교 예산이 이미 (호출, 선언) 쌍 수를 묶으므로, 쌍마다 몇 칸을 쓰는 만큼 넓힌 자기 예산을
+ * 쓴다 — 신고된 스코프가 쓸 예산을 줄이지 않기 위해서다.
+ */
+function newBaseGapBudget(): { remaining: number } {
+  return { remaining: MAX_ROUTE_SUFFIX_COMPARISONS * BASE_GAP_CELLS_PER_PAIR };
 }
 
 /** 한 scope의 선언·호출을 모으고 호출마다 양쪽 결과를 계산한다. 입력은 `partitionScopes`가 이 scope 몫으로 나눴다. */
 function buildScope(
   scope: string,
   inputs: ScopeInputs,
-  { budget, exactBudget, scopeBudget, shadowBudget }: RouteJoinBudgets,
+  { budget, exactBudget, scopeBudget, shadowBudget, baseGapBudget }: RouteJoinBudgets,
   compareEndpoints: CompareEndpoints,
 ): RouteScope {
   const { serverDocuments, clientDocuments } = inputs;
@@ -530,7 +585,7 @@ function buildScope(
   const contractIndex = new RouteIndex(contracts.map(({ declaration }) => declaration), budget, exactBudget);
   const serverScopes = new RouteLimitationScopeIndex(serverDocuments, scopeBudget);
   const clientScopes = new RouteLimitationScopeIndex(clientDocuments, scopeBudget);
-  const dynamic = dynamicGaps(inputs.declarations, scopeBudget);
+  const dynamic = dynamicGaps(inputs.declarations, scopeBudget, baseGapBudget);
   const calls: RouteCallResult[] = [];
   const prefixCalls: RoutePrefixCall[] = [];
   let dynamicCalls = 0;
@@ -574,6 +629,7 @@ function matchCall(
   contractIndex: RouteIndex | undefined,
   serverScopes: RouteLimitationScopeIndex,
   dynamic: DynamicGaps,
+  sides: { readonly decl: boolean; readonly contract: boolean } = { decl: true, contract: true },
 ): RouteCallResult {
   const parsed = parseRouteTemplate(fact.channel as string);
   // 파서가 이미 검증한 템플릿이라 실패하면 내부 불변 위반이다.
@@ -599,10 +655,19 @@ function matchCall(
     masked: (fact.maskedSegments ?? 0) > 0,
     ...(decl === undefined ? {} : { decl }),
     ...(contract === undefined ? {} : { contract }),
-    serverLimitations: unbound ? serverScopes.applicable({ ...probe, side: 'call' }) : serverScopes.messages,
-    dynamicDeclGap: applies(dynamic.decls),
-    dynamicContractGap: applies(dynamic.contracts),
+    // 판정하는 측의 공백만 결과에 쓰인다. 나머지 한계는 비교하지 않는다.
+    serverLimitations: unbound ? serverScopes.applicable({ ...probe, side: 'call' },
+      [...(sides.decl ? serverRouteGapPrefixes : []), ...(sides.contract ? contractRouteGapPrefixes : [])]) : serverScopes.messages,
+    dynamicDeclGap: sides.decl && applies(dynamic.decls),
+    dynamicContractGap: sides.contract && applies(dynamic.contracts),
+    baseDeclGap: isUnbound(decl) && dynamic.baseDecls.applicable({ ...probe, side: 'call' }).length > 0,
+    baseContractGap: isUnbound(contract) && dynamic.baseContracts.applicable({ ...probe, side: 'call' }).length > 0,
   };
+}
+
+/** 선언에 닿지 않았다고 단정하는 결과(미매치·method 불일치)인지다. */
+function isUnbound(outcome: RouteSideOutcome | undefined): boolean {
+  return outcome?.status === 'missing' || outcome?.status === 'method-mismatch';
 }
 
 /** method가 확정된 사실이면 method 필드를 만든다. */
@@ -615,7 +680,7 @@ function methodField(fact: BridgeFact): { method?: HttpMethod } {
  *
  * registration-order 문서의 decl은 `registration`을 단다. group 키는 입력 순번의 문서까지 구분한다 — 순서는 한
  * 생산자 실행(한 라우터 체인) 안에서만 뜻이 있어, 다른 문서의 같은 group 문자열(모노레포의 두 Django 앱 등)과 섞으면
- * 다른 앱의 decl이 먼저 등록한 것처럼 보인다. 중복 증거는 `order`까지 같아야 합친다(같은 위치를 두 번 등록한
+ * 다른 앱의 decl이 먼저 등록한 것처럼 보인다. 선언 측 사실이 모두 같은 문서를 두 번 주면 같은 체인이다(`chainOwners`). 중복 증거는 `order`까지 같아야 합친다(같은 위치를 두 번 등록한
  * 목록의 앞 순번이 사라지지 않게). `facts`는 이 scope의 선언 측 사실이고 입력 순서를 지킨다.
  */
 function collectDeclarations(
@@ -626,11 +691,13 @@ function collectDeclarations(
   const collected = new Map<string, Omit<RouteDeclarationFact, 'called' | 'clientLimitations' | 'declaration'> & {
     readonly declaration: Omit<RouteDeclaration, 'id'>;
   }>();
+  const chains = chainOwners(facts);
   for (const { documentIndex, document, fact } of facts) {
     if (fact.kind !== kind || fact.dynamic || fact.channel === null) continue;
     const parsed = parseRouteTemplate(fact.channel);
     if (!parsed.ok) throw new Error('Validated route template failed to parse.');
     const endpoint = routeEndpoint(document.platform, fact);
+    const registration = registrationField(document, chains.get(documentIndex)!, fact);
     const constraints = new Map<number, RouteParamConstraint['kind']>(
       (fact.paramConstraints ?? []).map(({ segment, kind: constraintKind }) => [segment, constraintKind]));
     const entry = {
@@ -644,7 +711,7 @@ function collectDeclarations(
         caseInsensitive: fact.caseInsensitive === true,
         catchAllPrefix: fact.catchAllPrefix === true,
         constraints,
-        ...registrationField(document, documentIndex, fact),
+        ...registration,
         ...(fact.narrowed === true ? { narrowed: true as const } : {}),
       },
       endpoint,
@@ -652,22 +719,53 @@ function collectDeclarations(
       testSource: fact.testSource === true,
       constraintsKey: JSON.stringify(fact.paramConstraints ?? []),
     };
-    // 같은 위치·심볼·route 정보의 사실은 증거 하나다. 매칭 속성까지 같아야 합친다.
+    // 같은 위치·심볼·route 정보의 사실은 증거 하나다. 매칭 속성과 디스패치 단위까지 같아야 합친다 — 다른 체인의 사본이
+    // 덮어쓰면 문서 순서에 따라 단위가 바뀌고, 합성 접두사 decl이 명시적 decl을 덮어쓰면 품질이 바뀐다.
     collected.set(JSON.stringify([endpointKey(endpoint), entry.declaration.trailingSlash ?? null,
-      entry.declaration.caseInsensitive, entry.narrowed, entry.constraintsKey,
-      fact.order === undefined ? null : [fact.order.group, fact.order.index]]), entry);
+      entry.declaration.caseInsensitive, entry.narrowed, entry.constraintsKey, entry.declaration.catchAllPrefix,
+      registration.registration === undefined ? null
+        : [registration.registration.group ?? null, registration.registration.index ?? null]]), entry);
   }
   return [...collected.values()]
     .sort((left, right) => compareEndpoints(left.endpoint, right.endpoint) ||
       compareStrings(JSON.stringify([left.narrowed, left.constraintsKey, left.declaration.trailingSlash ?? null,
-        left.declaration.caseInsensitive]), JSON.stringify([right.narrowed, right.constraintsKey,
-        right.declaration.trailingSlash ?? null, right.declaration.caseInsensitive])))
+        left.declaration.caseInsensitive, left.declaration.catchAllPrefix, left.declaration.registration?.index ?? null]), JSON.stringify([right.narrowed, right.constraintsKey,
+        right.declaration.trailingSlash ?? null, right.declaration.caseInsensitive, right.declaration.catchAllPrefix,
+        right.declaration.registration?.index ?? null])))
     .map((entry, id) => ({ ...entry, declaration: { ...entry.declaration, id } }));
 }
 
 /**
+ * 문서 순번마다 그 문서의 체인을 대표하는 문서 순번이다.
+ *
+ * 선언 측 사실 전체가 같은 registration-order 문서(같은 문서를 두 번 준 입력)는 첫 문서가 대표해 사실이 하나로 합쳐진다.
+ * 일부만 같은 문서는 다른 실행의 체인이므로 자기 자신이 대표다.
+ */
+function chainOwners(facts: readonly PositionedFact[]): Map<number, number> {
+  const contents = new Map<number, { readonly document: BridgeFactsDocument; readonly facts: BridgeFact[] }>();
+  for (const { documentIndex, document, fact } of facts) {
+    const content = contents.get(documentIndex);
+    if (content === undefined) contents.set(documentIndex, { document, facts: [fact] });
+    else content.facts.push(fact);
+  }
+  const owners = new Map<number, number>();
+  const first = new Map<string, number>();
+  const ordered = [...contents].filter(([, { document }]) => document.dispatch === 'registration-order');
+  for (const documentIndex of contents.keys()) owners.set(documentIndex, documentIndex);
+  // 비교할 상대가 없으면 직렬화하지 않는다.
+  if (ordered.length < 2) return owners;
+  for (const [documentIndex, { document, facts: declared }] of ordered) {
+    const key = JSON.stringify([document.platform, document.project, document.tool.name, document.service ?? null, declared]);
+    const owner = first.get(key);
+    if (owner === undefined) first.set(key, documentIndex);
+    else owners.set(documentIndex, owner);
+  }
+  return owners;
+}
+
+/**
  * registration-order 문서의 decl이면 등록 순서 필드를 만든다. `order`가 없는 decl은 순서를 비교하지 않는 decl이다.
- * group 키에 입력 순번을 넣어 다른 문서의 같은 group 문자열과 구분한다.
+ * group 키에 체인을 대표하는 문서의 입력 순번을 넣어 다른 문서의 같은 group 문자열과 구분한다.
  */
 function registrationField(
   document: BridgeFactsDocument,
@@ -702,7 +800,9 @@ function markCalled(
   for (const { declaration, endpoint } of facts) {
     if (declaration.catchAllPrefix) continue;
     const key = JSON.stringify([declaration.method, endpoint.symbol?.usr ?? null, declaration.template]);
-    originals.set(key, [...(originals.get(key) ?? []), declaration.id]);
+    const ids = originals.get(key);
+    if (ids === undefined) originals.set(key, [declaration.id]);
+    else ids.push(declaration.id);
   }
   for (const { declaration, endpoint } of facts) {
     if (!declaration.catchAllPrefix || !called.has(declaration.id)) continue;
@@ -721,7 +821,7 @@ function markCalled(
       clientLimitations: reported
         ? clientScopes.applicable({
           segments: declaration.segments, anchor: declaration.anchor, method: declaration.method, side: 'declaration',
-        })
+        }, clientRouteGapPrefixes)
         : clientScopes.messages,
     };
   });
@@ -735,21 +835,32 @@ function uniqueCalls(calls: readonly RouteCallResult[], compareEndpoints: Compar
     compareEndpoints(left.endpoint, right.endpoint) || Number(left.masked) - Number(right.masked));
 }
 
-/** scope 하나의 dynamic 선언 측 공백이다. 색인은 호출마다 적용 여부를 볼 때, `summary`는 scope 결과에 싣는다. */
+/**
+ * scope 하나에서 선언 사실 자체가 만드는 공백이다: dynamic 선언과 base 앵커 정적 선언. 색인은 호출마다 적용 여부를 볼 때,
+ * `summary`(dynamic만)는 scope 결과에 싣는다.
+ */
 interface DynamicGaps {
   readonly decls: RouteLimitationScopeIndex;
   readonly contracts: RouteLimitationScopeIndex;
+  readonly baseDecls: RouteLimitationScopeIndex;
+  readonly baseContracts: RouteLimitationScopeIndex;
   readonly summary: Pick<RouteScope, 'dynamicDecls' | 'dynamicContracts' | 'dynamicDeclEntries' | 'dynamicContractEntries'>;
 }
 
-/** scope의 dynamic decl·contract를 모아 공백 색인을 만든다. 비교 예산은 한계 스코프 색인과 공유한다. */
+/**
+ * scope의 dynamic decl·contract와 base 앵커 선언을 모아 공백 색인을 만든다. dynamic 비교 예산은 한계 스코프 색인과
+ * 공유하고, base 선언은 자기 예산을 쓴다.
+ */
 function dynamicGaps(
   facts: readonly PositionedFact[],
   scopeBudget: { remaining: number },
+  baseBudget: { remaining: number },
 ): DynamicGaps {
   const decls = collectDynamic(facts, 'route-decl');
   const contracts = collectDynamic(facts, 'route-contract');
   return {
+    baseDecls: new RouteLimitationScopeIndex(collectBase(facts, 'route-decl'), baseBudget),
+    baseContracts: new RouteLimitationScopeIndex(collectBase(facts, 'route-contract'), baseBudget),
     decls: new RouteLimitationScopeIndex(decls.entries, scopeBudget),
     contracts: new RouteLimitationScopeIndex(contracts.entries, scopeBudget),
     summary: {
@@ -759,6 +870,26 @@ function dynamicGaps(
       dynamicContractEntries: contracts.entries,
     },
   };
+}
+
+/** base 앵커 공백 비교가 (호출, 선언) 쌍마다 쓸 수 있는 칸 수의 평균 상한이다. */
+const BASE_GAP_CELLS_PER_PAIR = 8;
+
+/** base 앵커 정적 선언이 받을 수 있는 요청이다: 알 수 없는 앞부분 뒤의 템플릿과 선언의 method. 같은 범위는 하나로 둔다. */
+function collectBase(facts: readonly PositionedFact[], kind: 'route-decl' | 'route-contract'): RouteScopeEntry[] {
+  const entries = new Map<string, RouteScopeEntry>();
+  for (const { fact } of facts) {
+    if (fact.kind !== kind || fact.dynamic || fact.channel === null || fact.pathAnchor !== 'base') continue;
+    const key = JSON.stringify([fact.method, fact.channel]);
+    entries.set(key, {
+      message: key,
+      range: {
+        templateSuffixes: [fact.channel],
+        ...(fact.method === undefined || fact.method === 'ANY' ? {} : { methods: [fact.method as HttpMethod] }),
+      },
+    });
+  }
+  return [...entries.values()];
 }
 
 /**

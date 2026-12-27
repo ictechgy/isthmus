@@ -32,7 +32,8 @@ isthmus serve --verbose  # usage 64 — 플래그는 없다
 
 ## 도구
 
-`documents`를 받는 도구의 `documents`는 GRAPH-EXCHANGE v1/v2 브리지 사실 문서 경로 2개 이상이다
+`documents`를 받는 도구의 `documents`는 GRAPH-EXCHANGE v1/v2 브리지 사실 문서 경로 2개 이상이다(`impact`는 v1만 받는다).
+`arguments`가 객체가 아니거나, 스키마에 없는 이름이거나, 광고한 `minItems`보다 짧은 배열이면 -32602다
 (`preflight`·`trace`는 context 경로 하나를 받는다).
 `check`·`query`는 target `http` 문서도 받아 CLI와 같은 http 진단(`scope` 포함)과 `route:` 주체를
 내고, 나머지 도구는 http 문서를 CLI와 같은 원인 문구로 거부한다. 귀속되지 않은 호출의 경로·host는

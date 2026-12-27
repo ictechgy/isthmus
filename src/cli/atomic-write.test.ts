@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -77,6 +77,39 @@ test('임시 이름에 심링크가 놓여 있으면 대상 파일을 덮어쓰�
       (await readdir(root)).includes('predicted.tmp'),
       true,
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('대상이 심링크면 링크와 가리키던 파일을 모두 그대로 두고 거부한다', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'isthmus-atomic-write-'));
+  try {
+    const shared = join(root, 'shared.json');
+    await writeFile(shared, 'original', { encoding: 'utf8' });
+    const target = join(root, 'baseline.json');
+    await symlink(shared, target);
+
+    await assert.rejects(() => writeTextAtomically(target, 'contents'), /symbolic link/);
+    assert.equal((await lstat(target)).isSymbolicLink(), true);
+    assert.equal(await readFile(shared, 'utf8'), 'original');
+    assert.deepEqual((await readdir(root)).sort(), ['baseline.json', 'shared.json']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('이미 있는 파일의 권한은 교체 뒤에도 유지한다', { skip: process.platform === 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'isthmus-atomic-write-'));
+  try {
+    const target = join(root, 'baseline.json');
+    await writeFile(target, 'first', { encoding: 'utf8' });
+    for (const mode of [0o664, 0o644, 0o600]) {
+      await chmod(target, mode);
+      await writeTextAtomically(target, `mode ${mode}`);
+      assert.equal((await stat(target)).mode & 0o777, mode);
+      assert.equal(await readFile(target, 'utf8'), `mode ${mode}`);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

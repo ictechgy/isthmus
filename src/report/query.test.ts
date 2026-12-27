@@ -693,7 +693,7 @@ test('모호한 relation 질의는 후보의 다시 질의할 수 있는 이름�
   // 후보를 골라 다시 물으면 그 선언과, 그 선언이 후보인 모호성 진단이 함께 보인다.
   const chosen = createRelationQuery(joined, resolver, 'relation:audit.events');
   assert.deepEqual(chosen.result?.issues?.map(({ code: issueCode }) => issueCode),
-    ['ambiguous-relation-use', 'relation-decl-without-use']);
+    ['ambiguous-relation-use', 'relation-decl-without-use-unverified']);
   assert.ok(encodeBridgeQuery(chosen).includes('"kind": "relation"'));
 });
 

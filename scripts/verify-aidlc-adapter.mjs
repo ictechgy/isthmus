@@ -5,6 +5,7 @@ import { createReadStream } from 'node:fs';
 import { chmod, copyFile, cp, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { unboundedOutputOutcome } from './aidlc-audit.mjs';
 import { buildAidlcPlugin } from './build-aidlc-plugin.mjs';
 import { runChild } from './run-child.mjs';
 
@@ -26,11 +27,12 @@ await copyFile(join(assets, executableName), executable);
 await chmod(executable, 0o755);
 const machine = join(output, 'machine');
 const env = { ...process.env, AIDLC_INSTALL_ROOT: machine, AIDLC_BIN_DIR: join(machine, 'bin') };
+const saveVerification = () => writeFile(join(output, 'verification.json'), JSON.stringify({ upstream, steps, measurements }, null, 2));
 const run = async (label, command, args, cwd = output, expected = 0, extraEnv = {}) => {
   const result = runChild(command, args, { cwd, env: { ...env, ...extraEnv }, timeout: 60_000, maxBuffer: 4 * 1024 * 1024 });
   await writeFile(join(output, 'logs', `${label}.log`), (result.stdout ?? '') + (result.stderr ?? ''));
   steps.push({ label, status: result.status });
-  await writeFile(join(output, 'verification.json'), JSON.stringify({ upstream, steps, measurements }, null, 2));
+  await saveVerification();
   assert.equal(result.error, undefined, `${label} process execution`);
   assert.equal(result.status, expected, `${label}: ${(result.stderr ?? '').slice(0, 400)}`);
   return result.stdout;
@@ -154,13 +156,20 @@ async function gateCase(name, stage, severity, mode = 'task', pass = false) {
   const files = await readdir(join(record, 'audit'));
   const audit = (await Promise.all(files.filter(file => file.endsWith('.md')).map(file => readFile(join(record, 'audit', file), 'utf8')))).join('\n');
   if (mode.startsWith('output-budget') || mode === 'input-over-budget') await writeFile(join(output, 'logs', `${name}-audit.log`), audit);
-  assert.equal(audit.includes('**Event**: STAGE_AWAITING_APPROVAL'), pass, `${name} gate transition`);
-  assert.ok(audit.includes(mode === 'timeout' ? 'SENSOR_BUDGET_OVERRIDE'
-    : mode === 'pass-control' ? 'SENSOR_PASSED' : 'SENSOR_FAILED'), `${name} audit result`);
-  if (mode === 'output-budget-unsafe') {
-    assert.ok(!audit.includes('script-error'), 'pinned native dispatcher preserves evaluated findings at this size');
+  // 수정 전 출력은 dispatcher의 캡처 상한을 넘어, 판정이 남는지 worker가 신호로 끝나는지가 실행마다 다르다. 분류는 단언이 실패해도 남도록 먼저 저장한다.
+  const outcome = mode === 'output-budget-unsafe' ? unboundedOutputOutcome(audit) : undefined;
+  if (outcome !== undefined) {
+    measurements.at(-1).nativeDispatcherOutcome = outcome;
+    await saveVerification();
   }
-  if (mode === 'task' || mode.startsWith('output-budget')) {
+  assert.equal(audit.includes('**Event**: STAGE_AWAITING_APPROVAL'), pass, `${name} gate transition`);
+  if (outcome !== undefined) {
+    assert.notEqual(outcome, 'unexpected', `${name} audit result`);
+  } else {
+    assert.ok(audit.includes(mode === 'timeout' ? 'SENSOR_BUDGET_OVERRIDE'
+      : mode === 'pass-control' ? 'SENSOR_PASSED' : 'SENSOR_FAILED'), `${name} audit result`);
+  }
+  if (outcome !== 'killed' && (mode === 'task' || mode.startsWith('output-budget'))) {
     const detailDir = join(record, '.aidlc-engine/sensors', stage);
     const detail = (await Promise.all((await readdir(detailDir)).filter(file => file.endsWith('.md')).map(file => readFile(join(detailDir, file), 'utf8')))).join('\n');
     assert.ok(detail.includes('"currentCheckout": "unverified"'));

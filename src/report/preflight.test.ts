@@ -390,6 +390,26 @@ test('분기 근거가 불완전한 method handler는 넓은 후보와 정밀도
   assert.ok(report.limitations.some(({ code }) => code === 'unresolved-method-handler-scope'));
 });
 
+test('수신자 하나라도 불완전하면 간접 도달한 완전한 수신자의 배선도 연다', () => {
+  const input = scopedMethodContext('helper');
+  // other의 완전한 절은 도달하지 않은 심볼만 호출한다. 같은 메서드의 불완전한 두 번째 수신자는 분석이 도달하지 않았다.
+  const extra = (order: 'first' | 'last') => input.bridges.map((document) => {
+    if (document.platform !== 'swift') return document;
+    const other = document.facts.find(({ method }) => method === 'other')!;
+    const incomplete = { ...other, location: at('ios/Second.swift', 7), symbol: { qualifiedName: 'Second.handle', usr: 's:second' },
+      handlerScope: { start: at('ios/Second.swift', 7), end: at('ios/Second.swift', 9), complete: false }, dependencies: [] };
+    // 등록 사실이 있으면 등록 배선만으로도 경계가 열려 핸들러 배선을 검사하지 못한다.
+    const facts = document.facts.filter(({ kind }) => kind !== 'channel-register');
+    // 계약 파서를 거쳐 실제 생산자가 낼 수 있는 문서만 검사한다.
+    return parseBridgeFactsDocument({ ...document, facts: order === 'first' ? [incomplete, ...facts] : [...facts, incomplete] });
+  });
+  for (const order of ['first', 'last'] as const) {
+    const report = createPreflightReport({ ...input, bridges: extra(order) });
+    assert.ok(report.boundaries.some(({ subject }) => subject.method === 'other'));
+    assert.ok(report.limitations.some(({ code }) => code === 'unresolved-method-handler-scope'));
+  }
+});
+
 /**
  * EventChannel transport 문서를 싣는 context다. 스트림 수신 심볼이 도달되면
  * event-channel 경계가 열리고 method 경계와 키 공간이 분리되는지 검증한다.

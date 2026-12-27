@@ -129,7 +129,7 @@ test('v1과 v2를 합친 문서의 전체 호출자 예산도 지킨다', () => 
     target: 'flutter' as const, channel: 'methods', method: 'read', invocations: callers, handlers,
   }] };
   const messages: MessageBridgeJoin = {
-    observedFacts: 6_100, unresolved: [], limitations: [], routes: [{
+    observedFacts: 6_100, unresolved: [], limitations: [], limitationsByTransport: new Map(), prefixes: [], routes: [{
       transport: 'event-channel', channel: 'streams', matching: 'literal', senders: callers, handlers,
     }],
   };

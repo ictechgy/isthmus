@@ -70,4 +70,9 @@ test('fingerprint 입력과 출력·캐시 경로 규칙을 지킨다', () => {
     /outside fingerprint input trees/u);
   assert.throws(() => validateCaptureConfig({ ...valid, output: 'same.json', cache: 'same.json' }, '/app'),
     /must differ/u);
+  assert.throws(() => validateCaptureConfig({ ...valid, output: 'c.json', cache: 'c.json.sources.json' }, '/app'),
+    /must differ/u);
+  // `..`로 시작하는 이름은 상위 디렉터리가 아니라 입력 트리 안의 정상 이름이다.
+  assert.throws(() => validateCaptureConfig({ ...valid, output: 'lib/..generated/context.json' }, '/app'),
+    /outside fingerprint input trees/u);
 });

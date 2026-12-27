@@ -73,7 +73,7 @@ test('CLI v2 전용 입력도 transport와 조인 한계를 원본 source 헤더
   assert.deepEqual(document.provenance.sources.map((source: Record<string, unknown>) => source.transport),
     ['event-channel', 'event-channel']);
   assert.deepEqual(document.provenance.limitations,
-    [{ platform: 'swift', target: 'flutter', tool: 'message-swift', message: staleWarning }]);
+    [{ platform: 'swift', target: 'flutter', tool: 'message-swift', message: staleWarning, transport: 'event-channel' }]);
 });
 
 test('CLI는 한계 개수·canonical 바이트·Unicode 거부 시 일부 root나 JSON을 출력하지 않는다', async () => {

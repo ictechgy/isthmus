@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, writeFile, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, realpath, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { capturePreflight } from './capture-preflight.mjs';
+import { capturePreflight, indexStoreEntries } from './capture-preflight.mjs';
 import {
   fixtureEnvironment, initHostileRepository, initPartialCloneWithPromisorMarker,
   initSuperprojectWithHostileSubmodule, markerKit, runGitWithoutLazyFetchControl,
@@ -291,7 +291,9 @@ test('CI git 선택은 rename 양쪽·추적되지 않은 소스를 포함하고
   assert.deepEqual(result.context.selection.swift.files, ['ios/Helper.swift']);
   assert.ok(result.report.limitations.some(({ message }) => message.includes('unmodeled-changes')));
   // 조회마다 바로 앞에서 설정 키를 다시 읽고, 그 순간의 드라이버를 빈 명령으로 덮는다.
-  assert.deepEqual(gitCalls.map(subcommand), ['config', 'rev-parse', 'config', 'diff', 'config', 'ls-files']);
+  // 변경 목록은 캐시 조회 전, prepare 뒤, 발행 직전에 다시 읽고 base commit은 한 번만 정한다.
+  const listing = ['config', 'diff', 'config', 'ls-files'];
+  assert.deepEqual(gitCalls.map(subcommand), ['config', 'rev-parse', ...listing, ...listing, ...listing]);
   for (const argument of ['core.fsmonitor=false', 'filter.lfs.clean=', 'filter.lfs.process=', 'filter.lfs.required=false',
     'diff.autoRefreshIndex=false', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty']) {
     assert.ok(gitCalls[3].includes(argument), argument);
@@ -430,7 +432,7 @@ test('since는 lazy fetch를 끄지 못하는 git(2.45 미만)에서 부분 clon
   const result = await capturePreflight({ ...plainRest, since: 'HEAD' }, { execute: oldGit(plain, plainCalls) });
   assert.deepEqual(await kit.found(), []);
   assert.deepEqual(result.context.selection.swift.files, ['ios/Helper.swift']);
-  assert.ok(plainCalls.length === 6 && !plainCalls.some((args) => args.includes('--no-lazy-fetch')));
+  assert.ok(plainCalls.length === 14 && !plainCalls.some((args) => args.includes('--no-lazy-fetch')));
 });
 
 test('선택한 v2 message producer는 같은 capture에 포함되고 캐시 설정을 구분한다', async (t) => {
@@ -474,4 +476,125 @@ test('Cartograph가 미인덱스 선택에 64와 부분 문서를 돌려주면 �
   assert.ok(analysis, 'Swift analysis must exist');
   assert.ok(analysis.limitations.some((value) => value.startsWith('cartograph-selection-issues')));
   assert.equal(analysis.roots.length, 0);
+});
+
+test('since는 prepare가 만들거나 고친 파일을 첫 수집부터 고르고, 같은 상태의 재수집은 캐시를 쓴다', async (t) => {
+  const f = await setup(t);
+  const kit = await markerKit(t);
+  await initHostileRepository(f.root, kit);
+  const { selection: _selection, ...rest } = f.config;
+  const base = realGit(f);
+  const execute = async (command, args, options) => {
+    if (command === 'prepare') {
+      await writeFile(join(f.root, 'lib/bridge.dart'), 'changed by prepare');
+      await writeFile(join(f.root, 'lib/generated.dart'), 'generated');
+    }
+    return base(command, args, options);
+  };
+  const first = await capturePreflight({ ...rest, since: 'HEAD' }, { execute });
+  assert.equal(first.cached, false);
+  assert.deepEqual(first.context.selection.dart.files, ['lib/bridge.dart', 'lib/generated.dart']);
+  assert.ok(first.report.roots.length > 0);
+  const second = await capturePreflight({ ...rest, since: 'HEAD' }, { execute });
+  assert.equal(second.cached, true);
+  assert.deepEqual(second.context, first.context);
+});
+
+test('since는 수집 도중 선언한 입력 밖의 변경 목록이 달라지면 발행하지 않는다', async (t) => {
+  const f = await setup(t);
+  const kit = await markerKit(t);
+  await initHostileRepository(f.root, kit);
+  const { selection: _selection, ...rest } = f.config;
+  const base = realGit(f);
+  await assert.rejects(capturePreflight({ ...rest, since: 'HEAD' }, { execute: async (command, args, options) => {
+    if (args[0] === 'query') await writeFile(join(f.root, 'outside.dart'), 'new source outside inputs');
+    return base(command, args, options);
+  } }), /changed during capture/u);
+});
+
+test('since는 부모가 다른 저장소의 GIT_DIR·GIT_WORK_TREE를 물려줘도 project의 변경을 고른다', async (t) => {
+  const f = await setup(t);
+  const kit = await markerKit(t);
+  await initHostileRepository(f.root, kit);
+  const other = join(kit.scratch, 'other');
+  await mkdir(other);
+  await writeFile(join(other, 'a.txt'), 'a');
+  await initHostileRepository(other, kit);
+  await writeFile(join(f.root, 'lib/bridge.dart'), 'changed');
+  process.env.GIT_DIR = join(other, '.git');
+  process.env.GIT_WORK_TREE = other;
+  t.after(() => { delete process.env.GIT_DIR; delete process.env.GIT_WORK_TREE; });
+  const { selection: _selection, ...rest } = f.config;
+  const result = await capturePreflight({ ...rest, since: 'HEAD' }, { execute: (command, args, options) => {
+    assert.ok(!('GIT_DIR' in options.env) && !('GIT_WORK_TREE' in options.env), command);
+    return command === 'git' ? runChild(command, args, options) : f.execute(command, args, options);
+  } });
+  assert.deepEqual(result.context.selection.dart.files, ['lib/bridge.dart']);
+});
+
+test('토큰은 준비 명령에만 주고 producer에는 러너 파일 명령과 함께 뺀다', async (t) => {
+  const f = await setup(t);
+  process.env.NODE_AUTH_TOKEN = 'secret';
+  process.env.GITHUB_ENV = '/runner/env';
+  t.after(() => { delete process.env.NODE_AUTH_TOKEN; delete process.env.GITHUB_ENV; });
+  const environments = new Map();
+  await capturePreflight(f.config, { execute: (command, args, options) => {
+    environments.set(command, options.env);
+    return f.execute(command, args, options);
+  } });
+  assert.equal(environments.get('prepare').NODE_AUTH_TOKEN, 'secret');
+  assert.equal(environments.get('prepare').GITHUB_ENV, undefined);
+  assert.equal(environments.get('cartograph').NODE_AUTH_TOKEN, undefined);
+  assert.equal(environments.get('dartograph').GITHUB_ENV, undefined);
+});
+
+test('소스가 그대로여도 Swift index store의 unit·record가 바뀌면 캐시를 버린다', async (t) => {
+  const f = await setup(t);
+  const store = join(f.root, '.build/index');
+  const config = { ...f.config, indexStore: '.build/index' };
+  const capture = async () => (await capturePreflight(config, { execute: f.execute })).cached;
+  assert.equal(await capture(), false);
+  assert.equal(await capture(), true, 'A missing store is a stable state.');
+  await mkdir(join(store, 'v5/units'), { recursive: true });
+  await mkdir(join(store, 'v5/records/AB'), { recursive: true });
+  assert.equal(await capture(), false);
+  await writeFile(join(store, 'v5/units/App.o-1'), 'unit one');
+  assert.equal(await capture(), false);
+  await writeFile(join(store, 'v5/units/App.o-1'), 'unit two');
+  assert.equal(await capture(), false, 'Same-size unit content');
+  await writeFile(join(store, 'v5/records/AB/App.swift-AB'), 'record');
+  assert.equal(await capture(), false);
+  // 리더가 옆에 만드는 데이터베이스는 수집 자체의 산출물이라 키에 넣지 않는다.
+  await mkdir(join(store, 'db'));
+  await writeFile(join(store, 'db/data.mdb'), 'reader database');
+  assert.equal(await capture(), true);
+});
+
+test('index store 요약은 하위 디렉터리 수와 무관하게 units·records 루트마다 한 번만 계산한다', async (t) => {
+  const f = await setup(t);
+  const store = join(f.root, 'store');
+  for (let index = 0; index < 40; index += 1) {
+    const directory = join(store, 'v5/records', String(index).padStart(2, '0'));
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, `File-${index}`), 'record');
+  }
+  await mkdir(join(store, 'v5/units/nested'), { recursive: true });
+  await writeFile(join(store, 'v5/units/nested/App.o-1'), 'unit');
+  const summarized = [];
+  const entries = await indexStoreEntries(store, async () => 'content', (rows) => { summarized.push(rows.length); return `digest-${rows.length}`; });
+  assert.deepEqual(summarized, [1, 40]);
+  assert.deepEqual(entries, [['swift:index-store', 'directory'], ['swift:index-store/v5/units', 'digest-1'],
+    ['swift:index-store/v5/records', 'digest-40']]);
+});
+
+test('output·.sources.json 근거·cache가 같은 파일이 되는 설정은 수집 전에 거부한다', async (t) => {
+  const f = await setup(t);
+  for (const cache of [`${f.config.output}.sources.json`, f.config.output, join(f.root, 'CONTEXT.json')]) {
+    await assert.rejects(capturePreflight({ ...f.config, cache }, { execute: f.execute }), /must differ/u);
+  }
+  await mkdir(join(f.root, 'real'));
+  await symlink(join(f.root, 'real'), join(f.root, 'alias'));
+  await assert.rejects(capturePreflight({ ...f.config, output: join(f.root, 'real/a.json'), cache: join(f.root, 'alias/a.json') },
+    { execute: f.execute }), /resolve to different files/u);
+  assert.deepEqual(f.calls, []);
 });

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { unboundedOutputOutcome } from './aidlc-audit.mjs';
 import { buildAidlcPlugin } from './build-aidlc-plugin.mjs';
 
 const root = await mkdtemp(join(tmpdir(), 'isthmus-aidlc-test-'));
@@ -84,4 +85,24 @@ test('near-limit UTF-8 input cannot overflow dispatcher stdout or erase unknown/
   assert.equal(result.taskSummary.limitations.trace.reportedTotal, 1);
   assert.equal(result.taskSummary.limitations.trace.items[0].detailTruncated, true);
   assert.equal(result.outputTruncation.reason, 'sensor-output-byte-budget');
+});
+
+test('an over-budget worker is either recorded as findings or killed, and anything else is unexpected', () => {
+  const section = (...lines) => `\n## Entry\n**Timestamp**: 2026-12-26T00:00:00Z\n${lines.join('\n')}\n\n---\n`;
+  const event = (name, fire, ...lines) => section(`**Event**: ${name}`, `**Fire id**: ${fire}`, ...lines);
+  const kill = '**Note**: script-error: external-sigterm';
+  const fired = event('SENSOR_FIRED', 'a1'), failed = event('SENSOR_FAILED', 'a1', '**Findings count**: 4'), passed = event('SENSOR_PASSED', 'a1');
+  const killed = event('SENSOR_PASSED', 'a1', kill);
+  const logged = section('**Event**: ERROR_LOGGED', '**Error**: sensor failed: script-error: external-sigterm');
+  assert.equal(unboundedOutputOutcome(`# Audit\n${fired}${failed}${logged}`), 'preserved');
+  assert.equal(unboundedOutputOutcome(`# Audit\n${fired}${killed}${logged}`), 'killed');
+  assert.equal(unboundedOutputOutcome(`${fired}${killed}`.replaceAll('\n', '\r\n')), 'killed');
+  for (const audit of [
+    '', fired, failed, killed, fired + passed, fired + failed + passed, fired + passed + failed, fired + failed + killed, fired + failed + failed, fired + killed + killed,
+    // 결과 이벤트 없이 메모만 있거나, 메모가 다른 절·다른 실행에 있다.
+    `${kill}\n`, fired + section(kill), fired + passed + section(kill), fired + failed + section(kill), fired + event('SENSOR_FIRED', 'b2') + failed, fired + event('SENSOR_FAILED', 'b2'),
+    fired + event('SENSOR_PASSED', 'b2', kill), fired + failed + event('SENSOR_PASSED', 'b2'), section('**Event**: SENSOR_FIRED') + section('**Event**: SENSOR_FAILED'),
+    fired + event('SENSOR_FAILED', 'a1', kill), fired + event('SENSOR_PASSED', 'a1', '**Note**: script-error: exit-1'), fired + event('SENSOR_PASSED', 'a1', kill, kill),
+    fired + event('SENSOR_FAILED', 'a1', '**Event**: SENSOR_PASSED'), fired + failed + section('**Event**: STAGE_AWAITING_APPROVAL'), fired + killed + section('**Event**: STAGE_AWAITING_APPROVAL'),
+  ]) assert.equal(unboundedOutputOutcome(audit), 'unexpected', audit);
 });

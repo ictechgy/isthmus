@@ -141,6 +141,8 @@ interface NameEntry {
   hasModuleDeclaration: boolean;
   /** 지금까지 넣은 범위를 정하지 못한 `var` 수다. 수집 중에는 사이 묶음을 모르므로 이 이름에 값을 주지 않는다. */
   undecided: number;
+  /** 사슬을 마지막으로 맞춘 되돌아가기 순번이다. */
+  epoch: number;
   frozen?: FrozenGroups;
 }
 
@@ -192,6 +194,43 @@ export class ScopedBindingTable {
     readonly certainFloor: number;
   }[] = [];
   #frozen = false;
+  /** 재대입을 동결할 때만 반영하는지다. */
+  readonly #replay: boolean;
+  /** 수집 순회가 앞 위치로 돌아간 기록이다. 뒤 기록일수록 위치가 크다(rewind). */
+  readonly #rewinds: { readonly epoch: number; readonly to: number }[] = [];
+  #epoch = 0;
+
+  /** `replay`면 이미 모은 기록을 다시 넣는 표다. 동결 전에 조회하지 않으므로 재대입은 동결할 때만 반영한다. */
+  constructor(replay = false) {
+    this.#replay = replay;
+  }
+
+  /**
+   * 수집 순회가 앞 위치 `to`로 돌아간다고 알린다. 건너뛰어 먼저 읽은 구간(중첩 패턴의 상위 기본값)의 묶음은 돌아간 위치를 덮지
+   * 않으므로, 이름마다 다음에 쓸 때 사슬의 시작 위치만 되돌리면 묶음을 훑지 않고 이어 답할 수 있다.
+   */
+  rewind(to: number): void {
+    while (this.#rewinds.length > 0 && this.#rewinds.at(-1)!.to >= to) this.#rewinds.pop();
+    this.#rewinds.push({ epoch: ++this.#epoch, to });
+  }
+
+  /** 이름을 마지막으로 쓴 뒤 순회가 돌아갔으면 그 이름의 사슬을 가장 앞으로 돌아간 위치에 맞춘다. */
+  #catchUp(entry: NameEntry): void {
+    if (entry.epoch === this.#epoch || entry.frozen !== undefined) return;
+    // 기록은 순번과 위치가 함께 커지므로, 마지막 사용 뒤의 첫 기록이 가장 앞 위치다.
+    let low = 0;
+    let high = this.#rewinds.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (this.#rewinds[middle]!.epoch > entry.epoch) high = middle;
+      else low = middle + 1;
+    }
+    entry.epoch = this.#epoch;
+    const to = this.#rewinds[low]!.to;
+    if (to >= entry.position) return;
+    entry.position = to;
+    while (entry.chain.length > 0 && entry.chain.at(-1)!.from > to) entry.chain.pop();
+  }
 
   /** 선언 하나를 넣는다. 동결한 뒤에는 넣지 않는다. */
   declare(input: ScopedDeclarationInput): void {
@@ -199,10 +238,11 @@ export class ScopedBindingTable {
     let entry = this.#byName.get(input.name);
     if (entry === undefined) {
       entry = {
-        groups: new Map(), chain: [], position: -Infinity, broken: false, hasModuleDeclaration: false, undecided: 0,
+        groups: new Map(), chain: [], position: -Infinity, broken: false, hasModuleDeclaration: false, undecided: 0, epoch: this.#epoch,
       };
       this.#byName.set(input.name, entry);
     }
+    this.#catchUp(entry);
     const key = rangeKey(input.shadow);
     let group = entry.groups.get(key);
     if (group === undefined) {
@@ -245,8 +285,11 @@ export class ScopedBindingTable {
    */
   invalidate(name: string, index: number, floor = -Infinity, certainFloor = -Infinity): void {
     if (!this.#frozen) this.#assignments.push({ name, index, floor, certainFloor });
+    if (this.#replay && !this.#frozen) return;
     const entry = this.#byName.get(name);
-    if (entry !== undefined && !entry.broken) invalidateAt(entry, index, floor, certainFloor);
+    if (entry === undefined || entry.broken) return;
+    this.#catchUp(entry);
+    invalidateAt(entry, index, floor, certainFloor);
   }
 
   /**
@@ -258,6 +301,7 @@ export class ScopedBindingTable {
     const parameter = floor > -Infinity;
     if (entry === undefined) return parameter ? claimedByParameter : unclaimed;
     if (entry.broken) return this.#frozen ? brokenResolution(entry) : claimedWithoutValue;
+    this.#catchUp(entry);
     const group = innermost(entry, index);
     if (group === undefined || group.from <= floor) return parameter ? claimedByParameter : unclaimed;
     // 수집 중에는 범위를 정하지 못한 `var`가 어느 묶음 너머에서 이길지 아직 모른다 — 이 이름에 값을 주지 않는다.
@@ -547,11 +591,16 @@ function contains(outer: TokenRange, inner: TokenRange): boolean {
 
 /**
  * 새 묶음을 활성 사슬의 중첩 위치에 넣는다. 새 묶음보다 먼저 끝난 묶음은 버린다(수집 순회는 새 묶음의 선언
- * 위치보다 앞을 다시 조회하지 않는다). 사슬의 묶음과 감싸지도 감싸이지도 않고 겹치면 이름을 쓰지 않는다.
+ * 위치보다 앞을 다시 조회하지 않는다). 순회가 앞 위치로 돌아왔으면 뒤에 떨어져 있는 묶음도 버린다. 사슬의 묶음과 감싸지도
+ * 감싸이지도 않고 겹치면 이름을 쓰지 않는다.
  */
 function insertIntoChain(entry: NameEntry, group: Group): void {
   const { chain } = entry;
   while (chain.length > 0 && chain.at(-1)!.to < group.from) chain.pop();
+  while (chain.length > 0 && chain.at(-1)!.from > group.to) {
+    chain.pop();
+    entry.position = group.from;
+  }
   let at = chain.length;
   while (at > 0 && !contains(chain[at - 1]!, group)) {
     if (!contains(group, chain[at - 1]!)) {

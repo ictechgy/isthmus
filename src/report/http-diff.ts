@@ -265,9 +265,14 @@ function asClientDocument(document: BridgeFactsDocument): BridgeFactsDocument {
   return { ...rest, roles: ['client'], facts: document.facts.filter(({ kind }) => kind === 'route-call') };
 }
 
-/** http 문서를 trace 구성(한쪽 측만 있어도 조인)으로 조인한다. mixed-targets 보류는 입력 오류다. */
+/**
+ * http 문서를 trace 구성(한쪽 측만 있어도 조인)으로 조인한다. mixed-targets 보류는 입력 오류다.
+ *
+ * 테스트 소스 decl은 결합하지 않는다. 운영 표면이 아니라, 결합하면 사라진 운영 route로 가는 호출을 받거나 그 decl의 삭제를
+ * 운영 호출의 파손으로 만든다. 문서에서 미리 지우지 않는 것은 그 decl만 밝힌 service의 scope를 잃지 않기 위해서다.
+ */
 function joinHttp(documents: readonly BridgeFactsDocument[]): BridgeJoinResult {
-  const joined = joinBridgeDocuments(documents, { composition: 'trace' });
+  const joined = joinBridgeDocuments(documents, { composition: 'trace', excludeTestDeclarations: true });
   if (isBridgeJoinDeferred(joined)) {
     throw new BridgeJoinValidationError('diff --http cannot compare documents with mixed targets; split them by target.');
   }
@@ -317,13 +322,19 @@ function joinWorkspacePair(link: TraceLink, before: HttpWorkspaceSnapshot, after
     throw new HttpDiffInputError('The before and after server and contract documents of a workspace link must come from the '
       + 'same producers (platform and tool per document); regenerate both snapshots with the same settings.');
   }
-  const beforeJoin = joinWorkspaceLink(link, base.servers, base.contracts, clients);
-  const afterJoin = joinWorkspaceLink(link, head.servers, head.contracts, clients);
+  const beforeJoin = joinWorkspaceLink(link, base.servers.map(asDeclarationDocument), base.contracts, clients, true);
+  const afterJoin = joinWorkspaceLink(link, head.servers.map(asDeclarationDocument), head.contracts, clients, true);
+  const { joinExcluded } = afterJoin;
   joined.pairs.push({
     scope: link.name,
     ...optional('before', beforeJoin.joined.routes?.scopes[0]),
     ...optional('after', afterJoin.joined.routes?.scopes[0]),
     contractAuthoritative: link.contract?.authoritative === true,
+    ...(joinExcluded === undefined ? {} : {
+      afterExcluded: function* (needs) {
+        for (const { routes } of joinExcluded(needs)) yield* routes?.scopes ?? [];
+      },
+    }),
     serviceIssues: { ...optional('before', beforeJoin.serviceIssue), ...optional('after', afterJoin.serviceIssue) },
   });
   joined.before.push(...beforeJoin.joined.limitations.map((limitation) => ({ ...limitation, link: link.name })));

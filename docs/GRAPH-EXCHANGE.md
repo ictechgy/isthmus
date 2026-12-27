@@ -339,7 +339,17 @@ Python 생산자(pythograph)의 문서다. Python에는 이 계약이 다루는 
   없으면 원문 그대로 둔다. 비한정
   사용(`b`)은 마지막 세그먼트가 같은 선언과 잇는다 — 후보가 하나면 match,
   둘 이상이면 어느 선언인지 추측하지 않는다. 모호한 사용은 match도
-  missing도 아닌 `ambiguous-relation-use` 경고로만 보고한다.
+  missing도 아닌 `ambiguous-relation-use` 경고로만 보고한다. 그 후보 선언은 쓰였을 수 있으므로 다른 사용이
+  없으면 `relation-decl-without-use-unverified`다.
+- 이름의 이어진 `%XX`는 UTF-8 바이트열로 읽는다(`%C3%A4` = `ä`). UTF-8이 아닌 바이트와 `%00`·`%01`은 escape 그대로 둔다.
+  원문의 `%`는 생산자가 `%25`로 낸다. 이 escape는 `channel`(관계 이름)에만 쓴다.
+- 컬럼 이름인 `method`는 **원문**이다. 한정 구분자가 없어 `.`·`%`를 escape하지 않고, 소비자도 `%XX`를 풀지 않은 채 소문자로만
+  접는다. 그래서 컬럼 `price%C3%A4`와 `priceä`는 다른 컬럼이다.
+  - `platform: "dart"`의 기존 v1 생산자는 컬럼의 `%`·`.`도 `%25`·`%2E`로 냈고 문서에 그 표시가 없다. dart 사용의 `method`에
+    `%25`나 `%2E`가 있으면 원문인지 escape인지 정할 수 없으므로 어느 컬럼 선언과도 match로 세지 않는다. 관계가 맞았으면
+    `column-use-without-decl-unverified`(warning)로 내고, 그 수를 `ambiguous-column-encoding:` 한계로 센다. 한계의 `channels`는 그런
+    사용이 있는 관계 이름이라 다른 관계의 판정에는 닿지 않는다. 두 해석이 같은
+    이름(`a.b`, `100%`, `price%C3%A4`)은 원문으로 조인한다.
 - `method`를 가진 사용은 (해석된 관계 키, 접은 컬럼) 쌍으로 조인한다 —
   관계가 맞았어도 그 관계의 해당 컬럼 선언이 없으면 `column-use-without-decl`이다.
 - 진단: `relation-use-without-decl`은 error다 — 코드가 선언되지 않은 관계를
@@ -350,7 +360,8 @@ Python 생산자(pythograph)의 문서다. Python에는 이 계약이 다루는 
 - 심각도 완화: sql 문서가 `catalog-coverage:`로 시작하는 limitation을
   신고하면(읽지 못한 스키마·스캔 범위 제한 같은 수신 측 공백)
   `relation-use-without-decl`·`column-use-without-decl`을 `-unverified`
-  경고로 내린다 — 모르는 한계를 공백으로 넓게 읽지 않고 알려진 접두사만
+  경고로 내린다. 한계에 `limitationScopes`가 있으면 그 관계일 수 있는 이름에만 적용한다(한쪽이 비한정이면 마지막
+  세그먼트로 비교). sql 문서의 한계는 bridge 진단에 쓰지 않는다 — 모르는 한계를 공백으로 넓게 읽지 않고 알려진 접두사만
   인정하는 기존 규칙과 같다. 소비자가 직접 센 `unjoined-dynamic-relations`
   (조인하지 못한 dynamic·비해석 관계 사용 수)는 호출 측 공백이라
   `relation-decl-without-use`의 `-unverified` 판정 근거다.
@@ -426,7 +437,10 @@ Swift/Kotlin 수신 측의 같은 이름을 (target, `channel`=모듈·컴포넌
 그리고 확정된 모듈 식의 멤버 호출(`method-invoke`)까지 읽는다.
 `NativeModules`는 react-native 레지스트리일 때만 읽는다: 같은 이름의 매개변수가 가리거나, react-native가
 아닌 모듈에서 가져왔거나, react-native가 아닌 값으로 로컬 선언(테스트 shim 등)했으면 레지스트리가 아니다.
-이 파일에 import·선언이 없는 이름은 전역 레지스트리로 읽는다. `import { NativeModules as NM }` 별칭과
+이 파일에 import·선언이 없는 이름은 전역 레지스트리로 읽는다.
+`require('react-native')`는 `require`가 이 파일에서 선언·대입·매개변수로 가려지지 않고, 초기값이 그 호출 하나일 때만 출처의
+증거다(`require('react-native') && other` 같은 복합식은 아니다). 증거가 아닌 `require`에서 꺼낸 `TurboModuleRegistry`·Expo 조회
+API·컴포넌트 API의 호출도 사실을 내지 않고 `unattributed-js-native-modules:`로 센다. `import { NativeModules as NM }` 별칭과
 react-native 모듈 객체(`import * as RN`·`import RN`·`const RN = require('react-native')`)를 거친
 `RN.NativeModules.X`와 그 객체에서 구조 분해한 `const { NativeModules } = RN`(별칭 포함)도 같은 사실로 읽고,
 import 절·재수출 절(`export { … } from`·`export * from`)·선언 구조 분해의 이름 자체는 값 사용으로 세지 않는다.
@@ -474,8 +488,9 @@ import 변환 선언)이 모듈 객체이고, 그 위치를 덮는 선언이 그
 매개변수·재대입 규칙) 덮는 선언이 없고 그 이름이 그 import일 때만 모듈 객체로 읽는다(react-native 모듈 객체에서 구조 분해한
 `const { NativeModules } = RN`의 레지스트리 판정도 같다). 이름 단위 판정도 요구하므로 사실은 그 판정만 쓰던 때의 부분집합이다
 — 식 본문 화살표·`catch` 매개변수와 함수·클래스 선언 이름은 아래 가림 공백이라, 위치만 보면 그 자리를 안쪽 `require()` 선언으로
-새로 읽을 수 있다. 같은 이름의 대역·값 없는 `let`·재대입한 바인딩(같은 이름의 클래스 필드·JSX 속성도 재대입으로 읽는다)·for 머리
-변수·선언 없는 전역과, 어느 선언인지 정하지 못한 위치(블록 밖 `var`, 라벨 블록 등 분류하지 못한 블록의 `var`, 본문이 블록이 아닌
+새로 읽을 수 있다. 같은 이름의 대역·값 없는 `let`·재대입한 바인딩(같은 이름의 JSX 속성 `RN=…`도 재대입으로 읽는다. 클래스 필드
+`class K { RN = 1 }`는 멤버 이름이라 바깥 바인딩을 가리거나 재대입하지 않는다)·for 머리 변수·선언 없는
+전역과, 어느 선언인지 정하지 못한 위치(블록 밖 `var`, 라벨 블록 등 분류하지 못한 블록의 `var`, 본문이 블록이 아닌
 for 머리 선언 뒤)의 접근은 출처를 모르는 객체처럼 `unattributed-js-native-modules:`로 센다. 그런 원천에서 구조 분해한
 `NativeModules`(`const { NativeModules } = RN`, 별칭 포함)는 레지스트리로 읽지 않고, 정하지 못한 레지스트리 선언처럼 그 쓰임(멤버·계산
 접근, 값으로 넘긴 이름, 거기서 만든 바인딩의 쓰임)마다 `js-binding-scope:` 첫 수로 센다(재대입하면 그 선언도 하나 센다).
@@ -516,13 +531,27 @@ API 이름을 언급하는 템플릿 리터럴. 템플릿 보간(`${…}`) 안�
 대상 `M.n++`·`` M`t` ``의 M은 아니다)을 대상이 확실하지 않은 재대입으로 본다. 이 입구가 모듈을 담는지는 알 수 없으므로 이
 수가 0이 아니면 첫 수가 0이어도 줄을 싣고 첫 수가 하한임을 밝힌다. 인식하지 않는
 API(전역 객체 등)와 스캔하지 않은 파일의 사용은 이 계수 밖이다.
+모듈 객체의 메서드를 제자리에서 바꾸면(`Cam.take = mock`, 구조 분해 대입 포함) 그 메서드의 호출은 네이티브 호출로 읽지
+않고 첫 수로 센다. 비공개 이름(`Cam.#take`)은 모듈의 속성이 아니라서 그 호출은 사실이 아니고 그 쓰기도 공개 키 `Cam['#take']`를 바꾸지 않는다. 바꾼 메서드는 로컬 이름이 아니라 모듈 이름으로 합치므로, 같은 export를 가져온 다른 별칭의 호출도 빠지고
+바꾸지 않은 메서드의 호출은 남는다. import한 이름을 담은 지역 별칭(`const L = Cam; L.take = mock`)과 namespace import로 바꾼 것도 같다. 별칭은 식이 낼 수 있는 값(괄호 안, `??`·`||`·삼항의 갈래, 쉼표식의 마지막 식, 대입식의 오른쪽, 구조 분해 기본값)을 따라가고 `as`·`satisfies` 타입은 지나며(타입 이름 뒤에서 짝 `>`로 닫히지 않는 `<`는 `v as number < 31 ? Cam : {}`처럼 값의 비교다), react-native가 아닌 `require(…)`에서 바로 온 값은 추적 상한에 세지 않으며, `const L = K = {}`의 L은 K의 옛 값이 아니라 `{}`다. import한 이름은 그 모듈을 export한 파일과 거쳐 온 배럴이 바꾼 메서드도 반영한다. import
+사슬 밖의 파일이 바꾼 것은 반영하지 않는다 — 테스트가 심은 대역이 앱의 호출을 지우지 않게 하기 위해서다. 레지스트리의 항목을 바꾸면 거기서 꺼낸 모듈도 같다. 조회 API 객체 자체의 덮어쓰기
+(`TurboModuleRegistry.get = mock`)는 추적하지 않는다. 계산된 이름(`M[NAME]`)의 상수는 파일 어디서든, 별칭이나 클로저를
+거쳐서든 다시 대입되면 정적 이름이 아니고, 쉼표식(`M['a', b]`)도 이름을 확정하지 않는다.
+파일이 `require`를 import하거나 선언 없이 대입하면(`require = mock`) 그 파일의 `require()` 결과는 react-native·Expo 모듈로 읽지
+않는다. 매개변수나 지역 선언이 가린 범위의 `require`도 같다. 그런 결과에서 꺼낸 API(`TurboModuleRegistry` 등)는 괄호·대괄호
+접근·별칭·나중 대입·구조 분해 기본값을 거쳐도 읽지 않되, 그 바인딩이 덮는 범위에만 적용한다 — 다른 함수의 같은 이름은 그대로 읽는다.
+함수 안의 `function require() {}` 선언도 그 함수(함수식이면 자기 본문)만 가린다. `return` 뒤에서 줄이 바뀌면(주석 안의 줄바꿈 포함) 문장이 끝나므로 함수식이 아니라 선언이다.
+하위의 빌드·숨김 디렉터리나 심볼릭 링크(이름과 무관하게 대상을 확인하지 못한 링크 포함)를 읽지 않았으면 그 수를 `skipped-js-sources:`로 신고한다(`--events` 문서도 같다).
+읽지 않은 파일은 어떤 호출이든 담을 수 있으므로 소비자는 react-native target의 `handler-without-invocation`·
+`module-export-without-import`·`component-export-without-require`·`event-emit-without-listen`을 `-unverified`로 낸다.
+`js-binding-scope:`는 거의 모든 앱에 있어 이 판정을 바꾸지 않는다.
 선언 바인딩과 한 단계 문자열 상수는 블록 범위다 — `const`·`let`은 감싼 블록(for 머리
 선언은 그 for 문)에서, `var`는 선언한 블록에서만 값을 적용하고 이름은 감싼 함수 본문
 전체를 차지한다. 함수 본문·매개변수 목록은 토큰이 보일 때만 확실하다 — `function` 머리
 (기본값 있는 제네릭 `<T = {}>`·반환 타입 주석·조건 타입 포함), 화살표(`) =>`, 그리고 화살표
 함수 식이 올 자리의 `(…): T =>` — 호출·연산자 뒤의 `c ? !(p) : M => {…}`는 삼항의 `:`와
 매개변수 `M`의 화살표다. 같은 깊이 앞에 짝 없는 `?`나 `case`가 있으면(`a ? b ? c : (x) : M => {…}`,
-`case 1, (x): M => {…}`) 잠정이다), 클래스 정적 블록, TS namespace. 메서드 약칭(`run(M) {…}`·
+`case 1, (x): M => {…}`) 잠정이다. 자기 함수의 `yield`·`await` 식을 담은 괄호는 매개변수 목록이 아니다), 클래스 정적 블록, TS namespace. 메서드 약칭(`run(M) {…}`·
 `catch(M) {…}`·`run?(M): void {…}`)은 뒤 `{`로만 추론한 잠정적인 본문·매개변수 목록이다.
 `case`·`default` 절의 블록은 절 식이 `)`로 끝나도(`case kind(): {`) 블록이고, 삼항 갈래의
 호출(`busy ? wrap(x) : e => {…}`의 `wrap(x)`)과 클래스 상속절 호출(`extends withEvents(M) {`), 속성 자리
@@ -619,6 +648,7 @@ NativeModules.PlatformConstants`는 그 모듈의 멤버를 꺼낸 것이라 멤
   세는 주체는 소비자다. isthmus는 조인에서 제외한 dynamic 사실을 직접 세어 자신을 출처(`tool: "isthmus"`)로 밝힌 limitation으로 내보내며, 같은 위치의 중복 사실은 한 번만 센다. 생산자의 `dynamic-*` limitation은 원인을 설명하는 추가 정보이지 소비자가 신뢰의 근거로 삼는 값이 아니다. `channel: null` 핸들러도 같다. 생산자의 `unattributed-method-handles:` 신고가 없으면 문서를 거부하지만, 신고한 개수는 검증하지 않고 소비자가 실제 사실 수를 다시 센다
 - 수신 측이 스스로 신고한 분석 공백은 심각도에 반영한다. 소비자는 `objective-c-sources:`·`shadowed-flutter-method-channel:`(등록과 핸들러를 모두 가림), `opaque-handler-bodies:`(핸들러를 가림)를 수신 측 플랫폼 문서에서 발견하면 "핸들러 없는 호출"과 "등록 없는 채널 생성"을 error가 아니라 판정 불가(`-unverified` 경고)로 보고한다. 소비자가 직접 센 `unjoined-dynamic-methods`·`unjoined-unattributed-handlers`는 핸들러를, `unjoined-dynamic-channels`는 등록을, `unjoined-dynamic-exports`는 모듈·컴포넌트 export를 가리는 공백으로 본다 — 이 경우 "export 없는 import·require"도 error가 아니라 판정 불가(`-unverified` 경고)다. 알려진 접두사만 인정한다. `unjoined-` 접두사는 isthmus가 직접 세고 `origin: "consumer"`를 붙인 한계에만 유효하다. 이 출처는 입력 문서에서 복사하지 않는다. 생산자가 tool 이름을 isthmus로 적거나 같은 접두사를 차용해도 자체 계수의 근거가 되지 않는다. 모르는 한계를 공백으로 넓게 해석하면 진짜 불일치가 경고로 묻힌다. 호출 측 플랫폼의 한계는 네이티브 코드를 가리지 않으므로 심각도를 바꾸지 않는다.
   이 접두사들은 계약이다. 생산자는 문구를 바꿀 때 접두사를 유지하고, 새 공백 종류를 추가하면 소비자의 목록도 함께 갱신한다. 목록이 닫혀 있으므로 갱신 전까지는 그 공백이 error로 보고된다(안전한 방향).
+  v2 문서의 공백은 신고한 transport의 진단에만 적용하고, 소스 전체를 가리는 `objective-c-sources:`만 v1과 모든 transport가 공유한다. 호출 측 문서와 sql 문서가 같은 접두사를 써도 수신 공백이 아니다. 반대로 JS 문서의 `skipped-js-sources:`는 react-native target의 미사용 진단만 `-unverified`로 바꾸고 심각도(warning)는 그대로다.
   완화 단위는 진단의 target이다. 사실은 target별로만 조인되므로 target을 가진 수신 문서가 신고한 공백은 그 target 진단의 심각도만 낮춘다. `unjoined-dynamic-exports`는 소비자 계수라 채널 범위를 갖지 않아 같은 target의 미수출 진단 전체를 완화한다 — "어떤 수신 문서에도 export가 없다"는 판정은 한 수신 플랫폼의 동적 export 사실 하나로도 반증될 수 있으므로 플랫폼을 가르지 않는 것이 맞다. 단 특정 플랫폼에서만 export가 빠진 경우와 "어디에도 없다"를 이 진단은 구분하지 못한다. 사실이 없는(`target: null`) 수신 문서의 공백은 어느 target의 분석을 가리는지 귀속 근거가 없어 모든 target에 적용한다. 같은 target에 귀속된 수신 문서가 사실과 함께 공존해도 마찬가지다. 수신 문서 여러 개가 소스 트리를 나누어 가졌을 수 있어, 귀속 없는 문서가 본 소스가 해당 target의 핸들러를 가릴 가능성을 배제할 수 없기 때문이다. mixed-targets 문서의 한계도 선언한 target을 신뢰할 수 없어 귀속 없이 남긴다. 선택적 limitationScopes가 있으면 같은 target 안에서도 그 채널에만 적용한다. 범위가 없으면 기존 전체 적용을 유지한다. 같은 이유로 `objective-c-sources:`처럼 소비자가 직접 셀 수 없는 공백은 생산자의 신고를 그대로 믿는다. 과다 신고는 진짜 불일치를 경고로 묻고, 과소 신고는 거짓 error를 남긴다
 - 위치는 증거이지 조인 키가 아니다. 같은 `(channel, method)` 사실이 여러 위치에 있어도 존재 여부는 키 집합으로 판단하고, 위치는 모두 증거로 보존한다
 - 한 번의 조인에 넣는 모든 문서는 정확히 같은 `project` 문자열을 가져야 한다. 다른 프로젝트의 같은 채널 이름을 연결하지 않기 위해 불일치는 입력 오류로 거부한다
@@ -766,7 +796,7 @@ kartograph 보존은 `symbol.usr`에 생산자가 실제 JVM 그래프에서 얻
   생략한다(미확인). 명시적 빈 배열과 구분하며, 헤더의 중복을 임의로 제거하지 않는다.
 - `limitations`는 필수 배열이다. v1 조인 한계 뒤에 v2 조인 한계를 원래 순서로 복사하며
   중복·문구·Unicode 철자를 보존한다. 각 항목의 `platform`, `target`(문자열 또는 null),
-  `tool`, `message`와 선택 `origin`, `channels`, `routeScope`도 유지한다.
+  `tool`, `message`와 선택 `origin`, `channels`, `routeScope`, `transport`(v2 문서가 신고한 한계)도 유지한다.
   `routeScope`의 `templates`, `templatePrefixes`, `templateSuffixes`, `methods`는
   문자열 배열이며 `withheldElements`는 비음수 안전 정수다. 원본 문서가 없어도 이미
   조인에 남은 한계는 생략하지 않는다.
@@ -1070,7 +1100,7 @@ pct-encoded = "%" 대문자-HEXDIG 대문자-HEXDIG                       ; unre
   되지만(거짓 `route-call-without-decl` 방지) 구체성 비교·error 근거로 쓰지 않는다.
 - `paramConstraints`의 닫힌 종류(`int`·`uuid`·`slug`)는 call 리터럴이 명백히 어길 때 후보에서
   뺀다. `regex`는 방언 차이와 ReDoS 위험 때문에 평가하지 않고 `param-to-literal-constrained`
-  후보로 둔다. 이 후보는 구체성 비교에서 빼고 error 근거로 쓰지 않는다.
+  후보로 둔다. 호출 자리가 리터럴이든 `{}`든 부분 세그먼트든 같다. 이 후보는 구체성 비교에서 빼고 error 근거로 쓰지 않는다.
 - method는 정확히 같아야 한다. 예외는 decl `ANY`(`any-method`), call HEAD ↔ decl
   GET(`head-as-get`), call OPTIONS ↔ 같은 경로의 decl(`options-any`)이다. `methodDynamic` call은
   경로만으로 잇되 error 근거가 되지 않는다. method가 맞는 후보를 **먼저** 거른 뒤 구체성을
@@ -1094,7 +1124,8 @@ pct-encoded = "%" 대문자-HEXDIG 대문자-HEXDIG                       ; unre
   불가(정규식 제약, 빈 끝 세그먼트↔`{**}` 등)여도 불일치 warning이다. 거르면 증명하지 못한 근거
   위에서 error가 된다. 그래서 접두사 decl 없이 `/files/{**}`만 있을 때 `/files` 호출은
   `route-trailing-slash-mismatch`다.
-- suffix 후보에서도 `caseInsensitive` decl은 대소문자를 접어 맞춘다.
+- suffix 후보에서도 `caseInsensitive` decl은 대소문자를 접어 맞추고, `trailingSlash: "optional"` decl은 끝 슬래시 하나의
+  차이를 허용한다.
 - pathAnchor 조합은 넷이다. decl 자리의 contract(서버 변수를 해석하지 못해 base인 contract
   포함)도 같은 규칙을 쓴다.
   - root call ↔ root decl: 정확 매칭이다.
@@ -1107,19 +1138,24 @@ pct-encoded = "%" 대문자-HEXDIG 대문자-HEXDIG                       ; unre
     스코프가 정한다.
   - base call ↔ base decl: 잇지 않는다. 두 앵커가 모두 미상이라 꼬리가 같아도 같은 경로라는
     근거가 없다. 이 call은 error 전제 (b)가 거짓이라 `-unverified`로만 남는다.
-- 두 suffix 후보 모두 호출당 64개까지다. 후보는 한 scope의 한 선언 측(decl들 또는 contract들)
+- 두 suffix 후보 모두 호출당 서로 다른 선언 64개까지다. 후보는 한 scope의 한 선언 측(decl들 또는 contract들)
   안에서만 모인다. suffix 후보에는 등록 순서를 쓰지 않는다 — 알 수 없는 base 때문에 후보들이 서로 다른 요청일 수
   있어 "먼저 등록한 것이 받는다"가 성립하지 않는다. 대신 registration-order decl 중 앞선 등록에 경로와 method가
-  모두 가려진 decl(`route-decl-shadowed`)은 어떤 base에서도 요청을 받지 않으므로 후보에서 뺀다. 그 밖의 후보에는
+  모두 가려진 decl(`route-decl-shadowed`)은 어떤 base에서도 요청을 받지 않으므로 후보에서 빼고 64개에도 세지 않는다.
+  같은 템플릿의 명시적 decl이 이긴 catch-all 접두사 decl도 대상이 아니다. 그 밖의 후보에는
   dispatch와 무관하게 root↔root와 같은 구체성 선택을 적용한다: method가 맞는 후보 중 증명 가능한 후보, 그중 호출 파라미터를 decl 리터럴에 기대지 않은
   후보를 먼저 보고, 구체성 순위는 **호출 세그먼트에 맞춰** 왼쪽부터 비교한다. root 호출↔base 선언
   에서는 알 수 없는 base가 차지한 호출 앞자리를 어떤 세그먼트 순위보다 낮게 둔다. 최상위가 한
   템플릿일 때만 `suffix` match이고, 서로 다른 템플릿이 동률이면 ambiguous다(`/a/items/{}`와
-  `/b/items/{}`는 base 호출 `/items/{}`에 대해 여전히 모호하다). 증명 불가 후보만 남으면 템플릿이
+  `/b/items/{}`는 base 호출 `/items/{}`에 대해 여전히 모호하다). root↔root와 같이, 평가하지 않은 정규식 제약
+  decl이 이긴 decl보다 구체적이면 값에 따라 요청을 먼저 받을 수 있으므로 함께 대상에 넣고, 순위가 같고 템플릿이 다르면
+  모호하다. 증명 불가 후보만 남으면 템플릿이
   하나일 때만 match다. 64개를 넘으면 모호함이다. 다른 scope나 decl과 contract의 후보는 함께 순위를
   매기지 않는다. 품질은 항상 `suffix`이고, suffix 후보 위의 method 불일치가 error 근거가 아니라는
   규칙은 그대로다. 한 조인의 suffix 비교는 (호출, 선언, 오프셋) 5,000,000번까지이며 넘으면 부분
-  결과 대신 입력 오류다. root↔root 정확 매칭도 같은 방식으로 한 조인의 trie 노드 방문과 후보 평가를
+  결과 대신 입력 오류다. 길이가 맞지 않아 비교하지 않은 (호출, 선언) 방문은 64번마다 한 번으로 세고, 비교할 선언이 하나도
+  없는 base 호출의 조회도 한 번으로 센다. 64번에 못 미친 나머지는 예산과 함께 이어지므로, 뺀 서비스를 차례로 비교하는
+  workspace link(`docs/HTTP-DIFF.md`의 `after-service-ambiguous`)에서도 서비스마다 0으로 돌아가지 않는다. root↔root 정확 매칭도 같은 방식으로 한 조인의 trie 노드 방문과 후보 평가를
   10,000,000 단위까지 센다. 호출의 `{}`는 모든 리터럴 자식으로 퍼지므로 `/{}/{}` 같은 동적 호출과 많은
   선언이 만나면 호출×선언만큼 일하기 때문이다. 넘으면 부분 결과 대신 입력 오류다. 모호 결과의 targets는
   후보마다 평가 단위를 쓰므로 조인 전체에서 이 예산이 상한이다.
@@ -1175,8 +1211,9 @@ pct-encoded = "%" 대문자-HEXDIG 대문자-HEXDIG                       ; unre
    단위, `order` 없는 registration-order decl은 decl마다 한 단위. 순서는 **같은 문서의 같은 group 안에서만** 비교한다 —
    다른 문서의 같은 group 문자열(모노레포의 두 Django 앱이 모두 `config.urls`를 쓰는 경우 등)은 다른 체인이다.
 3. 후보의 근거 강도를 본다: **반드시 닿음**(증명 가능하고, 호출 쪽 미정 값 `{}`·부분 세그먼트가 decl 리터럴·부분
-   세그먼트에 기대지 않음) > **조건부**(증명 가능하지만 호출 파라미터 값이 특정 리터럴일 때만 닿음) > **증명 불가**
-   (정규식 제약, 호출 부분 세그먼트↔decl 리터럴, 빈 끝 세그먼트↔`{**}`). 가장 강한 후보를 가진 단위만 남긴다 — 한
+   세그먼트에 기대지 않음) > **정규식 직접 후보**(평가하지 않은 정규식 제약만 증명하지 못했고, 호출 쪽 미정 값이 decl
+   리터럴·부분 세그먼트에 기대지 않음) > **조건부**(증명 가능하지만 호출 파라미터 값이 특정 리터럴일 때만 닿음) > **증명 불가**
+   (그 밖의 정규식 제약, 호출 부분 세그먼트↔decl 리터럴, 빈 끝 세그먼트↔`{**}`). 가장 강한 후보를 가진 단위만 남긴다 — 한
    단위 안에서 "호출 파라미터는 decl 파라미터가 있으면 리터럴에 붙지 않는다"와 같은 방향이다.
 4. 남은 단위가 하나면 그 단위의 규칙으로 정한다. 구체성 단위는 위 구체성 규칙이다. registration-order 단위는 index
    오름차순으로 걸으며 **반드시 닿는 narrowed 아닌** 후보가 처음 나오는 index에서 멈춘다. 그 index의 후보(같은 등록)가
@@ -1261,11 +1298,12 @@ error 전제는 다음과 같다. "서버 측"은 link의 server member이고, �
 - (a) 호출이 link에 귀속됐다.
 - (b) `pathAnchor`가 `root`이거나 `declared-base`로 승격됐다.
 - (c) 서버 측에 이 호출에 적용되는 서버 측 limitation이 없다. 스코프가 있는 한계는 스코프가 이 호출과 겹칠 수 있을
-  때만, 스코프가 없는 한계는 항상 적용된다([http limitation 스코프](#http-limitation-스코프)).
+  때만, 스코프가 없는 한계는 항상 적용된다([http limitation 스코프](#http-limitation-스코프)). base 앵커 선언이 알 수 없는
+  접두사 뒤에서 이 호출을 받을 수 있으면 `unresolved-route-prefix:` 신고가 없어도 같은 공백으로 본다(contract도 같다).
 - (d) 이 호출에 적용되는 dynamic 선언이 없다. `dynamicScope`가 없는 dynamic decl은 항상, 있는 decl은 스코프가 이 호출과
   겹칠 수 있을 때만 적용된다([dynamic 선언의 스코프](#dynamic-선언의-스코프-dynamicscope)). contract 측은 dynamic contract가 같은
   방식으로 `route-call-without-contract`의 전제가 된다.
-- (e) 테스트 소스 사실(`testSource`)이 아니다. 마스킹된 호출(`maskedSegments`)과 동사가 동적인
+- (e) 테스트 소스 사실(`testSource`)이 아니다. 테스트 소스 decl은 decl↔contract 드리프트에도 넣지 않고, `diff --http`는 두 시점의 결합에서 모두 빼므로 표면과 호출 판정 모두 보지 않는다(그 decl의 `service`는 scope를 정하는 데 쓴다). 마스킹된 호출(`maskedSegments`)과 동사가 동적인
   호출(`methodDynamic`)도 error 근거가 아니다. method 불일치는 모든 경로 후보가 증명 가능하고
   suffix 후보가 아닐 때만 error다.
 - (f) 서버 측에 route-decl을 스캔한 문서가 하나 이상 있다. platform이 `openapi`가 아니고

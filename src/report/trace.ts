@@ -26,7 +26,7 @@ import {
   type TraceSymbolSelection,
 } from '../exchange/trace-context.ts';
 import { parseRouteTemplate, type HttpMethod, type RouteMethod } from '../exchange/route-template.ts';
-import { compareEndpoints, relationDeclKey, type BridgeEndpoint } from '../join/join.ts';
+import { compareEndpoints, isAmbiguousColumnName, relationDeclKey, type BridgeEndpoint } from '../join/join.ts';
 import type { RouteDeclarationFact } from '../join/route-join.ts';
 import type { RouteMatchQuality } from '../join/route-index.ts';
 import {
@@ -448,7 +448,7 @@ interface UseRecord {
   /** 조인이 해석한 선언 끝점(member 포함)이다. */
   readonly decls: readonly TraceEndpoint[];
   /** dynamic 사실은 조인이 잇지 않으므로 이름 해석과 무관하게 항상 `dynamic`이다. */
-  readonly outcome: 'resolved' | 'missing' | 'ambiguous' | 'column-missing' | 'dynamic';
+  readonly outcome: 'resolved' | 'missing' | 'ambiguous' | 'column-missing' | 'column-ambiguous' | 'dynamic';
   /** 모호한 비한정 사용의 후보 선언 이름이다. */
   readonly candidates?: readonly string[];
 }
@@ -1299,6 +1299,8 @@ class TraceBuilder {
       ambiguous: ['relation-use-ambiguous', 'The unqualified relation use matches several declarations; no schema vertex is guessed.'],
       'column-missing': ['column-use-without-decl',
         'The column use has no matching column declaration, so no column vertex can be followed.'],
+      'column-ambiguous': ['column-use-without-decl',
+        'The column name may be raw or percent-escaped, so it was not matched to a column declaration.'],
       dynamic: ['dynamic-relation-use', 'The relation use has a non-literal name and was not joined.'],
     }[use.outcome];
     if (gap !== undefined) this.gap({ code: gap[0]!, selector, evidence: use.endpoint, detail: gap[1]! });
@@ -1579,9 +1581,11 @@ class TraceBuilder {
       ...(fact.location === undefined ? {} : { location: fact.location }),
       ...(fact.symbol === undefined ? {} : { symbol: fact.symbol }) });
     const resolution = fact.dynamic ? undefined : member.resolver.resolveUse(fact.channel!);
-    const match = resolution?.status === 'resolved' ? byKey.get(member.resolver.useKey(fact.channel!, fact.method)) : undefined;
+    const ambiguousColumn = fact.method !== undefined && isAmbiguousColumnName(document.platform, fact.method);
+    const match = resolution?.status === 'resolved' && !ambiguousColumn ? byKey.get(member.resolver.useKey(fact.channel!, fact.method)) : undefined;
     const outcome = resolution === undefined ? 'dynamic'
-      : resolution.status !== 'resolved' ? resolution.status : match === undefined ? 'column-missing' : 'resolved';
+      : resolution.status !== 'resolved' ? resolution.status : match !== undefined ? 'resolved'
+        : ambiguousColumn ? 'column-ambiguous' : 'column-missing';
     const record: UseRecord = { member: member.key, platform: document.platform, fact, endpoint,
       ...(fact.symbol?.usr === undefined ? {} : { usr: fact.symbol.usr }),
       ...(match === undefined ? {} : { match }),

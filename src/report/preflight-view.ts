@@ -36,6 +36,8 @@ export interface PreflightBridgeLimitationPreview {
   readonly tool: string;
   readonly message: string;
   readonly channels?: PreflightBounded<string>;
+  /** v2 문서가 신고한 한계의 transport다. */
+  readonly transport?: NonNullable<JoinLimitation['transport']>;
 }
 
 export interface PreflightRuntimeRoutePreview {
@@ -189,7 +191,8 @@ function commonView(report: PreflightReport, limit: number): Pick<PreflightSumma
       ...(limitation.channels === undefined ? {} : { channels: bounded([...limitation.channels].sort(compareStrings), limit) }),
     })), limit),
     ...(report.messageLimitations === undefined ? {} : { messageLimitations: bounded([...report.messageLimitations]
-      .sort(compareBridgeLimitations).map(({ platform, target, tool, message }) => ({ platform, target, tool, message })), limit) }),
+      .sort(compareBridgeLimitations).map(({ platform, target, tool, message, transport }) => ({ platform, target, tool, message,
+        ...(transport === undefined ? {} : { transport }) })), limit) }),
     producers: bounded([...report.producers].sort((a, b) => compareStrings(a.analysis, b.analysis) || compareStrings(a.platform, b.platform)), limit),
     ...(report.runtime === undefined ? {} : { runtime: runtimeView(report, limit) }),
   };
@@ -363,7 +366,8 @@ function compareLimitations(a: PreflightReport['limitations'][number], b: Prefli
   return compareStrings(a.code, b.code) || compareStrings(a.analysis ?? '', b.analysis ?? '') || compareStrings(a.message, b.message);
 }
 function compareBridgeLimitations(a: JoinLimitation, b: JoinLimitation): number {
-  return compareStrings(a.platform, b.platform) || compareStrings(a.target ?? '', b.target ?? '') || compareStrings(a.tool, b.tool) || compareStrings(a.message, b.message);
+  return compareStrings(a.platform, b.platform) || compareStrings(a.target ?? '', b.target ?? '') || compareStrings(a.tool, b.tool) || compareStrings(a.message, b.message) ||
+    compareStrings(a.transport ?? '', b.transport ?? '');
 }
 function compareRuntimeChecks(a: PreflightRuntimeCheckPreview, b: PreflightRuntimeCheckPreview): number { return compareStrings(a.id, b.id); }
 function compareRuntimeRoutes(a: PreflightRuntimeRoutePreview, b: PreflightRuntimeRoutePreview): number {
