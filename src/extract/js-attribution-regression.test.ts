@@ -597,24 +597,26 @@ test('동적 이름의 원문은 서로게이트 쌍의 가운데에서 잘리�
   }
 });
 
+/** 소스를 스캔하며 토큰을 읽은 수다. */
+function tokenReads(source: string): number {
+  let count = 0;
+  scanJsSource(source, (text) => new Proxy(tokenizeJsSource(text), {
+    get(target, key, receiver) {
+      if (typeof key === 'string' && /^\d+$/.test(key)) count++;
+      return Reflect.get(target, key, receiver) as unknown;
+    },
+  }));
+  return count;
+}
+
 test('닫히지 않은 계산 키·조회 인자와 for 머리의 of가 겹겹이 있어도 토큰을 선형으로 읽는다', { timeout: 30_000 }, () => {
   // 실행 시간은 기계마다 달라 토큰을 읽은 수의 증가율로 본다. 입력이 네 배면 이차 시간은 열여섯 배를 읽는다.
-  const reads = (source: string) => {
-    let count = 0;
-    scanJsSource(source, (text) => new Proxy(tokenizeJsSource(text), {
-      get(target, key, receiver) {
-        if (typeof key === 'string' && /^\d+$/.test(key)) count++;
-        return Reflect.get(target, key, receiver) as unknown;
-      },
-    }));
-    return count;
-  };
   const inputs = [
     ...['cache[', 'C[', 'C?.[', 'NativeModules[', 'requireNativeModule('].map((open) => (size: number) => `const v = ${open.repeat(size)}x;`),
     (size: number) => `const of = 1; for (let i = ${'of as number + '.repeat(size)}0; false;) {}`,
   ];
   for (const input of inputs) {
-    const [small, large] = [2_000, 8_000].map((size) => reads(`const C = NativeModules.C; ${input(size)}`)) as [number, number];
+    const [small, large] = [2_000, 8_000].map((size) => tokenReads(`const C = NativeModules.C; ${input(size)}`)) as [number, number];
     assert.ok(large < small * 6, `${input(1)}: ${small} -> ${large}`);
   }
 });
@@ -746,4 +748,68 @@ test('대입·반복문 대상의 non-null·단언·괄호는 모두 벗긴다',
   assert.deepEqual(heldMethods('let L; (L! as any) = C; L.run = mock; C.run();'), ['s:C.stop']);
   // 값으로 읽는 단언은 대입이 아니다.
   assert.deepEqual(heldMethods('f([C.x as any], { a: C.y as any }); C.run();'), ['s:C.run', 's:C.stop']);
+});
+
+test('for 머리의 of는 제네릭 호출·한정 이름 뒤에서 구분자이고, 짝 없는 `>` 뒤에서는 이름이다', () => {
+  for (const target of ['box<string, number>().x', 'box<Map<A, B>, C>()!.x', 'x as typeof item.is', 'x as typeof item.as', 'x as ns.satisfies', '<any>x',
+    'x as A extends B ? C : D', 'x as A extends B ? C : is']) {
+    assert.deepEqual(heldMethods(`for (${target} of /C.run()/.source) {}`), ['s:C.stop'], target);
+  }
+  for (const head of ['n as number > of / C.run() / 2; false;', 'n as number >> of / C.run() / 2; false;', 'n as number < m, k > of / C.run() / 2; false;',
+    'n > of / C.run() / 2; false;', 'a < b, c > of / C.run() / 2; false;', 'x as any in of / C.run() / 2']) {
+    assert.deepEqual(heldMethods(`const of = 2, n = 1; for (${head}) {}`), ['s:C.run', 's:C.stop'], head);
+  }
+});
+
+test('비교 두 개 사이의 삼항과 이항 뺄셈은 타입 인수가 아니다', () => {
+  for (const source of ['const n = 3; const ok = C.run < .5 ? false : n > (1);', '[C.run < .5 - .25, n > (0)];', '[C.run < (a ? .5 : b), n > (0)];', '[C.run < [a - b], n > (0)];']) {
+    assert.deepEqual(heldMethods(source), ['s:C.stop'], source);
+  }
+  for (const types of ['.5', '-.5', 'A extends B ? .5 : -1', '{ a?: T; -readonly [K in T]-?: X; b?(): Y }, [A?], (x?: T) => void']) {
+    assert.deepEqual(heldMethods(`C.run<${types}>(1);`), ['s:C.run', 's:C.stop'], types);
+  }
+});
+
+test('객체 패턴의 계산 키는 읽기만 하고, 그 안의 대입과 `:` 뒤 대상만 쓴다', () => {
+  assert.deepEqual(heldMethods("const KEY = 'run'; let v, x; ({ a: v, [(KEY)]: x } = { a: 0, run: 1 }); C[KEY]();"), ['s:C.run', 's:C.stop']);
+  for (const key of ['(C as any)', 'C.run', '(C.run)']) assert.deepEqual(heldMethods(`({ a: v, [${key}]: x } = o); C.run();`), ['s:C.run', 's:C.stop'], key);
+  assert.deepEqual(heldMethods('({ a: v, [(C = fake)]: x } = o); C.run();'), []);
+  assert.deepEqual(heldMethods('({ a: v, [(C.run = mock)]: x } = o); C.run();'), ['s:C.stop']);
+  assert.deepEqual(heldMethods('({ a: v, [k]: (C as any) } = o); C.run();'), []);
+});
+
+test('괄호 식의 값이 될 수 있는 객체에 쓴 메서드는 네이티브 호출이 아니다', () => {
+  for (const receiver of ['C as any || {}', 'C as any ?? {}', 'C || {}', '(C as any || {})! as any', 'flag ? C : {}', '0, C as any', 'x && C']) {
+    for (const source of [`(${receiver}).run = mock;`, `(${receiver})['run'] = mock;`, `[(${receiver}).run] = [mock];`, `if (a) {} (${receiver}).run = mock;`]) {
+      assert.deepEqual(heldMethods(`${source} C.run();`), ['s:C.stop'], source);
+    }
+  }
+  for (const source of ['(C && x).run = mock;', '(C, x).run = mock;', '(C ? x : y).run = mock;', 'f(C, 1).run = mock;', 'if (a || C) [x] = y;', 'const r = (C as any || {}).run;']) {
+    assert.deepEqual(heldMethods(`${source} C.run();`), ['s:C.run', 's:C.stop'], source);
+  }
+  assert.deepEqual(heldMethods('(NativeModules as any || {}).C.run = mock; C.run();'), ['s:C.stop']);
+});
+
+test('구조 분해의 기본값과 계산 키는 원문 순서대로 읽는다', () => {
+  const held = (pattern: string) => retained(`let C = NativeModules.C; const ${pattern} = source;`, 'C', ['run', 'stop']);
+  const call = (method: string) => `((): void => { const L = C; L.${method}(); })()`;
+  assert.deepEqual(held(`{ x = ${call('run')}, y = (C = fake) }`), ['s:C.run']);
+  assert.deepEqual(held(`{ x = ${call('run')}, y = (C = fake), z = ${call('stop')} }`), ['s:C.run']);
+  assert.deepEqual(held(`[x = ${call('run')}, [y = (C = fake)], z = ${call('stop')}]`), ['s:C.run']);
+  assert.deepEqual(held(`{ [${call('run')}]: x, [(C = fake)]: y, [${call('stop')}]: z }`), ['s:C.run']);
+  assert.deepEqual(held(`{ y = (C = fake), x = ${call('run')} }`), []);
+  assert.deepEqual(held(`{ C, x = ${call('run')}, y = (C = fake) }`), []);
+});
+
+test('이어진 조건 타입 단언과 패턴 기본값의 반복은 토큰을 선형으로 읽는다', { timeout: 30_000 }, () => {
+  const inputs = [
+    (size: number) => `const x = 1; (x${' as any extends any ? any : T'.repeat(size)});`,
+    (size: number) => `[x${' as any extends any extends any ? any : T'.repeat(size)}];`,
+    (size: number) => '{ const { x = ((): void => { const L = C; L.run(); })(), y = (C = fake) } = {}; } '.repeat(size),
+    (size: number) => `${'(a || '.repeat(size)}C${').x'.repeat(size)} = 1;`,
+  ];
+  for (const input of inputs) {
+    const [small, large] = [128, 512].map((size) => tokenReads(`const C = NativeModules.C; ${input(size)}`)) as [number, number];
+    assert.ok(large < small * 5, `${input(1)}: ${small} -> ${large}`);
+  }
 });

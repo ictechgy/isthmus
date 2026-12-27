@@ -234,25 +234,38 @@ function endsLoopTarget(token: JsToken | undefined): boolean {
 /** 뒤에 항상 타입이 이어지는 낱말이다. 이 낱말 바로 뒤의 `of`는 타입 이름이다. */
 const typePrefixes = new Set(['keyof', 'typeof', 'readonly', 'unique', 'extends', 'new']);
 
+/** 타입 인수를 받지 않는 타입 이름이다. 뒤의 `<`는 값의 비교다(`Platform.Version as number < 31`). */
+export const plainTypeNames = new Set([
+  'number', 'string', 'boolean', 'any', 'unknown', 'never', 'void', 'bigint', 'symbol', 'object', 'undefined', 'null', 'true', 'false',
+  'this', 'const',
+]);
+
 /** 완결된 타입 뒤에서만 다음 타입을 잇는 낱말이다. 타입이 시작될 자리에서는 타입 이름이다(`x as as of xs`). */
 const typeInfixes = new Set(['as', 'satisfies', 'is']);
+
+/** 타입을 끝낼 수 있는 구두점이다. */
+const typeEnds = new Set([')', ']', '}', '>', '>>', '>>>']);
 
 /** for 머리의 단언 타입(그 앞 토큰 위치 `opener`)이 위치 `at`의 토큰에서 끝날 수 있는지 본다. */
 function endsLoopType(tokens: readonly JsToken[], opener: number, at: number): boolean {
   const { kind, text } = tokens[at]!;
   if (at === opener) return false;
-  if (kind === 'punct') return [')', ']', '}', '>', '>>', '>>>'].includes(text);
-  return !typePrefixes.has(text) && (!typeInfixes.has(text) || at === opener + 1);
+  if (kind === 'punct') return typeEnds.has(text);
+  const before = tokens[at - 1]!;
+  // 점 뒤의 낱말은 한정 이름의 속성이다(`typeof item.is`).
+  if (['.', '?.'].includes(before.text)) return true;
+  if (typeInfixes.has(text)) return at === opener + 1 || typePrefixes.has(before.text) || (before.kind === 'punct' && !typeEnds.has(before.text));
+  return !typePrefixes.has(text);
 }
 
-/** 반복 대상의 단언 타입 안에도 올 수 없는 연산자다. 최상위에 있으면 그 머리는 `for (초기식; 조건; 갱신)`이다. */
+/** 반복 대상의 단언 타입 안에도 올 수 없는 연산자다. `<…>` 안에서도 타입이 아니다. 최상위에 있으면 그 머리는 `for (초기식; 조건; 갱신)`이다. */
 const loopOperators = new Set([
   ';', '=', '+', '*', '/', '%', '**', '&&', '||', '??', '==', '===', '!=', '!==', '<=', '>=', '++', '--', '^', '~',
   '+=', '-=', '*=', '/=', '%=', '**=', '<<=', '>>=', '>>>=', '&=', '|=', '^=', '&&=', '||=', '??=',
 ]);
 
 /** 타입에는 올 수 있지만 반복 대상에는 올 수 없는 연산자다. */
-const loopValueOperators = new Set(['-', '&', '|', '?', ',', '=>', '>>', '>>>']);
+const loopValueOperators = new Set(['-', '&', '|', '?', '=>']);
 
 /** 연 괄호 하나의 상태다. */
 interface LoopGroup {
@@ -262,7 +275,7 @@ interface LoopGroup {
   settled: boolean;
   /** 최상위 단언(`as T`)이나 주석의 타입 안이면 그 타입을 연 토큰의 위치다. 아니면 -1이다. */
   type: number;
-  /** 그 타입에서 열린 `<` 수다. */
+  /** 그 타입이나 값의 타입 인수(`box<A, B>()`)에서 열린 `<` 수다. */
   angles: number;
 }
 
@@ -296,13 +309,21 @@ class LoopSeparatorScan {
     const before = tokens[at - 1]!;
     const typed = group.type !== -1;
     if (kind === 'punct') {
-      if (typed && text.startsWith('<') && !text.endsWith('=')) group.angles += text.length;
-      else if (typed && /^>+$/.test(text)) group.angles = Math.max(0, group.angles - text.length);
-      else if (loopOperators.has(text) || (!typed && loopValueOperators.has(text)) || (text === '!' && !endsLoopTarget(before))) group.settled = true;
+      if (text === '<' || text === '<<') {
+        // 타입 인수를 받지 않는 타입 뒤의 `<`는 비교다(`n as number < 3`).
+        if (typed && group.angles === 0 && plainTypeNames.has(before.text) && tokens[at - 2]?.text !== '.') group.settled = true;
+        group.angles += text.length;
+      } else if (/^>+$/.test(text)) {
+        // 짝이 없는 `>`는 비교다. 반복 대상에는 올 수 없다.
+        group.angles -= text.length;
+        if (group.angles < 0) group.settled = true;
+      } else if (loopOperators.has(text) || (group.angles === 0 && (text === ',' || (!typed && loopValueOperators.has(text)))) ||
+        (text === '!' && !endsLoopTarget(before))) group.settled = true;
       else if (text === ':' && !typed) group.type = at;
       return;
     }
-    if (group.angles > 0 || !(typed ? endsLoopType(tokens, group.type, at - 1) : endsLoopTarget(before))) return;
+    if (group.angles === 0 && kind === 'keyword' && (text === 'in' || text === 'instanceof')) group.settled = true;
+    if (group.settled || group.angles > 0 || !(typed ? endsLoopType(tokens, group.type, at - 1) : endsLoopTarget(before))) return;
     if (kind === 'keyword' && text === 'of') {
       group.settled = true;
       this.found.add(at);
