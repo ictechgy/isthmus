@@ -296,6 +296,9 @@ export function linkContractDocuments(contract: TraceLinkContract | undefined,
   return documents;
 }
 
+/** 뺀 서비스와 아직 비교해야 하는 (호출, 선언 측)인지다. */
+export type ExcludedCallNeeds = (call: BridgeEndpoint, side: 'decl' | 'contract') => boolean;
+
 /** link 하나를 조인한 결과와, 서비스 범위를 정하지 못했을 때의 설명이다. */
 export interface WorkspaceLinkJoin {
   readonly joined: BridgeJoinResult;
@@ -305,10 +308,10 @@ export interface WorkspaceLinkJoin {
    * 수 있었는지 호출마다 판정할 때 쓴다. 한 번에 조인하면 한 서비스의 정확한 경로가 다른 서비스의 끝 슬래시·대소문자
    * 후보를 가린다. 다른 서비스로 확정된 선언은 여기에도 들지 않는다.
    *
-   * `needs`가 고른 호출만 조인한다. 서비스마다 다시 물으므로 이미 정해진 호출은 다음 서비스와 비교하지 않는다. 결과를 서비스마다 하나씩 내어 호출자가 접어 쓰고 버리게 한다. 모든 서비스의 조인이
+   * `needs`가 고른 호출을 고른 측(decl·contract)과만 조인한다. 서비스마다 다시 물으므로 이미 정해진 호출은 다음 서비스와 비교하지 않는다. 결과를 서비스마다 하나씩 내어 호출자가 접어 쓰고 버리게 한다. 모든 서비스의 조인이
    * 작업 예산 하나를 나눠 쓰므로 서비스 수가 비교 상한을 곱하지 않는다.
    */
-  readonly joinExcluded?: (needs: (call: BridgeEndpoint) => boolean) => Iterable<BridgeJoinResult>;
+  readonly joinExcluded?: (needs: ExcludedCallNeeds) => Iterable<BridgeJoinResult>;
 }
 
 /**
@@ -351,10 +354,21 @@ export function joinWorkspaceLink(link: TraceLink, servers: readonly BridgeFacts
 
 /** 뺀 서비스마다 그 서비스의 선언만 `clients`의 호출 중 `needs`가 아직 묻는 것과 조인한 결과를 하나씩 낸다. 남은 호출이 없으면 멈춘다. */
 function* joinExcludedServices(scope: string, services: readonly (string | undefined)[], servers: readonly BridgeFactsDocument[],
-  clients: readonly BridgeFactsDocument[], needs: (call: BridgeEndpoint) => boolean): Generator<BridgeJoinResult> {
-  const pending = (documents: readonly BridgeFactsDocument[]) => documents.map((document): BridgeFactsDocument => ({
-    ...document, facts: document.facts.filter((fact) => needs(routeEndpoint(document.platform, fact))),
-  })).filter(({ facts }) => facts.length > 0);
+  clients: readonly BridgeFactsDocument[], needs: ExcludedCallNeeds): Generator<BridgeJoinResult> {
+  // 측마다 아직 묻는 호출이 있는지다. 없는 측의 선언은 색인도 가림 분석도 하지 않는다.
+  const open = { 'route-decl': false, 'route-contract': false };
+  const pending = (documents: readonly BridgeFactsDocument[]) => {
+    open['route-decl'] = false;
+    open['route-contract'] = false;
+    return documents.map((document): BridgeFactsDocument => ({ ...document, facts: document.facts.filter((fact) => {
+      const endpoint = routeEndpoint(document.platform, fact);
+      const decl = needs(endpoint, 'decl');
+      const contract = needs(endpoint, 'contract');
+      open['route-decl'] ||= decl;
+      open['route-contract'] ||= contract;
+      return decl || contract;
+    }) })).filter(({ facts }) => facts.length > 0);
+  };
   let callers = new Set(pending(clients));
   if (callers.size === 0) return;
   // 서비스마다 모든 선언을 다시 훑지 않도록 문서마다 한 번 나눈다.
@@ -363,13 +377,16 @@ function* joinExcludedServices(scope: string, services: readonly (string | undef
   for (const service of services) {
     const joining = callers;
     // 이 서비스의 선언이 없는 문서도 한계는 적용되므로 남긴다.
-    const declarations = new Set(declared.map(({ document, byService }): BridgeFactsDocument => ({ ...document, facts: byService.get(service) ?? [] })));
+    const declarations = new Set(declared.map(({ document, byService }): BridgeFactsDocument => ({
+      ...document, facts: (byService.get(service) ?? []).filter(({ kind }) => open[kind as keyof typeof open]),
+    })));
     yield joinTrace([...declarations, ...joining], {
       scope,
       budgets,
       isServerDocument: (document) => declarations.has(document),
       isClientDocument: (document) => joining.has(document),
       attributes: () => true,
+      evaluates: needs,
       includesDeclaration: () => true,
     });
     callers = new Set(pending([...callers]));

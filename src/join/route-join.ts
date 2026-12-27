@@ -17,6 +17,7 @@ import {
   MAX_ROUTE_SUFFIX_COMPARISONS,
   type RouteDeclaration,
   type RouteSideOutcome,
+  type SuffixBudget,
 } from './route-index.ts';
 import {
   dynamicDeclarationRange,
@@ -222,6 +223,8 @@ export interface RouteLinkRule {
    * link가 좁힌 서비스의 선언만 잇기 위해서다 — 다른 서비스의 선언에 호출을 잇지 않는다.
    */
   readonly includesDeclaration: (document: BridgeFactsDocument, fact: BridgeFact) => boolean;
+  /** 호출을 그 선언 측과 비교할지다. 아니면 그 측의 결과가 없다. 없으면 두 측을 모두 비교한다. */
+  readonly evaluates?: (call: BridgeEndpoint, side: 'decl' | 'contract') => boolean;
   /** 여러 조인이 나눠 쓸 작업 예산이다. 없으면 이 조인만의 새 예산을 쓴다. */
   readonly budgets?: RouteJoinBudgets;
 }
@@ -295,8 +298,9 @@ function buildLinkScope(
         }
         continue;
       }
-      calls.push(matchCall(fact, endpoint, declScanned ? declIndex : undefined,
-        contractDocuments > 0 ? contractIndex : undefined, serverScopes, dynamic));
+      const evaluates = (side: 'decl' | 'contract') => rule.evaluates?.(endpoint, side) ?? true;
+      calls.push(matchCall(fact, endpoint, declScanned && evaluates('decl') ? declIndex : undefined,
+        contractDocuments > 0 && evaluates('contract') ? contractIndex : undefined, serverScopes, dynamic));
     }
   }
   return {
@@ -528,7 +532,7 @@ function positionedDeclarations(
 /** 한 조인의 모든 scope(또는 같은 예산을 받은 여러 link 조인)가 공유하는 작업 예산이다. 어느 하나라도 넘으면 부분 결과 없이 실패한다. */
 export interface RouteJoinBudgets {
   /** base 앵커 suffix 후보 비교다. */
-  readonly budget: { remaining: number };
+  readonly budget: SuffixBudget;
   /** root↔root 정확 매칭의 trie 방문과 후보 평가다. */
   readonly exactBudget: { remaining: number };
   /** 한계 스코프 대조다. */

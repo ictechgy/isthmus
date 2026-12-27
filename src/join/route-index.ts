@@ -140,6 +140,13 @@ export const MAX_ROUTE_SUFFIX_COMPARISONS = 5_000_000;
  */
 const INFEASIBLE_VISITS_PER_COMPARISON = 64;
 
+/** 여러 색인과 조인이 함께 쓰는 suffix 비교 예산이다. */
+export interface SuffixBudget {
+  remaining: number;
+  /** 맞을 오프셋이 없어 비교하지 않은 방문의 누적 수다. 색인이 바뀌어도 단위에 못 미친 나머지를 잃지 않게 예산에 둔다. */
+  infeasibleVisits?: number;
+}
+
 /**
  * 한 조인에서 root↔root 정확 매칭이 쓸 수 있는 작업 단위(trie 노드 방문과 후보 평가)의 상한이다.
  *
@@ -198,19 +205,16 @@ export class RouteIndex {
    * 생성할 때 한 번 거른다. 순서는 입력 순서다.
    */
   readonly #baseSuffixPool: RouteDeclaration[] = [];
-  readonly #budget: { remaining: number };
+  readonly #budget: SuffixBudget;
   /** root↔root 정확 매칭 예산이다. 같은 조인의 모든 색인이 공유한다. */
   readonly #exactBudget: { remaining: number };
-  /** 맞을 오프셋이 없어 비교하지 않은 (호출, 선언) 방문 수다. */
-  #infeasibleVisits = 0;
-
   /**
    * 선언을 색인한다. suffix 예산과 정확 매칭 예산은 같은 조인의 모든 색인이 공유한다.
    * 정확 매칭 예산을 생략하면 이 색인만 쓰는 [MAX_ROUTE_EXACT_STEPS] 예산을 만든다.
    */
   constructor(
     declarations: readonly RouteDeclaration[],
-    budget: { remaining: number },
+    budget: SuffixBudget,
     exactBudget: { remaining: number } = { remaining: MAX_ROUTE_EXACT_STEPS },
   ) {
     this.#budget = budget;
@@ -249,10 +253,9 @@ export class RouteIndex {
    */
   match(probe: RouteProbe): RouteSideOutcome {
     if (probe.anchor === 'base') {
-      const { remaining } = this.#budget;
-      const visits = this.#infeasibleVisits;
+      const { remaining, infeasibleVisits } = this.#budget;
       const suffix = this.#suffixOfRootCandidates(probe);
-      if (this.#budget.remaining === remaining && this.#infeasibleVisits === visits) this.#spend();
+      if (this.#budget.remaining === remaining && this.#budget.infeasibleVisits === infeasibleVisits) this.#spend();
       return decideSuffix(probe, suffix);
     }
     const candidates = this.#rootCandidates(probe.segments);
@@ -386,8 +389,8 @@ export class RouteIndex {
 
   /** 맞을 오프셋이 없는 방문을 센다. [INFEASIBLE_VISITS_PER_COMPARISON]번마다 공유 예산을 하나 쓴다. */
   #visitInfeasible(): void {
-    this.#infeasibleVisits += 1;
-    if (this.#infeasibleVisits % INFEASIBLE_VISITS_PER_COMPARISON === 0) this.#spend();
+    this.#budget.infeasibleVisits = (this.#budget.infeasibleVisits ?? 0) + 1;
+    if (this.#budget.infeasibleVisits % INFEASIBLE_VISITS_PER_COMPARISON === 0) this.#spend();
   }
 
   /** 공유 정확 매칭 예산을 하나 쓴다. 다 쓰면 실패한다. */

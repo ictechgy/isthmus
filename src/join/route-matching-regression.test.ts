@@ -420,6 +420,46 @@ test('workspace link: 이미 정해진 호출은 남은 서비스와 다시 비�
   assert.deepEqual(read.map((scope) => scope.calls.length), [1_001, 1, 1, 1]);
 });
 
+test('workspace link: 계약 측만 미결이면 이미 판정한 선언 측을 다시 비교하지 않는다', () => {
+  const extra = { authority: 'api.example.com', pathAnchor: 'base' };
+  const calls = client(...Array.from({ length: 1_000 }, (_, index) => call('GET', `/a${index}/end`, extra)));
+  const own = Array.from({ length: 1_000 }, (_, index) => `/a${index}/end`);
+  const others = Array.from({ length: 3 }, (_, service) => Array.from({ length: 1_800 }, (__, index) =>
+    decl('GET', `/v/o${index}/end`, { service: `s${service}` }))).flat();
+  const contract = (path: string, more: Record<string, unknown> = {}) => fact('route-contract', 'GET', path, more);
+  const workspace = parseWorkspaceManifest({ format: 'isthmus-workspace', version: 1,
+    members: [{ name: 'api', project: '/work/example', revision: 'r1', documents: ['server.json', 'spec.json'] },
+      { name: 'app', project: '/work/example', revision: 'r1', documents: ['client.json'] }],
+    links: [{ name: 'app-api', client: 'app', server: 'api', match: { hosts: ['api.example.com'] } }] });
+  const snapshot = (decls: unknown[], contracts: unknown[]) => ({ workspace, documents: new Map([
+    ['server.json', server(decls)], ['spec.json', document('openapi', ['server'], contracts)], ['client.json', calls]]) });
+  const reasons = (contracts: unknown[]) => {
+    const { findings } = createHttpWorkspaceDiff(snapshot(own.map((path) => decl('GET', path)), own.map((path) => contract(path))),
+      snapshot([decl('GET', '/{}/end', { service: 'a' }), ...others], contracts));
+    return (['decl', 'contract'] as const).map((side) => findings.filter((finding) => finding.side === side).flatMap((finding) => finding.calls ?? [])
+      .filter(({ reasons: found }) => (found ?? []).includes('after-service-ambiguous')).length);
+  };
+  assert.deepEqual(reasons([contract('/unrelated', { service: 'a' })]), [1_000, 0]);
+  // 뒤 서비스의 계약이 받을 수 있으면 계약 측의 불확실성은 그대로 남는다.
+  assert.deepEqual(reasons([contract('/unrelated', { service: 'a' }), contract('/{}/end', { service: 's2' })]), [1_000, 1_000]);
+});
+
+test('길이가 맞지 않는 방문의 나머지는 색인이 바뀌어도 공유 예산에 이어진다', () => {
+  const declaration = { id: 0, template: '/end', segments: [{ kind: 'literal', value: 'end' }], method: 'GET', anchor: 'root',
+    caseInsensitive: false, catchAllPrefix: false, constraints: new Map() } as const;
+  const spent = (services: number, count: number) => {
+    const budget = { remaining: 1_000 };
+    for (let service = 0; service < services; service++) {
+      const index = new RouteIndex([declaration], budget);
+      for (let at = 0; at < count; at++) {
+        assert.equal(index.match({ segments: [{ kind: 'literal', value: `a${at}` }, { kind: 'literal', value: 'end' }], method: 'GET', anchor: 'base' }).status, 'missing');
+      }
+    }
+    return 1_000 - budget.remaining;
+  };
+  assert.deepEqual([spent(64, 63), spent(64, 64), spent(1, 63)], [63, 64, 0]);
+});
+
 test('비교할 선언이 없는 조회도 공유 예산을 하나씩 쓴다', () => {
   const declaration = { id: 0, template: '/x/end', segments: [{ kind: 'literal', value: 'x' }, { kind: 'literal', value: 'end' }], method: 'GET', anchor: 'root',
     caseInsensitive: false, catchAllPrefix: false, constraints: new Map() } as const;

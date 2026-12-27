@@ -115,10 +115,10 @@ export interface HttpDiffScopePair {
   /** 서비스 범위를 정하지 못한 시점별 설명이다(workspace link). */
   readonly serviceIssues?: { readonly before?: string; readonly after?: string };
   /**
-   * head에서 서비스를 정하지 못해 뺀 선언을 서비스마다 `needs`가 고른 호출과 조인해 하나씩 낸다(workspace link). 뺀 선언이
+   * head에서 서비스를 정하지 못해 뺀 선언을 서비스마다 `needs`가 고른 (호출, 측)만 조인해 하나씩 낸다(workspace link). 뺀 선언이
    * 없으면 없다. `needs`는 서비스마다 다시 물으므로 답이 줄어들 수 있다. 받은 결과는 바로 접고 붙들지 않는다 — 모두 붙들면 (서비스 수 × 호출 수)만큼 메모리를 쓴다.
    */
-  readonly afterExcluded?: (needs: (call: BridgeEndpoint) => boolean) => Iterable<RouteScope>;
+  readonly afterExcluded?: (needs: (call: BridgeEndpoint, side: HttpDiffSide) => boolean) => Iterable<RouteScope>;
 }
 
 /** 증명된 결합으로 보는 base 매칭 품질이다. suffix·param-to-literal 계열은 증명된 결합이 아니다. */
@@ -376,15 +376,15 @@ function serviceAmbiguous(pair: HttpDiffScopePair, call: RouteCallResult,
 
 /**
  * head에서 뺀 선언의 서비스 중 하나라도 받을 수 있거나 미결합을 증명하지 못한 호출의 신원을 측마다 모은다. 서비스마다 따로
- * 보고 신원만 남긴다. base에서 결합하던 호출이 head에서 결합하지 않은 것만 묻고, 정해진 호출은 남은 서비스에 묻지 않는다.
+ * 보고 신원만 남긴다. base에서 결합하던 호출이 head에서 결합하지 않은 것만 묻고, 정해진 호출은 그 측을 남은 서비스에 묻지 않는다.
  */
 function excludedCandidates(pair: HttpDiffScopePair): Record<HttpDiffSide, ReadonlySet<string>> {
   const ambiguous = { decl: new Set<string>(), contract: new Set<string>() };
   if (pair.afterExcluded === undefined) return ambiguous;
   const afterCalls = new Map((pair.after?.calls ?? []).map((call) => [callIdentity(call), call]));
   const open = { decl: new Set<string>(), contract: new Set<string>() };
-  // 끝점마다 아직 정하지 못한 (측, 신원) 수다.
-  const endpoints = new Map<string, number>();
+  // 측마다, 끝점마다 아직 정하지 못한 신원 수다.
+  const endpoints = { decl: new Map<string, number>(), contract: new Map<string, number>() };
   for (const call of pair.before?.calls ?? []) {
     const identity = callIdentity(call);
     const afterCall = afterCalls.get(identity);
@@ -393,11 +393,11 @@ function excludedCandidates(pair: HttpDiffScopePair): Record<HttpDiffSide, Reado
       if (boundRoutes(call[side]) === undefined || afterCall[side]?.status === 'matched') continue;
       open[side].add(identity);
       const endpoint = JSON.stringify(call.endpoint);
-      endpoints.set(endpoint, (endpoints.get(endpoint) ?? 0) + 1);
+      endpoints[side].set(endpoint, (endpoints[side].get(endpoint) ?? 0) + 1);
     }
   }
-  if (endpoints.size === 0) return ambiguous;
-  for (const scope of pair.afterExcluded((endpoint) => endpoints.has(JSON.stringify(endpoint)))) {
+  if (sides.every((side) => endpoints[side].size === 0)) return ambiguous;
+  for (const scope of pair.afterExcluded((endpoint, side) => endpoints[side].has(JSON.stringify(endpoint)))) {
     for (const call of scope.calls) {
       const identity = callIdentity(call);
       for (const side of sides) {
@@ -406,9 +406,9 @@ function excludedCandidates(pair: HttpDiffScopePair): Record<HttpDiffSide, Reado
         open[side].delete(identity);
         ambiguous[side].add(identity);
         const endpoint = JSON.stringify(call.endpoint);
-        const left = endpoints.get(endpoint)! - 1;
-        if (left > 0) endpoints.set(endpoint, left);
-        else endpoints.delete(endpoint);
+        const left = endpoints[side].get(endpoint)! - 1;
+        if (left > 0) endpoints[side].set(endpoint, left);
+        else endpoints[side].delete(endpoint);
       }
     }
   }
