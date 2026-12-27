@@ -91,8 +91,10 @@ nativeAtCapture matched와 현재 artifact binding은 별개다. receipt의 실�
 sourceSha256, states, unknown의 total/sourceOmitted/추가 omitted, limitations의 계수·일부 상세,
 native capture/current 상태를 유지한다. 상세 문자열도 JSON escape 바이트로 제한하며 잘림을 표시한다.
 요약은 원본 task를 대체하는 새 증거가 아니므로 전체 상세는 같은 해시의 sidecar에서 확인해야 한다.
-실제 고정 native runtime은 1,049,162-byte 수정 전 출력을 SENSOR_FAILED와 상세로 보존했다.
-따라서 이 배포물에서 1 MiB 초과로 noted-pass/상세 소실이 생긴다는 가설은 재현되지 않았다.
+실제 고정 native runtime의 결과는 1,049,162-byte 수정 전 출력에서 실행마다 다르다. 대부분 SENSOR_FAILED와
+상세를 보존하지만, worker가 SIGTERM으로 끝나 `SENSOR_PASSED`와 `script-error: external-sigterm`만
+남고 상세가 사라진 실행도 CI에서 관찰했다(시작 135ms 뒤라 제한시간은 아니다). 두 경우 모두 blocking 게이트는 막혔다.
+smoke는 이 대조군에서만 두 결과를 받아들이고 `nativeDispatcherOutcome`으로 남긴다. 예산을 지킨 출력은 언제나 SENSOR_FAILED여야 한다.
 Node 기본 캡처의 ENOBUFS 대조군과 native dispatcher의 실제 결과를 따로 기록한다.
 출력 예산은 소비자별 버퍼 기본값에 기대지 않는 보수적 전달 계약이다. native smoke는 입력
 상한 직전·정확히 상한·상한 초과와 수정 출력의 명시적 truncated 근거를 검사한다.

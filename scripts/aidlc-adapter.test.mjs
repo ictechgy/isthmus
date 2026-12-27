@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { unboundedOutputOutcome } from './aidlc-audit.mjs';
 import { buildAidlcPlugin } from './build-aidlc-plugin.mjs';
 
 const root = await mkdtemp(join(tmpdir(), 'isthmus-aidlc-test-'));
@@ -84,4 +85,15 @@ test('near-limit UTF-8 input cannot overflow dispatcher stdout or erase unknown/
   assert.equal(result.taskSummary.limitations.trace.reportedTotal, 1);
   assert.equal(result.taskSummary.limitations.trace.items[0].detailTruncated, true);
   assert.equal(result.outputTruncation.reason, 'sensor-output-byte-budget');
+});
+
+test('an over-budget worker is either recorded as findings or killed, and anything else is unexpected', () => {
+  const failed = '**Event**: SENSOR_FAILED\n**Findings count**: 4\n';
+  const killed = '**Event**: SENSOR_PASSED\n**Note**: script-error: external-sigterm\n';
+  assert.equal(unboundedOutputOutcome(failed), 'preserved');
+  assert.equal(unboundedOutputOutcome(killed), 'killed');
+  for (const audit of ['', '**Event**: SENSOR_PASSED\n', '**Event**: SENSOR_PASSED\n**Note**: script-error: exit-1\n', failed + killed,
+    `${failed}**Event**: STAGE_AWAITING_APPROVAL\n`, `${killed}**Event**: STAGE_AWAITING_APPROVAL\n`]) {
+    assert.equal(unboundedOutputOutcome(audit), 'unexpected', audit);
+  }
 });
