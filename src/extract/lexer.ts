@@ -166,7 +166,9 @@ export function tokenizeJsSource(source: string): JsToken[] {
     if (word !== undefined) {
       index = word.end;
       if (!word.escaped) {
-        push(keywords.has(word.name) ? 'keyword' : 'identifier', start, startLine, startColumn);
+        // 멤버 접근 뒤의 낱말(`range.from`·`module.default`)은 예약어와 같아도 속성 이름이다.
+        const property = ['.', '?.'].includes(tokens.at(-1)?.text ?? '');
+        push(!property && keywords.has(word.name) ? 'keyword' : 'identifier', start, startLine, startColumn);
       } else if (word.valid) {
         // 이스케이프로 쓴 예약어는 키워드로 동작하지 않는다 — 이름으로만 읽는다.
         tokens.push({ kind: 'identifier', text: word.name, offset: start, end: index, line: startLine, column: startColumn });

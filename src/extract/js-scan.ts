@@ -1083,7 +1083,7 @@ function balancedTypeArguments(tokens: readonly JsToken[], open: number): number
   for (let at = open + 1; close !== undefined && at < close; at++) {
     const { text } = tokens[at]!;
     if (text === 'extends') conditions++;
-    else if (text === '?' && !completesType(tokens[at - 1])) continue;
+    else if (text === '?' && !completesType(tokens, at - 1)) continue;
     else if (text === '?' && --conditions >= 0) branches++;
     else if (text === '?' || (text === ':' && --branches < 0)) return undefined;
     const pair = bracketPairs.get(text);
@@ -1095,7 +1095,8 @@ function balancedTypeArguments(tokens: readonly JsToken[], open: number): number
 /**
  * 값 식의 `<`(위치 `open`)가 타입 인수나 타입 매개변수(`make<A, B>(x)`, `` tag<A, B>`…` ``, `make<A, B>`, `<T, U>(x) => x`)를
  * 열면 닫는 `>` 위치다. 그 안의 `,`는 값을 나누지 않는다. `>` 뒤의 `?.`·`as`·`satisfies`와 non-null `!`도 타입 인수를 받은 값에
- * 이어진다. 짝이 없거나 뒤에 다른 피연산자가 오면(`a < b`, `a < b > c`, `a < b > !c`) 비교 연산이므로 undefined다.
+ * 이어지고, 피연산자를 시작할 수 없는 이항 연산자(`===`·`instanceof` 등) 앞의 `>`도 타입 인수를 닫는다. 짝이 없거나 뒤에 다른
+ * 피연산자가 오면(`a < b`, `a < b > c`, `a < b > -1`, `a < b > !c`) 비교 연산이므로 undefined다.
  */
 function valueTypeArgumentsEnd(tokens: readonly JsToken[], open: number): number | undefined {
   if (!typeOpeners.has(tokens[open]?.text ?? '')) return undefined;
@@ -1104,10 +1105,15 @@ function valueTypeArgumentsEnd(tokens: readonly JsToken[], open: number): number
   const next = tokens[close + 1];
   const after = tokens[close + 2]?.text ?? ';';
   const ends = (text: string) => valueSeparators.has(text) || valueTerminators.has(text);
-  return next === undefined || next.text === '(' || next.text === '?.' || next.kind === 'template' || ends(next.text) ||
+  return next === undefined || next.text === '(' || binaryOnlyOperators.has(next.text) || next.kind === 'template' || ends(next.text) ||
     (assertionKeywords.has(next.text) && !ends(after)) ||
     (next.text === '!' && (['(', '?.', '.', '['].includes(after) || assertionKeywords.has(after) || ends(after))) ? close : undefined;
 }
+
+/** 식을 시작할 수 없는 이항 연산자와 멤버 접근이다. 단항이나 리터럴로도 읽히는 `+`·`-`·`!`·`/`·`<`는 뺀다. */
+const binaryOnlyOperators = new Set([
+  '?.', '.', '===', '!==', '==', '!=', 'instanceof', 'in', '<=', '>=', '*', '%', '**', '&', '|', '^',
+]);
 
 /** 값 식의 `<`(위치 `open`)가 여는 타입 인수와 바로 뒤에 붙은 단언(`make<A, B> as Factory`)의 마지막 위치다. 비교 연산이면 undefined다. */
 function valueAnglesEnd(tokens: readonly JsToken[], open: number): number | undefined {
@@ -1156,9 +1162,10 @@ const assertionKeywords = new Set(['as', 'satisfies']);
 /** 이름처럼 보여도 뒤에 새 타입이나 제네릭 화살표가 시작되는 낱말이다. */
 const typePrefixWords = new Set(['as', 'satisfies', 'extends', 'is', 'asserts', 'keyof', 'infer', 'readonly', 'unique', 'async']);
 
-/** 타입이나 피연산자의 끝이 될 수 있는 토큰인지 본다. 아니면 다음 토큰은 새 타입의 시작이다(`<T>(x: T) => T`, Flow의 `?T`). */
-function completesType(token: JsToken | undefined): boolean {
-  if (typePrefixWords.has(token?.text ?? '')) return false;
+/** 위치 `at`이 타입이나 피연산자의 끝이 될 수 있는지 본다. 아니면 다음 토큰은 새 타입의 시작이다(`<T>(x: T) => T`, Flow의 `?T`). */
+function completesType(tokens: readonly JsToken[], at: number): boolean {
+  const token = tokens[at];
+  if (typePrefixWords.has(token?.text ?? '') && !['.', '?.'].includes(tokens[at - 1]?.text ?? '')) return false;
   return isOperandEnd(token) || plainTypeNames.has(token?.text ?? '') || ['>', '>>', '>>>', '}'].includes(token?.text ?? '');
 }
 
@@ -1168,7 +1175,7 @@ function completesType(token: JsToken | undefined): boolean {
  */
 function typeAnglesEnd(tokens: readonly JsToken[], from: number, open: number): number | undefined {
   const previous = tokens[open - 1];
-  const starts = open === from || !completesType(previous);
+  const starts = open === from || !completesType(tokens, open - 1);
   const named = previous?.kind === 'identifier' && previous.line === tokens[open]!.line &&
     (!plainTypeNames.has(previous.text) || tokens[open - 2]?.text === '.');
   if (!starts && !named) return undefined;
@@ -1204,7 +1211,7 @@ function assertionEnd(tokens: readonly JsToken[], from: number): number {
       at = close;
       continue;
     }
-    if (at > from && assertionOperators.has(text) && completesType(previous) && !(text === '(' && previous!.text === 'import')) return at;
+    if (at > from && assertionOperators.has(text) && completesType(tokens, at - 1) && !(text === '(' && previous!.text === 'import')) return at;
     if (text === 'extends') conditions++;
     const pair = bracketPairs.get(text);
     if (pair !== undefined) at = findMatching(tokens, at, text, pair) ?? tokens.length;
@@ -1275,12 +1282,20 @@ function returnTypedArrow(tokens: readonly JsToken[], colon: number, ternary: bo
   return !ternary || tokens[arrowBodyEnd(tokens, arrow + 1, true)]?.text === ':' ? arrow : undefined;
 }
 
+/** 예약어가 아니라 바인딩 이름으로도 쓸 수 있는데 lexer가 키워드로 나누는 낱말이다. */
+const contextualKeywords = new Set(['async', 'of', 'from', 'as', 'get', 'set', 'static', 'let']);
+
+/** 토큰이 변수·매개변수의 이름이 될 수 있는지 본다. `get`·`from` 같은 문맥 키워드도 이름이다. */
+function isBindingIdentifier(token: JsToken | undefined): boolean {
+  return token?.kind === 'identifier' || (token?.kind === 'keyword' && contextualKeywords.has(token.text));
+}
+
 /** 괄호 `open`..`close`의 항목이 모두 매개변수 모양(이름이나 패턴, 뒤의 `?`·타입·기본값)인지 본다. `(x.y)`·`(a + b)`는 아니다. */
 function isParameterList(tokens: readonly JsToken[], open: number, close: number): boolean {
   for (let at = open + 1; at < close; at++) {
     if (tokens[at]!.text === '...') at++;
     const pattern = bracketPairs.get(tokens[at]!.text);
-    if (pattern === ')' || (pattern === undefined && tokens[at]!.kind !== 'identifier' && tokens[at]!.text !== 'this')) return false;
+    if (pattern === ')' || (pattern === undefined && !isBindingIdentifier(tokens[at]) && tokens[at]!.text !== 'this')) return false;
     at = pattern === undefined ? at + 1 : (findMatching(tokens, at, tokens[at]!.text, pattern) ?? close) + 1;
     if (at < close && ![',', ':', '=', '?'].includes(tokens[at]!.text)) return false;
     for (; at < close && tokens[at]!.text !== ','; at++) {
@@ -1328,7 +1343,7 @@ function readValuePaths(context: ScanContext, start: number,
         const opaque = helper && interopHelpers.get(tokens[cursor]!.text) === 'default';
         operand = { at: open + 1, group: true, members: opaque ? undefined : suffix.members, result: true, leading };
         if (suffix.members === undefined) composite = true;
-      } else if (tokens[cursor]?.kind === 'identifier') {
+      } else if (isBindingIdentifier(tokens[cursor]) && !(tokens[cursor]!.text === 'async' && tokens[cursor + 1]?.text === 'function')) {
         const suffix = readMemberSuffix(context, readRequireSpecifier(tokens, cursor) === undefined ? cursor : cursor + 3);
         end = suffix.end;
         operand = { at: cursor, group: false, members: suffix.members, result: true, leading };
@@ -1489,7 +1504,10 @@ class ValueFlows {
     return paths;
   }
 
-  /** 바인딩이 가리킬 수 있는 원천 중 속성 경로로 적을 수 있는 것이다. 식이 버리는 값은 빼고, 같은 바인딩의 같은 경로는 한 번만 담는다. */
+  /**
+   * 바인딩이 가리킬 수 있는 원천 중 속성 경로로 적을 수 있고 네이티브 모듈일 수 있는 것이다. 식이 버리는 값은 빼고, 같은 바인딩의
+   * 같은 경로는 한 번만 담는다.
+   */
   aliasSources(name: string, key: string): readonly AliasSource[] {
     const node = bindingNode(name, key);
     const known = this.#sources.get(node);
@@ -1502,8 +1520,11 @@ class ValueFlows {
         if (!result || path === undefined) continue;
         const { tokens } = this.#context;
         const source = tokens[base]!.text;
-        // `require('./mock')`와 `require('react-native')`는 이름이 같아도 다른 원천이다.
-        const identity = JSON.stringify([source, readRequireSpecifier(tokens, base) ?? null, this.keysAt(source, base), path]);
+        const specifier = readRequireSpecifier(tokens, base);
+        // react-native가 아닌 모듈을 바로 읽은 값에 쓴 것은 네이티브 모듈을 바꾸지 않는다. 호출이 아닌 이름 `require`는 바인딩이다.
+        if (specifier !== undefined && specifier !== 'react-native' && !requireRedeclared(this.#context, base)) continue;
+        // 모듈이 다른 `require(…)`는 이름이 같아도 다른 원천이다.
+        const identity = JSON.stringify([source, specifier ?? null, this.keysAt(source, base), path]);
         if (!sources.has(identity)) sources.set(identity, { base, members: path });
       }
     }
@@ -1631,17 +1652,15 @@ function withAliasWrites(context: ScanContext, flows: ValueFlows, writes: readon
     for (let item = pending.pop(); item !== undefined; item = pending.pop()) {
       const name = tokens[item.base]!.text;
       if (item !== write) result.push(item);
-      if (name === 'require') continue;
+      if (readRequireSpecifier(tokens, item.base) !== undefined) continue;
       for (const key of flows.keysAt(name, item.base)) {
         const node = JSON.stringify([bindingNode(name, key), item.path]);
         if (visited.has(node) || (item === write && done.has(node))) continue;
         visited.add(node);
         if (item === write) done.add(node);
         for (const { base, members } of flows.aliasSources(name, key)) {
-          const path = [...members, ...item.path];
-          // react-native가 아닌 `require(…)`에서 바로 온 값에 쓴 것은 네이티브 모듈을 바꾸지 않으므로 상한에도 세지 않는다.
-          if (tokens[base]!.text === 'require' && moduleObjectPath(context, base, path) === undefined) continue;
           if (++steps > ALIAS_WALK_LIMIT) break;
+          const path = [...members, ...item.path];
           // `NativeModules.모듈.메서드`에 모듈 객체와 `default`를 더한 것보다 긴 경로는 메서드를 바꾸지 않는다.
           if (path.length <= 4) pending.push({ base, path });
         }
@@ -1678,7 +1697,7 @@ function propertyWrites(context: ScanContext): PropertyWrite[] {
   const { tokens } = context;
   const writes: PropertyWrite[] = [];
   tokens.forEach((token, base) => {
-    if (token.kind !== 'identifier' || ['.', '?.'].includes(tokens[base - 1]?.text ?? '')) return;
+    if (!isBindingIdentifier(token) || ['.', '?.'].includes(tokens[base - 1]?.text ?? '')) return;
     const { start, end, path } = readMemberPath(context, base);
     if (path.length > 0 && isWriteTarget(context, start, end)) writes.push({ base, path });
   });
@@ -1770,9 +1789,8 @@ function noteRegistryWrite(context: ScanContext, { base, path }: PropertyWrite):
 /** 경로의 첫 식별자가 react-native 모듈 객체면 그 객체 아래의 경로다. 아니면 undefined다. */
 function moduleObjectPath(context: ScanContext, base: number, path: readonly string[]): readonly string[] | undefined {
   const name = context.tokens[base]!.text;
-  if (name === 'require') {
-    return readRequireSpecifier(context.tokens, base) === 'react-native' && !requireRedeclared(context, base) ? path : undefined;
-  }
+  const specifier = readRequireSpecifier(context.tokens, base);
+  if (specifier !== undefined) return specifier === 'react-native' && !requireRedeclared(context, base) ? path : undefined;
   if (isReactNativeNamespace(context, name, base)) return path[0] === 'default' ? path.slice(1) : path;
   if (path[0] !== 'default' || context.interopDefaultModules.get(name) !== 'react-native' || isShadowed(context, name, base)) {
     return undefined;
@@ -2640,10 +2658,10 @@ function collectDeclaration(
     }
     // 초기값 안의 제네릭 호출·화살표 타입 인수(`useMemo<Record<string, unknown>>(…)`, `<T,>(x) => …`)는 한 덩어리로
     // 건너뛴다 — 그 안의 `,`를 선언자 구분으로 읽으면 대상 구간이 다시 열려 뒤 객체 리터럴이 패턴이 된다.
-    if (!target && token.text === '<') {
-      const close = skipTypeArguments(tokens, index, true);
-      if (close !== undefined && tokens[close + 1]?.text === '(') {
-        index = close + 1;
+    if (!target) {
+      const end = valueAnglesEnd(tokens, index);
+      if (end !== undefined) {
+        index = end + 1;
         continue;
       }
     }
@@ -2662,6 +2680,13 @@ function collectDeclaration(
     if (token.text === ')' || token.text === ']') {
       depth--;
       index++;
+      continue;
+    }
+    if (token.kind === 'keyword' && isBindingIdentifier(token) && target && depth === 0 && ['=', ':'].includes(tokens[index + 1]?.text ?? '')) {
+      // `const from = C`처럼 문맥 키워드인 이름이다. 그 이름의 호출은 읽지 않으므로 모듈 값은 싣지 않고, 별칭 쓰기만 거슬러 본다.
+      const equals = tokens[index + 1]!.text === ':' ? skipTypeAnnotation(tokens, index + 2) : index + 1;
+      declareName(context, token.text, scope, {}, undefined, tokens[equals]?.text === '=' ? [{ expression: equals + 1 }] : undefined);
+      index = equals;
       continue;
     }
     if (token.kind === 'identifier') {
@@ -3889,7 +3914,7 @@ const typeArgumentStops = new Set([
  * 비교 연산의 `<`(`M.x < 1 && M.y < 2`)를 타입 인수로 잘못 열면 짝 `>`를 찾아 파일 끝까지 훑어, `<`가 많은
  * 입력에서 이차 시간이 들었다. 타입 인수에 올 수 없는 토큰(안쪽 괄호 밖의 연산자·`;`, 짝 없는 닫는 괄호)이나
  * 상한에서 멈춘다. 타입 인수로 올 수 있는 구간의 판정은 바뀌지 않는다. `nestedShifts`면 앞에 피연산자가 없는 `<`를 타입 매개변수
- * 목록(`<T = any>(x: T) => T`)으로 보고 그 바로 안의 기본값 `=`를 지난다.
+ * 목록으로 보고 그 바로 안의 기본값 `=`를 지난다. 닫은 뒤에 함수 머리가 이어질 때만(`<T = any>(x: T) => T`) 그렇게 읽는다.
  */
 export function skipTypeArguments(
   tokens: readonly JsToken[],
@@ -3897,8 +3922,8 @@ export function skipTypeArguments(
   nestedShifts = false,
 ): number | undefined {
   let depth = 0;
-  // 연 `<`마다 타입 매개변수 목록인지다.
-  const parameters: boolean[] = [];
+  // 연 `<`마다 앞에 피연산자가 없어 타입 매개변수 목록일 수 있는지와, 그 바로 안에서 기본값 `=`를 지났는지다.
+  const lists: { readonly declares: boolean; defaults: boolean }[] = [];
   // 안쪽 괄호마다 닫는 텍스트와 그 괄호를 연 시점의 제네릭 깊이다.
   const brackets: { readonly close: string; readonly depth: number }[] = [];
   const limit = Math.min(tokens.length, start + TYPE_ARGUMENTS_TOKEN_LIMIT);
@@ -3907,17 +3932,19 @@ export function skipTypeArguments(
     if (nestedShifts && text === '<<') {
       // `Map<<T>(x: T) => T, B>`의 `<<`는 타입 인수와 그 첫 인수의 타입 매개변수 목록을 함께 연다.
       depth += 2;
-      parameters.push(false, true);
+      lists.push({ declares: false, defaults: false }, { declares: true, defaults: false });
     } else if (text === '<') {
       depth++;
-      parameters.push(nestedShifts && !completesType(tokens[index - 1]) && !['!', '++', '--'].includes(tokens[index - 1]?.text ?? ''));
+      lists.push({ declares: nestedShifts && !completesType(tokens, index - 1) && !['!', '++', '--'].includes(tokens[index - 1]?.text ?? ''), defaults: false });
     } else if (text === '>' || (nestedShifts && (text === '>>' || text === '>>>'))) {
       // `nestedShifts`면 한 토큰인 `>>`·`>>>`가 중첩 제네릭을 두세 단계 닫는다. 안쪽 괄호 안의 `>`는 그 괄호 안에서
       // 연 제네릭만 닫는다 — 밖에서 연 `<`를 닫으면(`a < f(b > (c))`, `w < 10 … { x > (y) }`) 타입 인수가 아니다.
       depth -= text.length;
       if (depth < (brackets.at(-1)?.depth ?? 0)) return undefined;
+      // 기본값은 함수 머리의 타입 매개변수에만 온다 — 아니면 비교와 다음 선언자(`from < low, L = to > (high - 1)`)다.
+      const closed = lists.splice(depth);
+      if (closed.some(({ defaults }, inner) => defaults && (inner > 0 || !opensFunctionHead(tokens, index + 1)))) return undefined;
       if (depth === 0) return index;
-      parameters.length = depth;
     } else if (depth === 0) {
       return undefined;
     } else if (bracketPairs.has(text)) {
@@ -3926,11 +3953,21 @@ export function skipTypeArguments(
       // 괄호는 그 안에서 연 제네릭을 모두 닫은 뒤에만 닫힌다.
       const open = brackets.pop();
       if (open?.close !== text || open.depth !== depth) return undefined;
-    } else if (brackets.length === 0 && typeArgumentStops.has(text) && !(text === '=' && parameters.at(-1) === true)) {
-      return undefined;
+    } else if (brackets.length === 0 && typeArgumentStops.has(text)) {
+      const list = lists.at(-1);
+      if (text !== '=' || list?.declares !== true) return undefined;
+      list.defaults = true;
     }
   }
   return undefined;
+}
+
+/** 위치 `open`이 함수 타입이나 화살표 함수의 매개변수 목록(`(…) =>`·`(…): T =>`)을 여는지 첫 항목과 뒤 토큰으로 본다. */
+function opensFunctionHead(tokens: readonly JsToken[], open: number): boolean {
+  const close = tokens[open]?.text === '(' ? findMatching(tokens, open, '(', ')') : undefined;
+  return close !== undefined && ['=>', ':'].includes(tokens[close + 1]?.text ?? '') &&
+    (['...', '{', '[', ')', 'this'].includes(tokens[open + 1]!.text) ||
+      (isBindingIdentifier(tokens[open + 1]) && [',', ':', '=', '?', ')'].includes(tokens[open + 2]?.text ?? '')));
 }
 
 /** 대입 연산자 원문이다. 선언 순서상 아래 범위 계수 절의 집합보다 먼저 쓰이므로 함수로 둔다. */
@@ -5072,7 +5109,7 @@ function returnTypeEnd(tokens: readonly JsToken[], start: number): number | unde
       index = inner;
       continue;
     }
-    const completed = index > start && completesType(tokens[index - 1]);
+    const completed = index > start && completesType(tokens, index - 1);
     if (typeOpeners.has(text)) {
       const close = typeAnglesEnd(tokens, start, index);
       if (close === undefined) return undefined;
@@ -5421,7 +5458,7 @@ function isConditionGroup(tokens: readonly JsToken[], open: number): boolean {
 /** 피연산자의 끝이 될 수 있는 토큰인지 본다 — 뒤의 `(`는 호출, `!`는 TS non-null이다. */
 function isOperandEnd(token: JsToken | undefined): boolean {
   if (token === undefined) return false;
-  return token.kind === 'identifier' || token.kind === 'number' || token.kind === 'string' ||
+  return token.kind === 'identifier' || ['from', 'get', 'set'].includes(token.text) || token.kind === 'number' || token.kind === 'string' ||
     token.kind === 'template' || token.text === ')' || token.text === ']';
 }
 

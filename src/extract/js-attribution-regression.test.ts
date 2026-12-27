@@ -229,12 +229,33 @@ test('같은 export의 별칭 하나로 바꾼 메서드는 다른 별칭의 호
       aliased[`타입 인수 뒤에 이어지는 식 ${value}`] = `const L = ${value}; L.run = mock;`;
     }
   }
+  for (const name of ['get', 'set', 'from', 'of', 'as', 'async', 'static', 'type', 'readonly', 'declare', 'module', 'namespace', 'require', 'global', 'abstract', 'override',
+    'satisfies', 'out', 'infer', 'is', 'asserts', 'keyof', 'unique', 'fn']) {
+    aliased[`매개변수 이름 ${name}`] = `const L = flag ? (${name}: () => number): number => ${name}() : C; L.run = mock;`;
+    aliased[`둘째 매개변수 이름 ${name}`] = `const L = flag ? ({ x }, ${name} = 1, ...rest): number => 1 : C; L.run = mock;`;
+    aliased[`비교하는 속성 이름 ${name}`] = `const ok = range.${name} < low, L = range.to > (high - 1) ? C : {}; L.run = mock;`;
+    aliased[`비교하는 선택 속성 이름 ${name}`] = `const ok = range?.${name} < low, L = range.to > (high) ? C : {}; L.run = mock;`;
+    aliased[`비교하는 변수 이름 ${name}`] = `const ok = ${name} < low, L = to > (high - 1) ? C : {}; L.run = mock;`;
+  }
+  for (const operator of ['===', '!==', '==', '!=', 'instanceof', 'in', '<=', '>=', '*', '%', '**', '&', '|', '^']) {
+    for (const value of [`flag ? () => make<A, B> ${operator} other : C`, `(flag ? () => make<A, B> ${operator} other : C)`, `flag ? make<A, B> ${operator} other : C`,
+      `flag ? () => (make<A, B> ${operator} other) : C`]) {
+      aliased[`타입 인수 뒤 이항 연산 ${value}`] = `const L = ${value}; L.run = mock;`;
+    }
+    aliased[`앞 선언자의 타입 인수 뒤 이항 연산 ${operator}`] = `const ok = make<A, B> ${operator} other, L = C; L.run = mock;`;
+  }
+  Object.assign(aliased, {
+    '호출이 아닌 require': 'const require = C; const L = require; L.run = mock;', '문맥 키워드인 별칭': 'const from = C; from.run = mock;',
+    '문맥 키워드를 거친 별칭': 'const get: any = C; const L = get; L.run = mock;', '비교 뒤 산술': 'const L = a < b && c > d === ok ? {} : C; L.run = mock;',
+    '제네릭 화살표 선언 뒤': 'const f = <T = any, U = B>(x: T): U => x, L = C; L.run = mock;', '호출 뒤 화살표 갈래': 'const L = a ? get(b) : c ? C : d => e; L.run = mock;',
+  });
   for (const [name, write] of Object.entries(aliased)) {
     cases[`로컬 별칭(${name})`] = { 'a.ts': declared, 'b.ts': `import { C } from './a'; ${write} C.run(); C.stop();` };
     cases[`배럴의 로컬 별칭(${name})`] = { 'a.ts': declared, 'index.ts': `export { C } from './a'; import { C } from './a'; ${write}`,
       'b.ts': `import { C } from './index'; C.run(); C.stop();` };
   }
   cases['네임스페이스 import로 변경'] = { 'a.ts': declared, 'b.ts': `import { C } from './a'; import * as NS from './a'; NS.C.run = mock; C.run(); C.stop();` };
+  cases['require로 이름 붙인 import'] = { 'a.ts': declared, 'b.ts': `import { C as require, C } from './a'; const L = require; L.run = mock; C.run(); C.stop();` };
   cases['네임스페이스에서 꺼낸 별칭'] = { 'a.ts': declared,
     'b.ts': `import { C } from './a'; import * as NS from './a'; const { C: L } = NS; L.run = mock; C.run(); C.stop();` };
   for (const [name, files] of Object.entries(cases)) {
@@ -249,6 +270,8 @@ test('같은 export의 별칭 하나로 바꾼 메서드는 다른 별칭의 호
     'const L = (C as number > 3); L.run = mock;', 'const L = (C as number < 3); L.run = mock;', 'const L = C as number < 3 ? {} : other; L.run = mock;',
     'const L = a ? () => (x) : b ? {} : d ? C => C : {}; L.run = mock;', 'const L = a ? () => (C) : b ? {} : other; L.run = mock;', 'const L = flag ? () => make<A, B>?.(C) : {}; L.run = mock;',
     'const L = flag ? () => C as Factory : {}; L.run = mock;', 'const L = (C < b, a > {}); L.run = mock;', 'const L = (C < b, a > !c); L.run = mock;', 'const L = a < b > C; L.run = mock;',
+    'const L = (C < b, a > -1); L.run = mock;', 'const L = (C < b, a > +c); L.run = mock;', 'const L = a < b && C > d === ok; L.run = mock;', 'const L = flag ? () => make<A, B> === C : {}; L.run = mock;',
+    'const ok = range.from < low, L = range.to > (high - 1) ? {} : other, D = C; L.run = mock;',
     'const L = flag ? (x): T => C : {}; L.run = mock;', 'const L = a < C, D = {}; L.run = mock;',
     'const L = flag ? () => make<A, B>(C) : {}; L.run = mock;', 'const L = flag ? () => C < b : {}; L.run = mock;', 'const { Missing: L = {} } = NativeModules; L.run = mock;',
     'const L = C ? {} : other; L.run = mock;', 'const L = (C && {}); L.run = mock;', 'const L = (C, {}); L.run = mock;', 'let K; const L = (K = C, {}); L.run = mock;', 'const L = () => C; L.run = mock;',
@@ -330,7 +353,9 @@ test('모듈의 증거가 아닌 require에서 꺼낸 브리지 API로 네이티
     ...['as', 'satisfies'].flatMap((keyword) => [`Core ${keyword} Record<string, any>`, `(Core ${keyword} Record<string, any>)`].flatMap((source) => [
       `const Core = require('expo'); const { requireNativeModule = fallback } = ${source}; requireNativeModule('A').run();`,
       `const Core = require('react-native'); const { TurboModuleRegistry } = ${source}; TurboModuleRegistry.get('A').run();`])),
-    ...['Core as Record<string, <T = any>(x: T) => T>', 'Core satisfies Record<string, <T = any>(x: T) => T>', 'a ? () => (x) : b ? Core : d ? y => y : {}',
+    `const Core = require('expo'); const ok = range.from < low, { requireNativeModule = fallback } = range.to > (high - 1) ? Core : {}; requireNativeModule('A').run();`,
+    ...['flag ? (get: () => number): number => get() : Core', 'flag ? () => make<A, B> === other : Core', 'flag ? () => make<A, B> instanceof Function : Core',
+      'Core as Record<string, <T = any>(x: T) => T>', 'Core satisfies Record<string, <T = any>(x: T) => T>', 'a ? () => (x) : b ? Core : d ? y => y : {}',
       'flag ? () => make<A, B>?.() : Core', 'flag ? () => make<A, B> as Factory : Core', 'flag ? () => make<A, B>!() : Core'].map((source) =>
       `const Core = require('expo'); const { requireNativeModule = fallback } = ${source}; requireNativeModule('A').run();`),
     ...['number', 'any', 'Version'].flatMap((type) => [`Platform.Version as ${type} < 31 ? Core : {}`, `(Platform.Version as ${type}) < 31 ? Core : {}`,
