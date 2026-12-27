@@ -1009,3 +1009,52 @@ test('클래스 타입 매개변수의 제약에 든 중괄호 뒤에서도 선�
   }
   assert.deepEqual(heldMethods('const x = class Pair<A extends {}, C> {}; C.run();'), ['s:C.run', 's:C.stop']);
 });
+
+test('객체 타입의 접근자는 멤버가 시작될 자리에서 이름 뒤에 괄호가 올 때만 접근자다', () => {
+  for (const value of ['{ a:\n get as any }', '{ a:\n set as any }', '{ a: b,\n c: d |\n get as any }', '{ a:\n get satisfies any }']) {
+    assert.deepEqual(heldMethods(`const get = 1, set = 1, n = 2; [C.run < ${value}['a'], n > (0)];`), ['s:C.stop'], value);
+  }
+  for (const type of ['{ get as(): number }', '{ a: void\n get as(): number\n set as(x) }', '{ a?\n get as(): number }', '{ a?\n b?\n set as(x) }', '{ a: as\n get as(): number }', '{ a(): B[]\n get\n as(): number }']) {
+    assert.deepEqual(heldMethods(`C.run<${type}>();`), ['s:C.run', 's:C.stop'], type);
+  }
+});
+
+test('case 식과 삼항에서 함수·화살표의 반환 타입 콜론을 세지 않는다', () => {
+  const iife = 'function(x: unknown) { return { run: 1 }; }(C).run++';
+  for (const branch of ['(): number => 1', 'function(): number {}', '(a: A): number => a ? 1 : 2', '(a): A => (b): B => 1', 'async <T>(a: T): Map<A, B> => {}', '(b)']) {
+    assert.deepEqual(heldMethods(`switch (1) { case false ? ${branch} : ${iife}: break; } C.run();`), ['s:C.run', 's:C.stop'], branch);
+    for (const clause of [`false ? 1 : ${branch}`, branch]) {
+      assert.deepEqual(heldMethods(`switch (1) { case ${clause}: function f(x) {} (C || {}).run++; break; } C.run();`), ['s:C.stop'], clause);
+    }
+  }
+  for (const value of ['a ? b ? c : (): T => (C.run()) : keyof as { a: any }', 'a ? <T,>(): T => f(C.run()) : keyof as { a: any }', 'a ? (b: T): A<B, C<D, E>> => f(C.run()) : keyof as { a: any }', 'a ? async <T, U>(b: T) => f(C.run()) : keyof as { a: any }', 'a < b ? c > (C.run()) : keyof as { a: any }', 'a ? (): T => 1 : b ? (C.run()) : keyof as { a: any }', 'a ? function(): T {} : b ? (C.run()) : keyof as { a: any }']) {
+    assert.deepEqual(heldMethods(`const v = ${value};`), ['s:C.run', 's:C.stop'], value);
+  }
+});
+
+test('문장 블록과 선언의 본문 뒤의 !는 줄이 바뀌어도 논리 부정이다', () => {
+  for (const block of ['if (true) {}', '{}', 'if (a) {} else {}', 'for (;;) {}', 'try {} catch (e) {}', 'try {} finally {}', 'switch (a) {}', 'function g() {}', 'class G {}', 'do {} while (a)', 'if (a)', ';']) {
+    for (const value of ['!\nfunction(x) { return { run: 1 }; }', '!!\nasync function f(x) {}', '!\nclass {}', '!function(x) {}']) {
+      assert.deepEqual(heldMethods(`${block} ${value}(C).run++; C.run();`), ['s:C.run', 's:C.stop'], `${block} ${value}`);
+    }
+    assert.deepEqual(heldMethods(`${block} !(C || {}).run++; C.run();`), ['s:C.stop'], block);
+  }
+  for (const value of ['x', 'x!', 'x = {}', 'x = function() {}', 'x = class {}', 'x = []', 'f()']) {
+    assert.deepEqual(heldMethods(`${value}!\nfunction f() {} (C || {}).run = mock; C.run();`), ['s:C.stop'], value);
+    assert.deepEqual(heldMethods(`${value}!(C).run++; C.run();`), ['s:C.run', 's:C.stop'], value);
+  }
+});
+
+test('클래스 멤버의 선택 표시는 뒤 메서드의 매개변수 가림을 지우지 않는다', () => {
+  for (const name of ['m', 'm?', "['m']", "['m']?", "['m']?<T>", '*m', '*m?', '#m?', "'m'?", 'static async *m?', '@D() private m?']) {
+    for (const field of ['', 'label? = true;', 'label? = () => {}\n', 'label?: A\n', 'label? = b ? c : d;']) {
+      assert.deepEqual(heldMethods(`class K { ${field} ${name}(C: any): void { C.run(); } }`), ['s:C.stop'], `${field}${name}`);
+    }
+  }
+  for (const field of ['label? = true', 'label? = /x/', 'label? = a++', 'label? = b as { a: any }', 'label?', 'label?\n other?', 'label?: B extends C ? D : E']) {
+    for (const name of ['m', 'm?', '#m?', ...(/\+$|as/.test(field) ? ["['m']?"] : [])]) assert.deepEqual(heldMethods(`class K { ${field}\n ${name}(C: any): void { C.run(); } }`), ['s:C.stop'], field);
+  }
+  for (const value of ['b ? (C.run()) : keyof as { a: any }', 'b ?\n (C.run()) : keyof as { a: any }', 'b\n ? (C.run())\n : keyof as { a: any }']) {
+    assert.deepEqual(heldMethods(`class K { label? = ${value}\n m(): void {} }`), ['s:C.run', 's:C.stop'], value);
+  }
+});
