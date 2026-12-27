@@ -186,14 +186,8 @@ export function tokenizeJsSource(source: string): JsToken[] {
       continue;
     }
     if (char >= '0' && char <= '9') {
-      while (index < source.length &&
-        /[A-Za-z0-9_.xXbBoO]/.test(source[index]!)) index++;
-      // `1e-3`의 부호는 지수의 것이다. `0x1e-3`은 뺄셈이다.
-      if ((source[index - 1] === 'e' || source[index - 1] === 'E') && (source[index] === '+' || source[index] === '-') && isDigit(source[index + 1]) &&
-        decimalBeforeExponent.test(source.slice(start, index - 1))) {
-        index++;
-        while (index < source.length && /[A-Za-z0-9_]/.test(source[index]!)) index++;
-      }
+      numericLiteral.lastIndex = index;
+      index += numericLiteral.exec(source)![0].length;
       push('number', start, startLine, startColumn);
       continue;
     }
@@ -224,8 +218,11 @@ export function tokenizeJsSource(source: string): JsToken[] {
   return tokens;
 }
 
-/** 지수 앞에 올 수 있는, 숫자로 시작하는 십진 리터럴이다. */
-const decimalBeforeExponent = /^[0-9][0-9_]*(?:\.[0-9_]*)?$/;
+/**
+ * 숫자로 시작하는 리터럴이다. `1e-3`의 부호는 지수의 것이고 `0x1e-3`은 뺄셈이다. 소수부나 지수, `n` 뒤의 점은 멤버 접근이다
+ * (`3..valueOf()`, `1e3.x`, `1n.x`). 바로 붙은 글자는 잘못된 수의 일부로 함께 읽는다.
+ */
+const numericLiteral = /(?:0[xXbBoO][A-Za-z0-9_]*|[0-9][0-9_]*(?:n|(?:\.[0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?))[A-Za-z0-9_]*/y;
 
 /** 점으로 시작하는 소수 리터럴이다(지수와 숫자 구분자 `_` 포함). */
 const leadingDotDecimal = /\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?/y;
@@ -321,7 +318,7 @@ class LoopSeparatorScan {
     const typed = group.type !== -1;
     if (kind === 'punct') {
       if (text === '<' || text === '<<') {
-        if (comparesAfter(tokens, at - 1, group.type)) group.settled = true;
+        if (comparesAfter(tokens, at - 1, group.type, group.angles > 0)) group.settled = true;
         group.angles += text.length;
       } else if (/^>+$/.test(text)) {
         // 짝이 없는 `>`는 비교다. 반복 대상에는 올 수 없다.
@@ -348,10 +345,14 @@ class LoopSeparatorScan {
   }
 }
 
-/** 위치 `at`의 값이나 타입(그 타입을 연 위치 `opener`, 값이면 -1) 뒤의 `<`가 타입 인수가 아니라 비교인지 본다. */
-function comparesAfter(tokens: readonly JsToken[], at: number, opener: number): boolean {
+/**
+ * 위치 `at`의 값이나 타입(그 타입을 연 위치 `opener`, 값이면 -1) 뒤의 `<`가 타입 인수가 아니라 비교인지 본다. 괄호·인덱스·호출로
+ * 끝난 값은 타입 인수를 받을 수 있고(`(box)<string>()`), 끝난 타입과 타입 인수 안(`inside`)의 괄호는 받지 못한다.
+ */
+function comparesAfter(tokens: readonly JsToken[], at: number, opener: number, inside: boolean): boolean {
   const { kind, text } = tokens[at]!;
-  if (kind === 'punct') return typeEnds.has(text);
+  if (kind === 'punct') return typeEnds.has(text) && (opener !== -1 || inside || text.startsWith('>'));
+  if (kind === 'template') return opener !== -1 || inside;
   if (kind !== 'identifier' && kind !== 'keyword') return true;
   // 타입 인수를 받지 않는 타입 뒤다(`n as number < 3`). 한정 이름과 `typeof` 뒤의 이름은 값이라 받을 수 있다.
   return opener !== -1 && at !== opener && plainTypeNames.has(text) && !['.', 'typeof'].includes(tokens[at - 1]!.text);

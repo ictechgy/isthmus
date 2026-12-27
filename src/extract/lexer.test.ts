@@ -138,6 +138,9 @@ test('부호 있는 지수는 십진수 뒤에 숫자가 이어질 때만 수의
   for (const literal of ['1e-3', '1e+3', '1E-3', '1.25e-3', '1_000e-3', '1.e-3', '.5e-3', '1e-1_0']) assert.deepEqual(texts(`${literal};`), [literal, ';']);
   assert.deepEqual(texts('0x1e-3'), ['0x1e', '-', '3']);
   assert.deepEqual(texts('1e-x'), ['1e', '-', 'x']);
+  // 소수부·지수·`n` 뒤의 점은 멤버 접근이다.
+  assert.deepEqual(texts('3..x 1e3.x 1n.x 1.5.x'), ['3.', '.', 'x', '1e3', '.', 'x', '1n', '.', 'x', '1.5', '.', 'x']);
+  assert.deepEqual(texts('0b10_1 0xFFn 08.5 1_0.2_5'), ['0b10_1', '0xFFn', '08.5', '1_0.2_5']);
   assert.deepEqual(texts('1e-3-4'), ['1e-3', '-', '4']);
 });
 

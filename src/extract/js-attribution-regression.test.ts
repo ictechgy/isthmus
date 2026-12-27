@@ -863,6 +863,7 @@ test('이름인 타입 키워드·증감이 붙은 괄호·긴 경로의 반복�
     ...['is', 'as', 'of', 'infer', 'keyof', 'readonly'].map((name) => (size: number) => `type ${name} = any; const x = 1; (x${` as any extends any ? any : ${name}`.repeat(size)});`),
     (size: number) => `${'('.repeat(size)}C${' || a).x++'.repeat(size)};`,
     (size: number) => `${'('.repeat(size)}C${' || a).x = 1'.repeat(size)};`,
+    ...['||=', '??=', '&&='].map((operator) => (size: number) => `${'('.repeat(size)}C${` || a).x ${operator} a`.repeat(size)};`),
     (size: number) => `(${'a||'.repeat(size)}a)${'.x'.repeat(size)}=1;`,
     (size: number) => '{ const { p: { x = (() => { const L = C; L.run() })() } = (C = fake) } = {}; } '.repeat(size),
   ];
@@ -902,4 +903,56 @@ test('모듈의 메서드보다 긴 경로의 쓰기는 후보마다 경로를 �
   const [small, large] = [128, 256].map((size) => iteratedElements(`const C = NativeModules.C; (${'a||'.repeat(size)}a)${'.x'.repeat(size)}=1;`)) as [number, number];
   assert.ok(large < small * 2.5, `${small} -> ${large}`);
   assert.deepEqual(heldMethods('(C || a).x.y.z.w.run = 1; C.run();'), ['s:C.run', 's:C.stop']);
+});
+
+test('for 머리에서 괄호·인덱스·호출로 끝난 값도 타입 인수를 받는다', () => {
+  for (const target of ['(box)<string>().x', 'arr[0]<string>().x', 'create()<string>().x', 'create()<string, A<B>>()!.x', 'tag`a`<string>().x']) {
+    assert.deepEqual(heldMethods(`for (${target} of /C.run()/.source) {}`), ['s:C.stop'], target);
+  }
+  for (const head of ['(a) < b, c > of / C.run() / 2; false;', 'arr[0] < b ? c : d > of / C.run() / 2; false;', 'x as (A) < b, c > of / C.run() / 2; false;']) {
+    assert.deepEqual(heldMethods(`const of = 2; for (${head}) {}`), ['s:C.run', 's:C.stop'], head);
+  }
+});
+
+test('리터럴과 this의 멤버 접근·호출은 타입 인수가 아니다', () => {
+  for (const value of ['1e-3.valueOf()', '.5.toFixed()', '3..valueOf()', "'a'.length", '`a`.length', 'true.x', 'this.x', '1(x)', '1n.x', '1e3.x', 'f().x', 'f<3>(1).x', '(a as A)']) {
+    assert.deepEqual(heldMethods(`const n = 3; [C.run < ${value}, n > (0)];`), ['s:C.stop'], value);
+  }
+  for (const type of ["{ 'a'(x: A): B; 1(x: A): B }", 'typeof this.x', "3['x']", 'ns.this.x']) {
+    assert.deepEqual(heldMethods(`C.run<${type}, 3>(0);`), ['s:C.run', 's:C.stop'], type);
+  }
+});
+
+test('절·라벨 뒤의 선언과 객체 키 function은 뒤의 괄호를 호출 인자로 만들지 않는다', () => {
+  for (const source of ['switch (1) { default: class A {} (C || {}).run = mock; }', 'switch (1) { default: function f() {} (C || {}).run = mock; }', 'switch (1) { case 1: default: class A {} (C || {}).run = mock; }',
+    'const obj = { a: 1, function: 2 }; function f() {} (C || {}).run = mock;', 'interface I { a: A, function?: B } function f() {} (C || {}).run = mock;', 'foo: function f() {} (C || {}).run = mock;']) {
+    assert.deepEqual(heldMethods(`${source} C.run();`), ['s:C.stop'], source);
+  }
+  for (const source of ['const o = { default: class A {}(C).run = mock };', 'const o = { a, default: class A {}(C).run = mock };', 'const o = { case: class A {}(C).run = mock };']) {
+    assert.deepEqual(heldMethods(`${source} C.run();`), ['s:C.run', 's:C.stop'], source);
+  }
+});
+
+test('클래스 머리의 쉼표는 패턴 항목·선언자·매개변수를 나누지 않는다', () => {
+  for (const head of ['class Pair<A, B>', 'class <A, B>', 'class Pair<A, B> extends Base<A, B> implements I<A, B>, J', 'class Pair implements I, J']) {
+    for (const declared of [(value: string) => `const { x = ${value} } = {};`, (value: string) => `const [x = ${value}, y] = [];`, (value: string) => `const x = ${value}, y = 1;`]) {
+      assert.deepEqual(heldMethods(declared(`${head} { static { const L = C; L.run(); } }`)), ['s:C.run', 's:C.stop'], declared(head));
+      assert.deepEqual(heldMethods(declared(`${head} { static { const C = fake; C.run(); } }`)), ['s:C.stop'], declared(head));
+    }
+  }
+  for (const value of ['class Pair<A, C> {}', 'box<A, C>()', '() => class Pair<A, C> {}']) {
+    assert.deepEqual(heldMethods(`function f(x = ${value}) { C.run(); } const y = ${value}; C.run();`), ['s:C.run', 's:C.stop'], value);
+  }
+});
+
+test('타입 연산자 뒤의 as·satisfies는 단언이 아니라 그 피연산자다', () => {
+  for (const type of ['keyof as', 'keyof satisfies', 'typeof as', 'typeof satisfies', 'readonly as[]', 'unique satisfies', 'asserts as', "keyof as | 'x'"]) {
+    assert.deepEqual(heldMethods(`function f(C: any): ${type} { C.run(); return 'ok'; } f({ run: mock });`), ['s:C.stop'], type);
+    assert.deepEqual(heldMethods(`const f = (C: any): ${type} => { C.run(); }; f({ run: mock });`), ['s:C.stop'], type);
+  }
+  for (const head of ['function f<A, B>(): keyof as {', '(q: A<B, C>): keyof satisfies => {']) {
+    assert.deepEqual(heldMethods(`const x = ${head} const L = C; L.run(); }, y = 1;`), ['s:C.run', 's:C.stop'], head);
+    assert.deepEqual(heldMethods(`const x = ${head} const C = fake; C.run(); }, y = 1;`), ['s:C.stop'], head);
+  }
+  assert.deepEqual(heldMethods('const L = C as keyof as as any; L.run = mock; C.run();'), ['s:C.stop']);
 });
