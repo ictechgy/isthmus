@@ -434,6 +434,65 @@ test('인라인 타입 import는 별칭까지 건너뛰고 앞뒤 값 import를 
   assert.deepEqual(staticFacts({ 'a.ts': 'export const type = NativeModules.A;', 'b.ts': `import { type as Bar } from './a'; Bar.run();` }), attributed);
 });
 
+test('계산 속성과 조회 인자의 식 안에 있는 호출과 대입을 읽는다', () => {
+  const held = (source: string) => retained(`const C = NativeModules.C; ${source} C.stop();`, 'C', ['run', 'stop']);
+  for (const key of ['cache.default[C.run()]', 'cache.default?.[C.run()]', 'cache.foo[C.run()]', 'cache.foo?.[C.run()]()', 'cache[C.run()]', 'this.m[C.run()]',
+    'cache[C.run()][other]', 'cache[other][C.run()]', 'C[C.run()]', 'C[C.run()]()', 'C?.[C.run()]()', 'NativeModules[C.run()].go()', 'NativeModules[C.run()][other]()',
+    'NativeModules.D?.[C.run()]()', 'NativeModules.D?.[C.run()]', 'requireNativeModule(C.run()).go()', 'TurboModuleRegistry.get(C.run())?.go()', 'requireNativeComponent(C.run())']) {
+    assert.deepEqual(held(`const v = ${key};`), ['s:C.run', 's:C.stop'], key);
+  }
+  for (const key of ['cache.default[C.run = mock]', 'cache.default?.[C.run = mock]', 'C[C.run = mock]', 'NativeModules[C.run = mock]']) {
+    assert.deepEqual(held(`const v = ${key}; C.run();`), ['s:C.stop'], key);
+  }
+  // 키 안의 호출을 읽어도 바깥 동적 호출은 한 번만 센다.
+  const { facts, limitations } = extract('const C = NativeModules.C; C[C.run()]();');
+  assert.deepEqual(facts.map(({ kind, method, dynamic }) => [kind, method, dynamic]), [
+    ['module-import', undefined, false], ['method-invoke', 'C.run()', true], ['method-invoke', 'run', false]]);
+  assert.ok(limitations.some((limitation) => limitation.startsWith('dynamic-method-names: 1 ')));
+});
+
+test('문맥 키워드인 이름은 선언·대입·타입 어디서나 다른 이름과 같다', () => {
+  const held = (source: string) => retained(`const C = NativeModules.C; ${source} C.stop();`, 'C', ['run', 'stop']);
+  const patched = ['let X; X = C; X.run = mock;', 'let X: any; X = C; X.run = mock;', 'let X: any\nX = C; X.run = mock;', 'let X\nX = C; X.run = mock;', 'let X!: any; X = C; X.run = mock;',
+    'const X = C; X.run = mock;', 'let a, X, b; X = C; X.run = mock;', 'var X; let a\nX = C; X.run = mock;', 'var X; let a: any\nX = C; X.run = mock;', 'let X; (X) = C; X.run = mock;',
+    'const r = X / 2, L = C, q = 1 / 2; L.run = mock;',
+    'type X<T, U> = T; const L = C as X<any, number>; L.run = mock;', 'type X<T, U> = T; const L = C satisfies X<any, number>; L.run = mock;', 'const L = C as X; L.run = mock;',
+    'const L = C as Box<X<A, B>, D>; L.run = mock;', 'const L = C as A | X<B, D>; L.run = mock;', 'const L = flag ? (): X<A, B> => 1 : C; L.run = mock;', 'const L: X<A, B> = C; L.run = mock;'];
+  const untouched = ['const X = C; function f() { let X; X = { run() {} }; X.run = mock; } f();', 'const X = C; function f() { let X\nX = {}; X.run = mock; } f();',
+    'const X = C; function f() { let a, X: any; X = {}; X.run = mock; } f();', 'const X = C; for (const X of mocks) { X.run = mock; }', 'const X = C; for (let X in mocks) { X.run = mock; }',
+    'const X = C; function f(X) { X.run = mock; }', 'let X = C; X = {}; X.run = mock;'];
+  const names = ['value', 'get', 'set', 'from', 'of', 'async', 'as', 'type', 'module', 'namespace', 'global', 'require', 'satisfies', 'is', 'declare', 'abstract'];
+  for (const name of names) {
+    for (const [sources, expected] of [[patched, ['s:C.stop']], [untouched, ['s:C.run', 's:C.stop']]] as const) {
+      for (const source of sources) {
+        // 이름이 재대입된 별칭은 어느 값에 썼는지 정하지 못해 보수적으로 귀속하지 않는다.
+        const reassigned = source.startsWith('let X = C; X = {}');
+        const named = source.replace(/\bX\b/g, name);
+        assert.deepEqual(held(`${named} C.run();`), reassigned ? held(`${source} C.run();`) : expected, named);
+      }
+    }
+  }
+});
+
+test('점으로 시작하는 소수 앞의 `>`는 비교다', () => {
+  for (const high of ['.5', '0.5', '.25e3', '.1_0E-2']) {
+    const source = `let M = NativeModules.C; const flags = [lo < (M = fake), hi > ${high}]; M.run();`;
+    assert.deepEqual(retained(source, 'C', ['run']), [], source);
+  }
+  // 멤버 접근이 이어지면 타입 인수다.
+  assert.deepEqual(retained('const C = NativeModules.C; const L = flag ? make<A, B>.x : C; L.run = mock; C.run();', 'C', ['run']), []);
+});
+
+test('가려진 require의 호출은 별칭 추적 상한을 쓰지 않는다', () => {
+  const chain = Array.from({ length: 257 }, (_, index) => `require('./m${index}')`).join(' || ');
+  const native = Array.from({ length: 257 }, () => `require('react-native').NativeModules.C`).join(' || ');
+  for (const value of [chain, native, `${chain} || ${native}`]) {
+    for (const scope of [`function f(require) { const F = ${value}; F.run = mock; }`, `function f() { const F = ${value}; F.run = mock; function require() {} }`]) {
+      assert.deepEqual(retained(`const C = NativeModules.C; ${scope} C.run();`, 'C', ['run']), ['s:C.run'], scope.slice(0, 60));
+    }
+  }
+});
+
 test('계산 속성의 쉼표 연산자는 첫 식을 이름으로 확정하지 않는다', () => {
   const source = `NativeModules['A', 'B'].run(); const C = NativeModules.A; C['x', 'y']();`;
   assert.deepEqual(staticFacts(source), ['module-import A']);

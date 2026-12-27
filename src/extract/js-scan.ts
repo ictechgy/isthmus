@@ -1105,14 +1105,15 @@ function valueTypeArgumentsEnd(tokens: readonly JsToken[], open: number): number
   const next = tokens[close + 1];
   const after = tokens[close + 2]?.text ?? ';';
   const ends = (text: string) => valueSeparators.has(text) || valueTerminators.has(text);
-  return next === undefined || next.text === '(' || binaryOnlyOperators.has(next.text) || next.kind === 'template' || ends(next.text) ||
+  return next === undefined || next.text === '(' || binaryOnlyOperators.has(next.text) ||
+    (next.text === '.' && tokens[close + 2]?.kind === 'identifier') || next.kind === 'template' || ends(next.text) ||
     (assertionKeywords.has(next.text) && !ends(after)) ||
     (next.text === '!' && (['(', '?.', '.', '['].includes(after) || assertionKeywords.has(after) || ends(after))) ? close : undefined;
 }
 
-/** 식을 시작할 수 없는 이항 연산자와 멤버 접근이다. 단항이나 리터럴로도 읽히는 `+`·`-`·`!`·`/`·`<`는 뺀다. */
+/** 식을 시작할 수 없는 이항 연산자와 선택 접근이다. 단항이나 리터럴로도 읽히는 `+`·`-`·`!`·`/`·`<`는 뺀다. */
 const binaryOnlyOperators = new Set([
-  '?.', '.', '===', '!==', '==', '!=', 'instanceof', 'in', '<=', '>=', '*', '%', '**', '&', '|', '^',
+  '?.', '===', '!==', '==', '!=', 'instanceof', 'in', '<=', '>=', '*', '%', '**', '&', '|', '^',
 ]);
 
 /** 값 식의 `<`(위치 `open`)가 여는 타입 인수와 바로 뒤에 붙은 단언(`make<A, B> as Factory`)의 마지막 위치다. 비교 연산이면 undefined다. */
@@ -1165,8 +1166,11 @@ const typePrefixWords = new Set(['as', 'satisfies', 'extends', 'is', 'asserts', 
 /** 위치 `at`이 타입이나 피연산자의 끝이 될 수 있는지 본다. 아니면 다음 토큰은 새 타입의 시작이다(`<T>(x: T) => T`, Flow의 `?T`). */
 function completesType(tokens: readonly JsToken[], at: number): boolean {
   const token = tokens[at];
-  if (typePrefixWords.has(token?.text ?? '') && !['.', '?.'].includes(tokens[at - 1]?.text ?? '')) return false;
-  return isOperandEnd(token) || plainTypeNames.has(token?.text ?? '') || ['>', '>>', '>>>', '}'].includes(token?.text ?? '');
+  if (typePrefixWords.has(token?.text ?? '') && !['.', '?.'].includes(tokens[at - 1]?.text ?? '')) {
+    // `C as is === x`처럼 뒤에 이항 연산자가 오면 그 낱말이 타입의 이름이다.
+    return binaryOnlyOperators.has(tokens[at + 1]?.text ?? '');
+  }
+  return isOperandEnd(token) || isBindingIdentifier(token) || plainTypeNames.has(token?.text ?? '') || ['>', '>>', '>>>', '}'].includes(token?.text ?? '');
 }
 
 /**
@@ -1176,8 +1180,8 @@ function completesType(tokens: readonly JsToken[], at: number): boolean {
 function typeAnglesEnd(tokens: readonly JsToken[], from: number, open: number): number | undefined {
   const previous = tokens[open - 1];
   const starts = open === from || !completesType(tokens, open - 1);
-  const named = previous?.kind === 'identifier' && previous.line === tokens[open]!.line &&
-    (!plainTypeNames.has(previous.text) || tokens[open - 2]?.text === '.');
+  const named = isBindingIdentifier(previous) && previous!.line === tokens[open]!.line &&
+    (!plainTypeNames.has(previous!.text) || tokens[open - 2]?.text === '.');
   if (!starts && !named) return undefined;
   const close = balancedTypeArguments(tokens, open);
   if (close === undefined || !starts || tokens[close + 1]?.text !== '(') return close;
@@ -1266,7 +1270,7 @@ function arrowBodyEnd(tokens: readonly JsToken[], from: number, ternary: boolean
 /** 위치 `at`이 앞 값에 붙은 `as`·`satisfies` 단언인지 본다. */
 function isAssertionKeyword(tokens: readonly JsToken[], at: number): boolean {
   const before = tokens[at - 1];
-  return assertionKeywords.has(tokens[at]?.text ?? '') && (isOperandEnd(before) || ['}', '!'].includes(before?.text ?? ''));
+  return assertionKeywords.has(tokens[at]?.text ?? '') && (isOperandEnd(before) || (isBindingIdentifier(before) && before!.text !== 'as') || ['}', '!'].includes(before?.text ?? ''));
 }
 
 /**
@@ -1276,7 +1280,8 @@ function isAssertionKeyword(tokens: readonly JsToken[], at: number): boolean {
 function returnTypedArrow(tokens: readonly JsToken[], colon: number, ternary: boolean): number | undefined {
   if (tokens[colon]?.text !== ':' || tokens[colon - 1]?.text !== ')') return undefined;
   const open = openingOf(tokens, colon - 1);
-  if (open === undefined || isOperandEnd(tokens[open - 1]) || !isParameterList(tokens, open, colon - 1)) return undefined;
+  const head = tokens[open === undefined ? -1 : open - 1];
+  if (open === undefined || isOperandEnd(head) || (isBindingIdentifier(head) && head!.text !== 'async') || !isParameterList(tokens, open, colon - 1)) return undefined;
   const arrow = returnTypeEnd(tokens, colon + 1);
   if (arrow === undefined || tokens[arrow]?.text !== '=>') return undefined;
   return !ternary || tokens[arrowBodyEnd(tokens, arrow + 1, true)]?.text === ':' ? arrow : undefined;
@@ -1521,8 +1526,9 @@ class ValueFlows {
         const { tokens } = this.#context;
         const source = tokens[base]!.text;
         const specifier = readRequireSpecifier(tokens, base);
-        // react-native가 아닌 모듈을 바로 읽은 값에 쓴 것은 네이티브 모듈을 바꾸지 않는다. 호출이 아닌 이름 `require`는 바인딩이다.
-        if (specifier !== undefined && specifier !== 'react-native' && !requireRedeclared(this.#context, base)) continue;
+        // react-native가 아닌 모듈이나 가려진 `require(…)`를 바로 읽은 값에 쓴 것은 네이티브 모듈을 바꾸지 않는다. 호출이 아닌
+        // 이름 `require`는 바인딩이다.
+        if (specifier !== undefined && (specifier !== 'react-native' || requireRedeclared(this.#context, base))) continue;
         // 모듈이 다른 `require(…)`는 이름이 같아도 다른 원천이다.
         const identity = JSON.stringify([source, specifier ?? null, this.keysAt(source, base), path]);
         if (!sources.has(identity)) sources.set(identity, { base, members: path });
@@ -2181,7 +2187,7 @@ function noteReassignment(context: ScanContext, index: number): void {
     noteInterpolationReassignments(context, index);
     return;
   }
-  if (token.kind === 'identifier' && !['.', '?.'].includes(tokens[index - 1]?.text ?? '') &&
+  if (isBindingIdentifier(token) && !['.', '?.'].includes(tokens[index - 1]?.text ?? '') &&
     reassignsName(tokens, index)) {
     invalidateBinding(context, token.text, index);
   }
@@ -2226,7 +2232,7 @@ function noteInterpolationReassignments(context: ScanContext, index: number): vo
     const names = new Set<string>();
     segment.forEach((token, at) => {
       const after = segment[at + 1];
-      if (token.kind === 'identifier' && !['.', '?.'].includes(segment[at - 1]?.text ?? '') &&
+      if (isBindingIdentifier(token) && !['.', '?.'].includes(segment[at - 1]?.text ?? '') &&
         !(after !== undefined && (['.', '?.', '[', '('].includes(after.text) || after.kind === 'template'))) {
         names.add(token.text);
       }
@@ -2627,6 +2633,8 @@ function collectDeclaration(
 ): number {
   const { tokens } = context;
   const scope = declarationScope(tokens, start);
+  // `of`는 for 머리에서만 대상과 값을 나눈다. 그 밖의 자리에서는 이름이다(`let of⏎of = C`).
+  const forHead = tokens[start - 1]?.text === '(' && isForHeader(tokens, start - 1);
   let index = resume === undefined ? start + 1 : resume.close + 1;
   // 선언자의 `,`는 깊이 0에만 온다 — `f(x, y = z)` 인자 안의 `,`는 무관하다.
   let depth = resume?.depth ?? 0;
@@ -2645,8 +2653,23 @@ function collectDeclaration(
     }
     // 초기값 구간의 재대입(`const r = (M = x)`, 멈췄던 본문 뒤 `} = defaults`)은 바깥 순회가 보지 못한다.
     if (!target) noteReassignment(context, index);
+    if (target && depth === 0 && token.kind === 'keyword' && isBindingIdentifier(token) &&
+      (index === start + 1 || tokens[index - 1]!.text === ',') && declaratorStarts(tokens, index)) {
+      // `const from = C`·`let get;`·`const of = C`처럼 문맥 키워드인 이름이다. 그 이름의 호출은 읽지 않으므로 모듈 값은 싣지 않고,
+      // 바깥의 같은 이름을 가리고 별칭 쓰기를 거슬러 보는 데만 쓴다.
+      let next = tokens[index + 1]?.text === '!' ? index + 2 : index + 1;
+      const annotated = tokens[next]?.text === ':';
+      if (annotated) next = skipTypeAnnotation(tokens, next + 1);
+      const ended = annotated ? endsTypeByLineBreak(tokens, next)
+        : tokens[next] === undefined || (tokens[next]!.line !== token.line &&
+          (!declaratorFollowers.has(tokens[next]!.text) || (tokens[next]!.text === 'of' && !forHead)));
+      declareName(context, token.text, scope, {}, undefined, !ended && tokens[next]?.text === '=' ? [{ expression: next + 1 }] : undefined);
+      if (ended) return next - 1;
+      index = next;
+      continue;
+    }
     if (depth === 0 && (token.text === '=' ||
-      (token.kind === 'keyword' && (token.text === 'of' || token.text === 'in')))) {
+      (token.kind === 'keyword' && ((token.text === 'of' && forHead) || token.text === 'in')))) {
       target = false;
       index++;
       continue;
@@ -2680,13 +2703,6 @@ function collectDeclaration(
     if (token.text === ')' || token.text === ']') {
       depth--;
       index++;
-      continue;
-    }
-    if (token.kind === 'keyword' && isBindingIdentifier(token) && target && depth === 0 && ['=', ':'].includes(tokens[index + 1]?.text ?? '')) {
-      // `const from = C`처럼 문맥 키워드인 이름이다. 그 이름의 호출은 읽지 않으므로 모듈 값은 싣지 않고, 별칭 쓰기만 거슬러 본다.
-      const equals = tokens[index + 1]!.text === ':' ? skipTypeAnnotation(tokens, index + 2) : index + 1;
-      declareName(context, token.text, scope, {}, undefined, tokens[equals]?.text === '=' ? [{ expression: equals + 1 }] : undefined);
-      index = equals;
       continue;
     }
     if (token.kind === 'identifier') {
@@ -3174,7 +3190,8 @@ function endsByLineBreak(tokens: readonly JsToken[], start: number, index: numbe
   const operandEnd = isOperandEnd(previous) || ['}', '++', '--'].includes(previous.text) ||
     (previous.text === '!' && isOperandEnd(tokens[index - 2])) ||
     (previous.text === 'const' && tokens[index - 2]?.text === 'as');
-  return operandEnd && tokens[index]!.text !== ',' && !expressionContinuations.has(tokens[index]!.text);
+  return operandEnd && tokens[index]!.text !== ',' &&
+    (!expressionContinuations.has(tokens[index]!.text) || startsWithAssertionName(tokens, index));
 }
 
 /** Babel·TS의 CommonJS import 변환 도우미와 그 결과의 모양(기본 export를 감싼 객체, 네임스페이스)이다. */
@@ -3277,6 +3294,12 @@ const typeClosers: ReadonlyMap<string, number> = new Map([
 /** 줄이 바뀌어도 앞 타입을 잇는 토큰이다(유니온·교차·멤버·인수·함수 타입·조건 타입·선언 목록). */
 const typeContinuations = new Set([...expressionContinuations, ',', ';', 'extends']);
 
+/** 줄 첫머리의 `as`·`satisfies`가 단언이 아니라 문장을 시작하는 이름인지 본다(`as = C`, `as.run = mock`). */
+function startsWithAssertionName(tokens: readonly JsToken[], index: number): boolean {
+  const next = tokens[index + 1]?.text ?? '';
+  return assertionKeywords.has(tokens[index]!.text) && (assignmentOperators.has(next) || next === '.' || next === '?.');
+}
+
 /**
  * 타입 주석이 `index` 앞 줄바꿈에서 ASI로 끝났는지 본다. 앞 줄이 타입의 끝(이름·리터럴·닫는 괄호·제네릭의 `>`·
  * `void`)으로 끝나고 이 줄이 타입을 잇는 토큰으로 시작하지 않으면 새 문장이다.
@@ -3286,7 +3309,7 @@ function endsTypeByLineBreak(tokens: readonly JsToken[], index: number): boolean
   const previous = tokens[index - 1];
   if (token === undefined || previous === undefined || token.line === previous.line) return false;
   const typeEnd = isOperandEnd(previous) || typeClosers.has(previous.text) || previous.text === 'void';
-  return typeEnd && !typeContinuations.has(token.text);
+  return typeEnd && (!typeContinuations.has(token.text) || startsWithAssertionName(tokens, index));
 }
 
 /**
@@ -3873,8 +3896,12 @@ function readArgument(
   let index = start;
   while (index < tokens.length) {
     const current = tokens[index]!;
-    if (current.text === '(' || current.text === '[' || current.text === '{') {
-      depth++;
+    const pair = bracketPairs.get(current.text);
+    if (pair !== undefined) {
+      // 짝이 있으면 안쪽을 다시 훑지 않고 건너뛴다. 겹겹이 중첩된 식도 선형이다.
+      const close = findMatching(tokens, index, current.text, pair);
+      if (close === undefined) depth++;
+      else index = close;
     } else if (
       current.text === ')' || current.text === ']' || current.text === '}'
     ) {
@@ -4523,7 +4550,7 @@ function collectNativeModulesAccess(
     const dynamic = arg.value === undefined;
     if (registryEntryOverwritten(context, bound)) {
       context.counts.escapedModuleReferences++;
-      return arg.endIndex;
+      return start + 1;
     }
     if (dynamic) context.counts.dynamicModuleNames++;
     context.facts.push({
@@ -4536,10 +4563,12 @@ function collectNativeModulesAccess(
     if (close === undefined) {
       // 식의 끝을 찾지 못하면 쓰임을 판정할 수 없다 — 추적한다고 단정하지 않는다.
       context.counts.escapedModuleReferences++;
-      return arg.endIndex;
+      return start + 1;
     }
     noteModuleValue(context, start, close);
-    return collectChainedCall(context, bound, close) ?? close;
+    const next = collectChainedCall(context, bound, close) ?? close;
+    // 키가 식이면 그 안의 호출(`NativeModules[C.name()]`)도 읽게 `[`까지만 지난다.
+    return dynamic ? start + 1 : next;
   }
   // 앞 토큰이 `.`·키워드면 큰 식의 일부다 — 베어 접근만 세어 중복을 피한다.
   const previous = tokens[start - 1];
@@ -4597,10 +4626,12 @@ function collectRegistryCall(context: ScanContext, start: number): number {
   const close = findMatching(tokens, open, '(', ')');
   if (close === undefined) {
     context.counts.escapedModuleReferences++;
-    return arg.endIndex;
+    return open;
   }
   noteModuleValue(context, start, close);
-  return collectChainedCall(context, bound, close) ?? close;
+  const next = collectChainedCall(context, bound, close) ?? close;
+  // 인자가 식이면 그 안의 호출도 읽게 `(`까지만 지난다.
+  return dynamic ? open : next;
 }
 
 /**
@@ -4670,14 +4701,16 @@ function collectBoundaryCall(
     dynamic,
     token: tokens[start]!,
   });
-  if (kind !== 'module-import') return arg.endIndex;
+  // 인자가 식이면 그 안의 호출(`requireNativeModule(C.name())`)도 읽게 `(`까지만 지난다.
+  if (kind !== 'module-import') return dynamic ? open : arg.endIndex;
   const close = findMatching(tokens, open, '(', ')');
   if (close === undefined) {
     context.counts.escapedModuleReferences++;
-    return arg.endIndex;
+    return open;
   }
   noteModuleValue(context, start, close);
-  return collectChainedCall(context, bound, close) ?? close;
+  const next = collectChainedCall(context, bound, close) ?? close;
+  return dynamic ? open : next;
 }
 
 /**
@@ -4742,11 +4775,11 @@ function collectChainedCall(
     if (arg === undefined) return endIndex + 2;
     const bracketClose = findMatching(tokens, endIndex + 2, '[', ']');
     if (bracketClose === undefined || !isCallAt(tokens, bracketClose + 1)) {
-      return arg.endIndex;
+      return endIndex + 2;
     }
     const dynamicMethod = arg.value === undefined;
     if (dynamicMethod) context.counts.dynamicMethodNames++;
-    return recordDirectMethodCall(
+    const next = recordDirectMethodCall(
       context,
       bound,
       method,
@@ -4754,6 +4787,8 @@ function collectChainedCall(
       bracketClose + 1,
       dynamicMethod ? arg.expression : arg.value!,
     );
+    // 키 식 안의 호출도 읽게 `[`까지만 지난다.
+    return dynamicMethod ? endIndex + 2 : next;
   }
   return endIndex;
 }
@@ -4827,7 +4862,8 @@ function collectBoundMemberCall(context: ScanContext, start: number): number {
     if (bound && called) {
       record(arg.value ?? arg.expression, arg.value === undefined, accessor);
     }
-    return arg.endIndex;
+    // 키 식 안의 호출(`cache[C.run()]`)도 읽게 `[`까지만 지난다.
+    return start + 1;
   }
   // accessor는 `.`·`?.` — 뒤는 메서드 식별자 또는 `M?.[expr]`의 `[`다.
   const method = tokens[start + 2];
@@ -4848,7 +4884,7 @@ function collectBoundMemberCall(context: ScanContext, start: number): number {
     if (bound && called) {
       record(arg.value ?? arg.expression, arg.value === undefined, method);
     }
-    return arg.endIndex;
+    return start + 2;
   }
   return start;
 }
@@ -5882,12 +5918,16 @@ export function findMatching(
 /**
  * 동적 표현식의 원문을 계약 필드가 허용하는 안전한 문자열로 바꾼다.
  *
- * 제어 문자는 공백으로 접고 길이를 제한해 원문 표현이 키 파싱을 깨지 않게 한다.
+ * 제어 문자는 공백으로 접고 길이를 제한해 원문 표현이 키 파싱을 깨지 않게 한다. 결과를 정하는 앞부분만 읽는다 — 겹겹이
+ * 중첩된 식마다 원문 전체를 다시 훑으면 이차 시간이 든다.
  */
 export function sanitizeExpression(expression: string): string {
-  const cleaned = expression
-    .replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return cleaned.length > 200 ? `${cleaned.slice(0, 197)}...` : cleaned;
+  for (let length = 1_024; ; length *= 2) {
+    const cleaned = expression.slice(0, length)
+      .replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned.length > 200) return `${cleaned.slice(0, 197)}...`;
+    if (length >= expression.length) return cleaned;
+  }
 }

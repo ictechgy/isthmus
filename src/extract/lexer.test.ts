@@ -399,3 +399,20 @@ test('보간 안의 닫히지 않는 정규식 후보가 많아도 후보마다 
   assert.equal(templateInterpolationCode(counted.source).length, size);
   assert.ok(counted.reads() <= 8 * template.length, `character reads ${counted.reads()} for ${template.length} characters`);
 });
+
+test('점으로 시작하는 소수는 숫자 토큰 하나다', () => {
+  const read = (source: string) => tokenizeJsSource(source).map(({ kind, text }) => `${kind}:${text}`);
+  for (const number of ['.5', '.25e3', '.25E-3', '.1_0', '.5e+1_0']) assert.deepEqual(read(`${number};`), [`number:${number}`, 'punct:;']);
+  assert.deepEqual(read('a?.5:b'), ['identifier:a', 'punct:?', 'number:.5', 'punct::', 'identifier:b']);
+  assert.deepEqual(read('a?.b'), ['identifier:a', 'punct:?.', 'identifier:b']);
+  assert.deepEqual(read('[...x]'), ['punct:[', 'punct:...', 'identifier:x', 'punct:]']);
+  assert.deepEqual(read('.5.toFixed'), ['number:.5', 'punct:.', 'identifier:toFixed']);
+});
+
+test('이름으로 쓴 문맥 키워드 뒤의 `/`는 나눗셈이고, for 머리의 of 뒤는 정규식이다', () => {
+  for (const name of ['get', 'set', 'from', 'of', 'as', 'async']) {
+    assert.deepEqual(tokenizeJsSource(`x = ${name} / 2, y = 1 / 2`).filter(({ text }) => text === '/').length, 2, name);
+  }
+  const texts = tokenizeJsSource('for (const x of /a[/]b/g.exec(y)) z').map(({ text }) => text);
+  assert.ok(texts.includes('y') && texts.includes('exec') && !texts.includes('b'));
+});

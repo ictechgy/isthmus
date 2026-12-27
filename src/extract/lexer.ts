@@ -60,10 +60,13 @@ const multiCharPuncts = [
  *
  * JS 문법상 나눗셈과 정규식은 앞 토큰으로만 구분된다 — 식별자·숫자·문자열·
  * `)`·`]`·`}` 뒤의 `/`는 나눗셈이다. 잘못 판정하면 `/` 이후가 문자열로 삼켜져
- * 위치가 어긋나므로 보수적으로 나눗셈 쪽으로 본다.
+ * 위치가 어긋나므로 보수적으로 나눗셈 쪽으로 본다. 이름으로 쓰인 문맥 키워드(`get / 2`)도 피연산자다.
+ * `of`는 앞에 대상이 있으면(`for (x of /re/…)`) 구분자라 뒤에 정규식이 올 수 있다.
  */
-function isRegexPosition(previous: JsToken | undefined): boolean {
+function isRegexPosition(previous: JsToken | undefined, before?: JsToken): boolean {
   if (previous === undefined) return true;
+  if (previous.kind === 'keyword' && nameLikeKeywords.has(previous.text)) return false;
+  if (previous.kind === 'keyword' && previous.text === 'of') return before !== undefined && !isRegexPosition(before);
   if (previous.kind === 'identifier' || previous.kind === 'number' ||
     previous.kind === 'string' || previous.kind === 'template') {
     return false;
@@ -131,7 +134,7 @@ export function tokenizeJsSource(source: string): JsToken[] {
       advance(close === -1 ? source.length : close + 2);
       continue;
     }
-    if (char === '/' && isRegexPosition(tokens.at(-1))) {
+    if (char === '/' && isRegexPosition(tokens.at(-1), tokens.at(-2))) {
       // 정규식 본문을 훑는다. 문자 클래스 안의 `/`는 종료가 아니다.
       let cursor = index + 1;
       let inClass = false;
@@ -184,7 +187,15 @@ export function tokenizeJsSource(source: string): JsToken[] {
       push('number', start, startLine, startColumn);
       continue;
     }
-    const multi = multiCharPuncts.find((punct) => source.startsWith(punct, index));
+    // `.5`·`.25e-3`는 숫자 하나다. 점을 따로 두면 멤버 접근으로 읽힌다.
+    if (char === '.' && isDigit(source[index + 1])) {
+      leadingDotDecimal.lastIndex = index;
+      index += leadingDotDecimal.exec(source)![0].length;
+      push('number', start, startLine, startColumn);
+      continue;
+    }
+    // `flag?.5:1`의 `?.`은 선택 접근이 아니라 삼항의 `?`와 숫자다.
+    const multi = multiCharPuncts.find((punct) => source.startsWith(punct, index) && !(punct === '?.' && isDigit(source[index + 2])));
     if (multi !== undefined) {
       advance(index + multi.length);
       push('punct', start, startLine, startColumn);
@@ -199,6 +210,17 @@ export function tokenizeJsSource(source: string): JsToken[] {
     push('other', start, startLine, startColumn);
   }
   return tokens;
+}
+
+/** 점으로 시작하는 소수 리터럴이다(지수와 숫자 구분자 `_` 포함). */
+const leadingDotDecimal = /\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?/y;
+
+/** 값의 이름으로 쓰일 수 있고, 키워드로 쓰여도 뒤에 정규식이 오지 않는 낱말이다. */
+const nameLikeKeywords = new Set(['async', 'from', 'as', 'get', 'set', 'static', 'let']);
+
+/** ASCII 숫자 한 글자인지 본다. */
+function isDigit(char: string | undefined): boolean {
+  return char !== undefined && char >= '0' && char <= '9';
 }
 
 /**
