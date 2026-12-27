@@ -13,7 +13,7 @@ The name refers to an isthmus — the narrow strip of land that connects two lan
 map, it is the bridge.
 
 
-This checkout targets **isthmus-cli 0.14.0**. The matching npm release and its producer compatibility are separate checks; confirm the version on [npm](https://www.npmjs.com/package/isthmus-cli).
+This checkout targets **isthmus-cli 0.15.0**. The matching npm release and its producer compatibility are separate checks; confirm the version on [npm](https://www.npmjs.com/package/isthmus-cli).
 For explicit HTTP/DB field changes at the same route or relation, use the additive
 [`diff --contracts` workflow](docs/CONTRACT-DIFF.md). It preserves independent
 before/after caller evidence, unknown freshness and bounded coverage.
