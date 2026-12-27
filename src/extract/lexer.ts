@@ -110,28 +110,9 @@ export function tokenizeJsSource(source: string): JsToken[] {
       index++;
     }
   };
-  // 연 괄호마다 for 머리인지와, 그 머리에서 `of` 구분자나 `;`을 이미 지났는지다.
-  const groups: { readonly loop: boolean; settled: boolean }[] = [];
-  // 마지막 for-of 구분자의 토큰 위치다.
-  let loopOf = -1;
-  /** 방금 넣은 토큰이 괄호나 for 머리의 구분자면 반영한다. */
-  const noteGroup = (): void => {
-    const { kind, text } = tokens.at(-1)!;
-    const before = tokens.at(-2);
-    if (kind === 'punct') {
-      if (text === '(' || text === '[' || text === '{') {
-        const head = before?.text === 'await' ? tokens.at(-3) : before;
-        groups.push({ loop: text === '(' && head?.kind === 'keyword' && head.text === 'for', settled: false });
-      } else if (text === ')' || text === ']' || text === '}') groups.pop();
-      else if (text === ';' && groups.length > 0) groups.at(-1)!.settled = true;
-      return;
-    }
-    const group = groups.at(-1);
-    if (kind === 'keyword' && text === 'of' && group?.loop === true && !group.settled && endsLoopTarget(before)) {
-      group.settled = true;
-      loopOf = tokens.length - 1;
-    }
-  };
+  // for 머리의 `of` 구분자는 정규식 판정에 쓰고, 스캐너도 같은 결과를 읽는다(loopSeparators).
+  const loops = new LoopSeparatorScan();
+  separatorTables.set(tokens, loops.found);
   while (index < source.length) {
     // 어휘 분기가 index를 한 번에 옮겨도, 위치 계산은 원문을 한 번만 훑는다.
     while (columnOffset < index) {
@@ -156,7 +137,7 @@ export function tokenizeJsSource(source: string): JsToken[] {
       advance(close === -1 ? source.length : close + 2);
       continue;
     }
-    if (char === '/' && isRegexPosition(tokens.at(-1), loopOf === tokens.length - 1)) {
+    if (char === '/' && isRegexPosition(tokens.at(-1), loops.found.has(tokens.length - 1))) {
       // 정규식 본문을 훑는다. 문자 클래스 안의 `/`는 종료가 아니다.
       let cursor = index + 1;
       let inClass = false;
@@ -194,7 +175,7 @@ export function tokenizeJsSource(source: string): JsToken[] {
         // 멤버 접근 뒤의 낱말(`range.from`·`module.default`)은 예약어와 같아도 속성 이름이다.
         const property = ['.', '?.'].includes(tokens.at(-1)?.text ?? '');
         push(!property && keywords.has(word.name) ? 'keyword' : 'identifier', start, startLine, startColumn);
-        noteGroup();
+        loops.note(tokens, tokens.length - 1);
       } else if (word.valid) {
         // 이스케이프로 쓴 예약어는 키워드로 동작하지 않는다 — 이름으로만 읽는다.
         tokens.push({ kind: 'identifier', text: word.name, offset: start, end: index, line: startLine, column: startColumn });
@@ -222,12 +203,13 @@ export function tokenizeJsSource(source: string): JsToken[] {
     if (multi !== undefined) {
       advance(index + multi.length);
       push('punct', start, startLine, startColumn);
+      loops.note(tokens, tokens.length - 1);
       continue;
     }
     if (isPunct(char)) {
       index++;
       push('punct', start, startLine, startColumn);
-      noteGroup();
+      loops.note(tokens, tokens.length - 1);
       continue;
     }
     index++;
@@ -242,14 +224,105 @@ const leadingDotDecimal = /\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?/y;
 /** 값의 이름으로 쓰일 수 있고, 키워드로 쓰여도 뒤에 정규식이 오지 않는 낱말이다. */
 const nameLikeKeywords = new Set(['async', 'from', 'as', 'get', 'set', 'static', 'let']);
 
-/**
- * for 머리에서 `of` 앞의 토큰이 반복 대상(이름·멤버·패턴·괄호·non-null `!`)을 끝내는지 본다. 아니면 그 `of`는
- * 이름이다(`for (of of xs)`, `for (let of = 1; …)`).
- */
-export function endsLoopTarget(token: JsToken | undefined): boolean {
+/** for 머리에서 `of` 앞의 토큰이 반복 대상(이름·멤버·패턴·괄호·non-null `!`)을 끝내는지 본다. */
+function endsLoopTarget(token: JsToken | undefined): boolean {
   if (token === undefined) return false;
   if (token.kind === 'keyword') return token.text === 'of' || (token.text !== 'let' && nameLikeKeywords.has(token.text));
   return token.kind === 'identifier' || (token.kind === 'punct' && [')', ']', '}', '!'].includes(token.text));
+}
+
+/** 뒤에 항상 타입이 이어지는 낱말이다. 이 낱말 바로 뒤의 `of`는 타입 이름이다. */
+const typePrefixes = new Set(['keyof', 'typeof', 'readonly', 'unique', 'extends', 'new']);
+
+/** 완결된 타입 뒤에서만 다음 타입을 잇는 낱말이다. 타입이 시작될 자리에서는 타입 이름이다(`x as as of xs`). */
+const typeInfixes = new Set(['as', 'satisfies', 'is']);
+
+/** for 머리의 단언 타입(그 앞 토큰 위치 `opener`)이 위치 `at`의 토큰에서 끝날 수 있는지 본다. */
+function endsLoopType(tokens: readonly JsToken[], opener: number, at: number): boolean {
+  const { kind, text } = tokens[at]!;
+  if (at === opener) return false;
+  if (kind === 'punct') return [')', ']', '}', '>', '>>', '>>>'].includes(text);
+  return !typePrefixes.has(text) && (!typeInfixes.has(text) || at === opener + 1);
+}
+
+/** 반복 대상의 단언 타입 안에도 올 수 없는 연산자다. 최상위에 있으면 그 머리는 `for (초기식; 조건; 갱신)`이다. */
+const loopOperators = new Set([
+  ';', '=', '+', '*', '/', '%', '**', '&&', '||', '??', '==', '===', '!=', '!==', '<=', '>=', '++', '--', '^', '~',
+  '+=', '-=', '*=', '/=', '%=', '**=', '<<=', '>>=', '>>>=', '&=', '|=', '^=', '&&=', '||=', '??=',
+]);
+
+/** 타입에는 올 수 있지만 반복 대상에는 올 수 없는 연산자다. */
+const loopValueOperators = new Set(['-', '&', '|', '?', ',', '=>', '>>', '>>>']);
+
+/** 연 괄호 하나의 상태다. */
+interface LoopGroup {
+  /** for 머리의 여는 괄호인지다. */
+  readonly loop: boolean;
+  /** 구분자를 지났거나 for-of 머리가 아니라고 정했는지다. */
+  settled: boolean;
+  /** 최상위 단언(`as T`)이나 주석의 타입 안이면 그 타입을 연 토큰의 위치다. 아니면 -1이다. */
+  type: number;
+  /** 그 타입에서 열린 `<` 수다. */
+  angles: number;
+}
+
+/**
+ * 토큰을 차례로 받아 for 머리마다 `of` 구분자 하나를 찾는다. 반복 대상에는 단언(`x as Box<string>`)이 붙을 수 있고, 대입·연산자가
+ * 나온 머리의 `of`는 이름이다(`for (let i = +!of / 2; …)`). 토큰마다 한 번만 보므로 선형이다.
+ */
+class LoopSeparatorScan {
+  readonly found = new Set<number>();
+  readonly #groups: LoopGroup[] = [];
+
+  /** 위치 `at`의 토큰을 반영한다. */
+  note(tokens: readonly JsToken[], at: number): void {
+    const { kind, text } = tokens[at]!;
+    const before = tokens[at - 1];
+    if (kind === 'punct' && (text === ')' || text === ']' || text === '}')) {
+      this.#groups.pop();
+      return;
+    }
+    const group = this.#groups.at(-1);
+    if (group?.loop === true && !group.settled) this.#noteHeader(group, tokens, at);
+    if (kind === 'punct' && (text === '(' || text === '[' || text === '{')) {
+      const head = before?.text === 'await' ? tokens[at - 2] : before;
+      this.#groups.push({ loop: text === '(' && head?.kind === 'keyword' && head.text === 'for', settled: false, type: -1, angles: 0 });
+    }
+  }
+
+  /** for 머리 최상위의 토큰 하나를 반영한다. */
+  #noteHeader(group: LoopGroup, tokens: readonly JsToken[], at: number): void {
+    const { kind, text } = tokens[at]!;
+    const before = tokens[at - 1]!;
+    const typed = group.type !== -1;
+    if (kind === 'punct') {
+      if (typed && text.startsWith('<') && !text.endsWith('=')) group.angles += text.length;
+      else if (typed && /^>+$/.test(text)) group.angles = Math.max(0, group.angles - text.length);
+      else if (loopOperators.has(text) || (!typed && loopValueOperators.has(text)) || (text === '!' && !endsLoopTarget(before))) group.settled = true;
+      else if (text === ':' && !typed) group.type = at;
+      return;
+    }
+    if (group.angles > 0 || !(typed ? endsLoopType(tokens, group.type, at - 1) : endsLoopTarget(before))) return;
+    if (kind === 'keyword' && text === 'of') {
+      group.settled = true;
+      this.found.add(at);
+    } else if (text === 'as' || text === 'satisfies') group.type = at;
+  }
+}
+
+/** 토큰 열마다 찾은 for-of 구분자 위치다. */
+const separatorTables = new WeakMap<readonly JsToken[], ReadonlySet<number>>();
+
+/** 토큰 열의 for-of 구분자 위치다. 어휘 분석이 이미 찾았으면 그 결과를 쓴다. */
+export function loopSeparators(tokens: readonly JsToken[]): ReadonlySet<number> {
+  let found = separatorTables.get(tokens);
+  if (found === undefined) {
+    const scan = new LoopSeparatorScan();
+    for (let at = 0; at < tokens.length; at++) scan.note(tokens, at);
+    found = scan.found;
+    separatorTables.set(tokens, found);
+  }
+  return found;
 }
 
 /** ASCII 숫자 한 글자인지 본다. */

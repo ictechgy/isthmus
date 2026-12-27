@@ -5,6 +5,7 @@ import { parseBridgeFactsDocument } from '../exchange/parse.ts';
 import { joinBridgeDocuments } from '../join/join.ts';
 import { createRetentionsDocument } from '../report/retentions.ts';
 import { createJsFactsDocument } from './js-document.ts';
+import { scanJsSource } from './js-scan.ts';
 import { tokenizeJsSource } from './lexer.ts';
 
 /** 소스 하나(또는 경로별 여러 개)를 문서로 만든다. */
@@ -596,16 +597,25 @@ test('동적 이름의 원문은 서로게이트 쌍의 가운데에서 잘리�
   }
 });
 
-test('닫히지 않은 계산 키와 조회 인자가 겹겹이 있어도 선형 시간에 읽는다', () => {
-  for (const open of ['cache[', 'C[', 'C?.[', 'NativeModules[', 'requireNativeModule(']) {
-    const time = (count: number) => {
-      const start = performance.now();
-      extract(`const C = NativeModules.C; const v = ${open.repeat(count)}x;`);
-      return performance.now() - start;
-    };
-    time(1_000);
-    // 이차 시간이면 40,000겹의 원문 판독은 16억 번이라 수 초가 넘는다.
-    assert.ok(time(40_000) < 2_000, open);
+test('닫히지 않은 계산 키·조회 인자와 for 머리의 of가 겹겹이 있어도 토큰을 선형으로 읽는다', { timeout: 30_000 }, () => {
+  // 실행 시간은 기계마다 달라 토큰을 읽은 수의 증가율로 본다. 입력이 네 배면 이차 시간은 열여섯 배를 읽는다.
+  const reads = (source: string) => {
+    let count = 0;
+    scanJsSource(source, (text) => new Proxy(tokenizeJsSource(text), {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key)) count++;
+        return Reflect.get(target, key, receiver) as unknown;
+      },
+    }));
+    return count;
+  };
+  const inputs = [
+    ...['cache[', 'C[', 'C?.[', 'NativeModules[', 'requireNativeModule('].map((open) => (size: number) => `const v = ${open.repeat(size)}x;`),
+    (size: number) => `const of = 1; for (let i = ${'of as number + '.repeat(size)}0; false;) {}`,
+  ];
+  for (const input of inputs) {
+    const [small, large] = [2_000, 8_000].map((size) => reads(`const C = NativeModules.C; ${input(size)}`)) as [number, number];
+    assert.ok(large < small * 6, `${input(1)}: ${small} -> ${large}`);
   }
 });
 
@@ -650,4 +660,90 @@ test('미해석 import의 호출 수는 import 수와 호출 수의 곱으로 �
   const names = Array.from({ length: count }, (_, index) => `n${index}`);
   const document = extract(`import { ${names.join(', ')} } from 'pkg';\n${names.map((name) => `${name}.go();`).join('\n')}`);
   assert.ok(document.limitations.some((limitation) => limitation.startsWith(`unattributed-js-package-calls: ${count} `)));
+});
+
+test('구조 분해 패턴의 이름은 기본값 본문의 별칭보다 먼저 바깥 이름을 가린다', () => {
+  for (const pattern of ['{ C, x = ((): void => { const L = C; L.run(); })() }', '{ x = () => { const L = C; L.run(); }, C }',
+    '[C, x = () => { const L = C; L.run(); }]', '{ a: { C }, [(() => { const L = C; L.run(); })()]: x }']) {
+    assert.deepEqual(heldMethods(`{ const ${pattern} = source; }`), ['s:C.stop'], pattern);
+  }
+  assert.deepEqual(heldMethods('for (const { C, x = () => { const L = C; L.run(); } } of xs) {}'), ['s:C.stop']);
+  assert.deepEqual(heldMethods('{ const { x = () => { const L = C; L.run(); } } = source; }'), ['s:C.run', 's:C.stop']);
+  // 앞선 기본값의 대입은 뒤 본문의 별칭에도 닿는다. 패턴이 선언한 이름의 대입은 바깥에 닿지 않는다.
+  assert.deepEqual(heldMethods('{ const { a = (C = fake), x = () => { const L = C; L.run(); } } = source; }'), []);
+  assert.deepEqual(heldMethods('{ const { C, a = (C = 1) } = source; } const L = C; L.run();'), ['s:C.run', 's:C.stop']);
+  assert.deepEqual(staticFacts("import { NativeModules } from 'react-native';\nconst { C, x = () => { const L = C; L.run(); } } = NativeModules;")
+    .filter((fact) => fact.startsWith('method')), ['method-invoke C.run']);
+});
+
+test('곱셈 뒤의 비교는 제너레이터의 타입 매개변수가 아니다', () => {
+  for (const source of ['const pair = [2 * n < lo, C = fake];', 'f(2 * n < lo, C = fake);', 'const pair = [2 * n < lo, C = fake > (1)];',
+    'x = { a: 2 * n < lo, b: C = fake };']) {
+    assert.deepEqual(heldMethods(`${source} C.run();`), [], source);
+  }
+  for (const source of ['function* g<C = 1>() {}', 'const o = { *g<C = 1>() {}, async *h<T, C = 1>() {} };',
+    'class A { *g<C = 1>() {} static async *h<C = Map<string, any>>() {} }', 'type T<A, C = 1> = A;']) {
+    assert.deepEqual(heldMethods(`${source} C.run();`), ['s:C.run', 's:C.stop'], source);
+  }
+});
+
+test('논리 부정 뒤의 as·satisfies는 이름이고, non-null 뒤에서만 단언이다', () => {
+  for (const name of ['as', 'satisfies']) {
+    for (const source of [`const y = !${name}(C = fake);`, `const y = !!${name}(C = fake);`, `if (a) !${name}(C = fake);`,
+      `for (const x of !${name}(C = fake)) {}`, `return !${name}(C = fake);`]) {
+      assert.deepEqual(heldMethods(`const ${name} = (x: unknown) => !!x; ${source} C.run();`), [], source);
+    }
+    for (const value of ['x!', 'x!!', 'f()!', 'x[0]!', 'get!']) {
+      assert.deepEqual(heldMethods(`const y = ${value} ${name} Box<C>; C.run();`), ['s:C.run', 's:C.stop'], value);
+    }
+  }
+});
+
+test('for 머리의 of는 반복 대상 전체 뒤에서만 구분자다', () => {
+  for (const head of ['let i = +!of / C.run() / 2; i; i--', 'let i = x as of / C.run() / 2; i; i--', 'i = !of / C.run() / 2; i; i--',
+    'let i = 0; i < of / C.run() / 2; i++']) {
+    assert.deepEqual(heldMethods(`const of = 1; for (${head}) {}`), ['s:C.run', 's:C.stop'], head);
+  }
+  for (const target of ['x as Box<string>', 'x as Box<Box<string>>', 'x satisfies any', "x as 'a'", 'x! as { a: 1 }', '(x as any)!', 'x as Map<of, string>',
+    'x as of', 'a[0]!.b!', 'const of', 'const [a, b = !c]', 'of']) {
+    assert.deepEqual(heldMethods(`for (${target} of /C.run()/.source) {}`), ['s:C.stop'], target);
+  }
+});
+
+test('점으로 시작하는 수도 리터럴 타입이다', () => {
+  assert.deepEqual(heldMethods('C.run<.5>();'), ['s:C.run', 's:C.stop']);
+  assert.deepEqual(heldMethods('const L = C as Box<any, .5>; L.run = mock; C.run();'), ['s:C.stop']);
+  assert.deepEqual(heldMethods('const v = [lo < ((C = fake), 0), hi > (.5)]; C.run();'), []);
+});
+
+test('제네릭 메서드 뒤 같은 줄의 클래스 필드는 재대입이 아니다', () => {
+  for (const members of ['m<T = unknown>() {} C = 1;', 'm<T extends Map<string, any> = Map<string, any>>(a = 1): void {} C = 1;', 'x: Box<any>=1; C = 1;',
+    'm<C = 1>() {}', 'x: Box<T>; C: Box<T> = 1']) {
+    assert.deepEqual(heldMethods(`class A { ${members} } C.run();`), ['s:C.run', 's:C.stop'], members);
+  }
+  for (const members of ['x = a < b; y = (C = 1)', 'm<T = unknown>() { C = 1; }', 'x: Box<any>=(C = fake);']) {
+    assert.deepEqual(heldMethods(`class A { ${members} } C.run();`), [], members);
+  }
+  // 클래스 필드는 모듈 객체 이름도 바꾸지 않는다.
+  assert.deepEqual(staticFacts("const RN = require('react-native'); class K { RN = 1 } RN.NativeModules.C.run();"), ['module-import C', 'method-invoke C.run']);
+});
+
+test('대입·반복문 대상의 non-null·단언·괄호는 모두 벗긴다', () => {
+  const targets = (value: string) => [`${value}!`, `(${value}! as any)`, `((${value} as any)! satisfies any)`, `(((${value})!) as Box<any>)`];
+  for (const target of targets('C')) {
+    for (const source of [`${target} = fake;`, `for (${target} of [fake]) {}`, `for (${target} in fake) {}`, `[${target}] = [fake];`, `({ a: ${target} } = fake);`]) {
+      assert.deepEqual(heldMethods(`${source} C.run();`), [], source);
+    }
+  }
+  for (const target of targets('C.run')) {
+    for (const source of [`${target} = fake;`, `for (${target} of [fake]) {}`, `[${target}] = [fake];`]) {
+      assert.deepEqual(heldMethods(`${source} C.run();`), ['s:C.stop'], source);
+    }
+  }
+  assert.deepEqual(heldMethods('for (C as any of [fake]) {} C.run();'), []);
+  assert.deepEqual(heldMethods('for (C! as Box<any> in fake) {} C.run();'), []);
+  assert.deepEqual(heldMethods('for (C.run as any of [fake]) {} C.run();'), ['s:C.stop']);
+  assert.deepEqual(heldMethods('let L; (L! as any) = C; L.run = mock; C.run();'), ['s:C.stop']);
+  // 값으로 읽는 단언은 대입이 아니다.
+  assert.deepEqual(heldMethods('f([C.x as any], { a: C.y as any }); C.run();'), ['s:C.run', 's:C.stop']);
 });
