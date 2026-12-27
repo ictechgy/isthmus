@@ -1110,9 +1110,11 @@ test('case 절의 반복과 클래스 필드의 비교 반복은 토큰을 선�
 test('비교 연산자 뒤의 객체는 값이고, 선언 머리와 반환 타입의 > 뒤는 본문이다', () => {
   for (const value of ['n > {}', 'n >\n{}', 'n < {}', 'n >= {}', 'n >> {}', 'n << {}', 'a < b > {}', 'n > { a: 1 }', 'n > function() {}', 'n > class {}']) {
     assert.deepEqual(heldMethods(`const v = ${value}!\nfunction f() {} (C).run = mock; C.run();`), ['s:C.stop'], value);
+    assert.deepEqual(heldMethods(`const v = ${value} !\nfunction f() {} (C).run = mock; C.run();`), ['s:C.stop'], `${value} !`);
   }
-  for (const block of ['class Box<T> {}', 'class A extends B<C<D>> {}', 'class A implements B<C, D> {}', 'interface Box<T> {}', 'interface A extends B<C> {}', 'function g(): A<B> {}', 'function g<T>() {}', 'type T = A<B>\n{}']) {
+  for (const block of ['class Box<T> {}', 'class A extends B<C<D>> {}', 'class A implements B<C, D> {}', 'interface Box<T> {}', 'interface A extends B<C> {}', 'function g(): A<B> {}', 'function g<T>() {}', 'type T = A<B>\n{}', 'type T = Array<<U>() => U>\n{}', 'type T = A<B<C>>\n{}']) {
     assert.deepEqual(heldMethods(`${block}\n!\nfunction(x) { return { run: 1 }; }(C).run++; C.run();`), ['s:C.run', 's:C.stop'], block);
+    assert.deepEqual(heldMethods(`${block} !\nfunction(x) { return { run: 1 }; }(C).run++; C.run();`), ['s:C.run', 's:C.stop'], `${block} !`);
   }
 });
 
@@ -1127,5 +1129,83 @@ test('클래스 필드의 초기값은 완결된 단언 타입에서 끝나고 �
   }
   for (const value of ['++\n[0][0]', '--\nx.y', '!\nb', 'void\n0', 'typeof\nb', 'a >\nb', 'a <\nb', 'a +\nb', 'a -\nb', 'a as A >\nb', 'a ? b as A : void\n0']) {
     assert.deepEqual(heldMethods(`class K { p = ${value} ? (C.run()) : keyof as { a: number } }`), ['s:C.run', 's:C.stop'], value);
+  }
+});
+
+/** TSX 소스에서 보존한 메서드다. */
+function heldInTsx(body: string): string[] {
+  const facts = extract({ 'app.tsx': `import { NativeModules } from 'react-native';\nlet C = NativeModules.C;\n${body}\nC.stop();` }).facts;
+  return facts.filter(({ kind, dynamic }) => kind === 'method-invoke' && !dynamic).map(({ channel, method }) => `${channel}.${method}`).sort();
+}
+
+test('클래스 필드의 단언 타입은 as·satisfies 다음 줄에서도 시작한다', () => {
+  for (const operator of ['as', 'satisfies']) {
+    for (const type of ['boolean', 'A', 'A[]', 'keyof\n A', 'readonly\n A[]', 'void']) {
+      const value = `true ${operator}\n ${type} ? Number(C.run()) : keyof as { a: number }`;
+      assert.deepEqual(heldMethods(`class K { label = ${value} } new K();`), ['s:C.run', 's:C.stop'], value);
+      assert.deepEqual(heldMethods(`class K { label = x ${operator}\n ${type}\n m?(C: any): void { C.run(); } }`), ['s:C.stop'], `${operator} ${type}`);
+    }
+    assert.deepEqual(heldMethods(`class K { label = x ${operator} as\n m?(C: any): void { C.run(); } }`), ['s:C.stop'], operator);
+  }
+});
+
+test('타입 술어의 이름은 접두사가 아니라 매개변수다', () => {
+  for (const name of ['async', 'as', 'is', 'asserts', 'keyof', 'readonly', 'infer', 'of', 'x']) {
+    for (const type of [`${name} is number`, `${name} is { a: B }`, `${name} is -1`, `asserts ${name} is number`, ...(name === 'is' ? [] : [`asserts ${name}`])]) {
+      assert.deepEqual(heldMethods(`function f(C: any, ${name}: any): ${type} { C.run(); } f({ run: mock }, 1);`), ['s:C.stop'], type);
+      assert.deepEqual(heldMethods(`const f = (C: any, ${name}: any): ${type} => { C.run(); };`), ['s:C.stop'], type);
+    }
+  }
+  assert.deepEqual(heldMethods('const v = a ? (C.run()) : async is => {};'), ['s:C.run', 's:C.stop']);
+});
+
+test('기본값의 =가 붙은 >=와 스크립트의 await도 화살표의 매개변수 목록이다', () => {
+  for (const list of ['C: any, x: Record<string, number>={}', 'x: Record<string, number>={}, C: any', 'C: any, x: A<B<D>>=y', 'C: Record<string, number>={}', 'C: any, x: Array<<T>() => T>=[]',
+    'x: Array<<T>() => T>, C: any', 'C: any, await: number', 'await, C: any', 'C: any, x: A<B> = a < b, y = 1']) {
+    assert.deepEqual(heldMethods(`const f = (${list}): void => { C.run(); }; f({ run: mock });`), ['s:C.stop'], list);
+    assert.deepEqual(heldMethods(`const f = (${list}): void => { C.run = mock; }; C.run();`), ['s:C.run', 's:C.stop'], list);
+  }
+});
+
+test('비공개 이름은 예약어나 바깥 바인딩과 철자가 같아도 속성이다', () => {
+  for (const name of ['default', 'if', 'case', 'function', 'class', 'return', 'for', 'async', 'C']) {
+    assert.deepEqual(heldMethods(`class K { static #${name} = 1; static { switch (true) { case this.#${name} === 1: { var L = NativeModules.C; L.run(); } break; } } }`), ['s:C.run', 's:C.stop'], name);
+    assert.deepEqual(heldMethods(`class K { #${name} = 0; p = this.#${name}++\n C = 1 } new K(); C.run();`), ['s:C.run', 's:C.stop'], name);
+    assert.deepEqual(heldMethods(`class K { #${name}?(C: any): void { C.run(); } }`), ['s:C.stop'], name);
+  }
+  assert.deepEqual(heldMethods('class K { #C: any; m() { this.#C.run(); } }'), ['s:C.stop']);
+});
+
+test('후위 증감 다음 줄의 이름은 증감의 대상이 아니다', () => {
+  for (const value of ['a++', 'a.b--', 'this.#a++', 'a[0]++', 'a!++']) assert.deepEqual(heldMethods(`${value}\nC.run();`), ['s:C.run', 's:C.stop'], value);
+  for (const value of ['++C', '--\nC', 'a\n++C']) {
+    assert.deepEqual(heldMethods(`${value}.run; C.run();`), ['s:C.stop'], value);
+    assert.deepEqual(heldMethods(`${value}; C.run();`), [], value);
+  }
+});
+
+test('클래스 필드의 초기값은 JSX 요소의 끝에서 끝난다', () => {
+  for (const element of ['<Card />', '<Card a="1" b={2} />', '<Card\n a={1}\n b\n />', '<A.B />', '<Card>x</Card>', '<Card>{x}</Card>', '<A><B>x</B></A>', '<A><B>x</B><D /></A>', '<A>\n <B />\n text\n </A>', '<><A /></>', 'a && <Card />']) {
+    assert.deepEqual(heldInTsx(`class K { p = ${element}\n C = {} } new K(); C.run();`), ['C.run', 'C.stop'], element);
+    for (const name of ['m?', "['m']?"]) assert.deepEqual(heldInTsx(`class K { p = ${element}\n ${name}(C: any): void { C.run(); } }`), ['C.stop'], `${element} ${name}`);
+  }
+});
+
+test('타입 매개변수의 기본값은 클래스 필드의 꺾쇠를 닫지 않는다', () => {
+  for (const value of ['id<<U = string>() => U>', 'id<<U=string>() => U>', 'id<<U extends A<B>=A<B>>() => U>', 'id<<U>() => U>', 'id< <U = string>() => U>']) {
+    assert.deepEqual(heldMethods(`class K { p = ${value}\n m?(C: any): void { C.run(); } } new K().m!({ run: mock });`), ['s:C.stop'], value);
+  }
+});
+
+test('거부한 매개변수 목록 안의 대입 패턴 반복은 토큰을 선형으로 읽는다', { timeout: 30_000 }, () => {
+  const inputs = [
+    (size: number) => `let x; const a = [1]; const v = true ? (${'[x] = a, '.repeat(size)}1) : y => {}; C.run();`,
+    (size: number) => `let x; const a = {}; const v = true ? (${'{ x } = a, '.repeat(size)}1): y => {}; C.run();`,
+    (size: number) => `const f = (${'x: A<B<D>>={}, '.repeat(size)}C: any): void => { C.run(); };`,
+    (size: number) => `class K { ${'p = <A x={1}><B /></A>\n '.repeat(size)}}`,
+  ];
+  for (const input of inputs) {
+    const [small, large] = [64, 256].map((size) => tokenReads(`const C = NativeModules.C; ${input(size)}`)) as [number, number];
+    assert.ok(large < small * 5, `${input(1)}: ${small} -> ${large}`);
   }
 });

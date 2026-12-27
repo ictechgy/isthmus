@@ -408,6 +408,8 @@ interface ScanContext {
    * 패턴을 가른다).
    */
   readonly parameterListOpens: ReadonlyMap<number, boolean>;
+  /** 그 밖의 여는 괄호마다 한 번 내린 판정이다. 매개변수 목록이 아니라는 결과도 남긴다. */
+  readonly parameterListResults: Map<number, 'certain' | 'tentative' | 'none'>;
   /** 구조 분해 패턴 괄호(여는 위치)마다 감싼 패턴을 따라 올라 닿는 첫 괄호의 계산 결과다(-1 없음). 한 번만 오른다. */
   readonly patternRoots: Map<number, number>;
   /** 괄호(여는 위치·for 머리 여부)마다 구조 분해 대입 대상인지의 판정 결과다. */
@@ -650,6 +652,7 @@ function createBoundContext(source: string, tokenize = tokenizeJsSource): ScanCo
     divertingGroups: new Map(),
     identifierEscapes: new Map(),
     paramShadows: new ParamShadowIndex(paramShadows),
+    parameterListResults: new Map(),
     parameterListOpens: new Map(paramShadows.flatMap(({ from, uncertain }) =>
       (tokens[from]?.text === '(' ? [[from, uncertain === true] as const] : []))),
     patternRoots: new Map(),
@@ -1447,19 +1450,42 @@ function isBindingIdentifier(token: JsToken | undefined): boolean {
   return token?.kind === 'identifier' || (token?.kind === 'keyword' && contextualKeywords.has(token.text));
 }
 
+/** 토큰 열마다 읽은 여는 괄호 → 매개변수 목록 모양인지의 결과다. 아니라는 결과도 남겨 같은 괄호를 다시 훑지 않는다. */
+const parameterListTables = new WeakMap<readonly JsToken[], Map<number, boolean>>();
+
 /** 괄호 `open`..`close`의 항목이 모두 매개변수 모양(이름이나 패턴, 뒤의 `?`·타입·기본값)인지 본다. `(x.y)`·`(a + b)`는 아니다. */
 function isParameterList(tokens: readonly JsToken[], open: number, close: number): boolean {
+  let known = parameterListTables.get(tokens);
+  if (known === undefined) parameterListTables.set(tokens, known = new Map());
+  let result = known.get(open);
+  if (result === undefined) known.set(open, result = readParameterList(tokens, open, close));
+  return result;
+}
+
+/** 모듈이 아닌 스크립트나 느슨한 모드에서만 매개변수 이름이 되는 키워드다. */
+const scriptNames = new Set(['await', 'yield']);
+
+/** isParameterList의 판독이다(기억하지 않는다). */
+function readParameterList(tokens: readonly JsToken[], open: number, close: number): boolean {
   for (let at = open + 1; at < close; at++) {
     if (tokens[at]!.text === '...') at++;
     const pattern = bracketPairs.get(tokens[at]!.text);
-    if (pattern === ')' || (pattern === undefined && !isBindingIdentifier(tokens[at]) && tokens[at]!.text !== 'this')) return false;
+    if (pattern === ')' || (pattern === undefined && !isBindingIdentifier(tokens[at]) && tokens[at]!.text !== 'this' && !scriptNames.has(tokens[at]!.text))) return false;
     at = pattern === undefined ? at + 1 : (findMatching(tokens, at, tokens[at]!.text, pattern) ?? close) + 1;
     if (at < close && ![',', ':', '=', '?'].includes(tokens[at]!.text)) return false;
     if (at < close && tokens[at]!.text === '?' && ![',', ':', '=', ')'].includes(tokens[at + 1]!.text)) return false;
+    // 타입 주석의 `<…>`는 `Record<A, B>={}`처럼 기본값의 `=`가 붙은 `>=`로도 닫힌다. 기본값의 `<`는 비교일 수 있다.
+    let typed = false;
     for (; at < close && tokens[at]!.text !== ','; at++) {
-      const pair = bracketPairs.get(tokens[at]!.text);
-      if (pair !== undefined) at = findMatching(tokens, at, tokens[at]!.text, pair) ?? close;
-      else if (typeOpeners.has(tokens[at]!.text)) at = balancedTypeArguments(tokens, at) ?? at;
+      const { text } = tokens[at]!;
+      const pair = bracketPairs.get(text);
+      if (text === ':') typed = true;
+      else if (text === '=') typed = false;
+      else if (pair !== undefined) at = findMatching(tokens, at, text, pair) ?? close;
+      else if (typeOpeners.has(text)) {
+        at = (typed ? typeParametersEnd(tokens, at) : balancedTypeArguments(tokens, at)) ?? at;
+        if (tokens[at]!.text.endsWith('=')) typed = false;
+      }
     }
   }
   return true;
@@ -1980,7 +2006,7 @@ function isWriteTarget(context: ScanContext, start: number, end: number): boolea
   const { tokens } = context;
   const before = tokens[start - 1]?.text ?? '';
   const after = tokens[end + 1];
-  if (assignmentOperators.has(after?.text ?? '') || ['++', '--', 'delete'].includes(before) ||
+  if (assignmentOperators.has(after?.text ?? '') || before === 'delete' || isPrefixUpdate(tokens, start - 1) ||
     (['++', '--'].includes(after?.text ?? '') && after!.line === tokens[end]!.line)) {
     return true;
   }
@@ -2160,7 +2186,7 @@ export function scanJsEvents(source: string): { facts: ScannedJsEvent[]; unsuppo
   const namespaceStable = (name: string, declaration: number) => (references.get(name) ?? []).every((index) => {
     if (index === declaration || importPositions.has(index) || ['.', '?.'].includes(tokens[index - 1]?.text ?? '')) return true;
     if (!['.', '?.'].includes(tokens[index + 1]?.text ?? '') ||
-      ['delete', '++', '--'].includes(tokens[index - 1]?.text ?? '')) return false;
+      tokens[index - 1]?.text === 'delete' || isPrefixUpdate(tokens, index - 1)) return false;
     const member = tokens[index + 2]?.text;
     if (member === 'NativeEventEmitter') return tokens[index - 1]?.text === 'new' && tokens[index + 3]?.text === '(';
     if (member === 'DeviceEventEmitter') return ['.', '?.'].includes(tokens[index + 3]?.text ?? '') && tokens[index + 5]?.text === '(';
@@ -2677,7 +2703,8 @@ function reassignsName(context: ScanContext, index: number): boolean {
     ((after.text === '++' || after.text === '--') && !breaksBefore(tokens, last + 1)))) {
     return !isEnumMemberName(tokens, index) && !isDeclaredMemberName(tokens, index);
   }
-  if (before === '++' || before === '--') return true;
+  // `++C.count`가 바꾸는 것은 이름이 아니라 그 멤버다.
+  if (isPrefixUpdate(tokens, first - 1)) return !['.', '?.', '['].includes(after?.text ?? '');
   if (before === '(' && after?.kind === 'keyword' && (after.text === 'of' || after.text === 'in')) return isForHeader(tokens, first - 1);
   // 표기를 벗긴 패턴 요소(`[(M as any)] = x`)다. 벗길 것이 없는 이름은 패턴이 함께 무효로 한다.
   return last > index && isPatternElement(context, first, last);
@@ -2770,18 +2797,26 @@ function classFieldHeads(tokens: readonly JsToken[]): ReadonlySet<number> {
     const close = open === undefined ? undefined : findMatching(tokens, open, '{', '}');
     let head = true;
     // 초기값에서 지금 읽는 단언의 타입, 아직 닫히지 않은 `<`, 타입 인수를 닫은 마지막 `>`다.
-    let asserted: { conditions: number; branches: number } | undefined;
+    let asserted: { readonly from: number; conditions: number; branches: number } | undefined;
     let angles: number[] = [];
     let closed = -1;
+    // 피연산자 자리에서 연 JSX 태그나 타입 목록(`<Card⏎a={1}⏎/>`) 안이다. 그 안의 줄바꿈은 필드를 끝내지 않는다.
+    let tag = false;
+    // 마지막으로 닫힌 JSX 요소의 끝이다.
+    let element = -1;
     for (let at = open === undefined ? 0 : open + 1; close !== undefined && at < close; at++) {
       const { text } = tokens[at]!;
-      if (text === ';' || (!head && startsClassMember(tokens, at, asserted !== undefined, closed))) head = true;
+      if (text === ';' || (!head && !tag && at !== asserted?.from && startsClassMember(tokens, at, asserted !== undefined || element === at - 1, closed))) head = true;
       else if (text === '=') head = false;
       if (head) found.add(at);
-      if (head || text === '=') {
+      if (head || (text === '=' && angles.length === 0)) {
         asserted = undefined;
         angles = [];
-      } else if (assertionKeywords.has(text) && !breaksBefore(tokens, at) && endsInitializer(tokens, at - 1, asserted !== undefined, closed)) asserted = { conditions: 0, branches: 0 };
+        tag = false;
+      } else if (at !== asserted?.from && assertionKeywords.has(text) && !breaksBefore(tokens, at) && endsInitializer(tokens, at - 1, asserted !== undefined, closed)) {
+        // 단언의 타입은 `as` 다음 줄에서 시작할 수도 있다.
+        asserted = { from: at + 1, conditions: 0, branches: 0 };
+      }
       else if (asserted !== undefined) {
         if (text === 'extends') asserted.conditions++;
         else if (text === '?' && asserted.conditions > 0) {
@@ -2796,12 +2831,24 @@ function classFieldHeads(tokens: readonly JsToken[]): ReadonlySet<number> {
           at = closed = angle;
           continue;
         }
+        tag ||= !endsInitializer(tokens, at - 1, asserted !== undefined, closed);
         asserted = undefined;
         for (let count = text.length; count > 0; count--) angles.push(at);
-      } else if (!head && /^>+$/.test(text)) {
-        // 줄 끝의 `>`는 짝인 `<`부터 타입 인수로 읽힐 때만 식을 끝낸다(`f<A>⏎`). 아니면 비교다.
-        const opened = angles.splice(-text.length)[0];
-        if (opened !== undefined && breaksBefore(tokens, at + 1) && balancedTypeArguments(tokens, opened) === at) closed = at;
+      } else if (!head && /^>+=?$/.test(text)) {
+        // 줄 끝의 `>`는 짝인 `<`부터 타입 인수로 읽히거나(`f<A>⏎`) JSX 요소를 닫을 때만(`<Card />⏎`) 식을 끝낸다. 아니면 비교다.
+        const opened = angles.splice(-text.replace('=', '').length)[0];
+        if (opened !== undefined && !text.endsWith('=') && breaksBefore(tokens, at + 1) &&
+          (tokens[at - 1]!.text === '/' || tokens[opened]!.kind === 'other' || balancedTypeArguments(tokens, opened) === at)) {
+          closed = at;
+          if (tokens[at - 1]!.text === '/' || tokens[opened]!.kind === 'other') element = at;
+        }
+        if (angles.length === 0) tag = false;
+      } else if (!head && tokens[at]!.kind === 'other' && tokens[at - 1]!.text === '<') {
+        // 어휘 분석은 닫는 태그(`</Card>`)의 `/`부터를 정규식으로 읽는다. 같은 줄에 닫는 태그가 이어지면(`</B></A>`) 다음 `/`에서 끊긴다.
+        angles.pop();
+        tag = /^\/[^>]*>.*<[^>]*\/$/s.test(text);
+        if (tag) angles.push(at);
+        else element = at;
       }
       // 메서드의 타입 매개변수와 필드 타입의 인수는 한 덩어리다. 그 안의 기본값 `=`는 초기값이 아니다.
       const end = head && text === '<' ? typeParametersEnd(tokens, at) : undefined;
@@ -2822,11 +2869,11 @@ function classFieldHeads(tokens: readonly JsToken[]): ReadonlySet<number> {
 }
 
 /**
- * 필드 초기값 뒤 위치 `at`에서 줄바꿈으로 새 멤버가 시작되는지 본다. `asserted`는 앞이 단언의 타입인지, `closed`는 타입 인수를 닫은 `>`다.
+ * 필드 초기값 뒤 위치 `at`에서 줄바꿈으로 새 멤버가 시작되는지 본다. `asserted`는 앞이 뒤에 접근이 오지 않는 단언의 타입이나 JSX 요소인지, `closed`는 타입 인수를 닫은 `>`다.
  */
 function startsClassMember(tokens: readonly JsToken[], at: number, asserted: boolean, closed: number): boolean {
   if (!breaksBefore(tokens, at) || !endsInitializer(tokens, at - 1, asserted, closed)) return false;
-  // 화살표 함수의 블록 본문 뒤에는 연산도 접근도, 후위 증감과 단언의 타입 뒤에는 접근도 오지 않는다. 다음 줄의 `[`·`*`는 계산 이름과
+  // 화살표 함수의 블록 본문 뒤에는 연산도 접근도, 후위 증감과 단언의 타입·JSX 뒤에는 접근도 오지 않는다. 다음 줄의 `[`·`*`는 계산 이름과
   // 제너레이터다.
   const previous = tokens[at - 1]!.text;
   if (previous === '}' && ['[', '*'].includes(tokens[at]!.text) && tokens[(openingOf(tokens, at - 1) ?? 0) - 1]?.text === '=>') return true;
@@ -2841,6 +2888,8 @@ function startsClassMember(tokens: readonly JsToken[], at: number, asserted: boo
 function endsInitializer(tokens: readonly JsToken[], end: number, asserted: boolean, closed: number): boolean {
   const { kind, text } = tokens[end]!;
   if (/^>+$/.test(text)) return end === closed;
+  // 타입 연산자(`as keyof⏎T`)는 다음 줄의 피연산자로 이어진다.
+  if (asserted && typeOperators.has(text) && !completesType(tokens, end)) return false;
   if (text === '++' || text === '--') return isPostfixUpdate(tokens, end);
   if (text === '!') {
     let operand = end;
@@ -2849,6 +2898,11 @@ function endsInitializer(tokens: readonly JsToken[], end: number, asserted: bool
   }
   return isOperandEnd(tokens[end]) || isBindingIdentifier(tokens[end]) || text === '}' || (kind === 'other' && /^\/./.test(text)) ||
     (asserted && (plainTypeNames.has(text) || completesType(tokens, end)));
+}
+
+/** 위치 `at`의 토큰이 뒤 피연산자를 바꾸는 전위 `++`·`--`인지 본다. `a++⏎C`의 `++`는 앞 값의 것이다. */
+function isPrefixUpdate(tokens: readonly JsToken[], at: number): boolean {
+  return ['++', '--'].includes(tokens[at]?.text ?? '') && !isPostfixUpdate(tokens, at);
 }
 
 /** 위치 `at`의 `++`·`--`가 앞 값에 붙은 후위 연산인지 본다. 전위 연산은 다음 줄의 피연산자로도 이어진다. */
@@ -2869,7 +2923,7 @@ function classBodyOpen(tokens: readonly JsToken[], keyword: number): number | un
   for (let at = keyword + 1; at < tokens.length && at < keyword + TYPE_ARGUMENTS_TOKEN_LIMIT; at++) {
     const { kind, text } = tokens[at]!;
     if (kind === 'keyword' && (text === 'class' || text === 'function')) inner++;
-    else if (text === '<') angles++;
+    else if (typeOpeners.has(text)) angles += text.length;
     else if (text === '>' || text === '>>' || text === '>>>') angles -= text.length;
     else if (text === '{' && angles <= 0 && tokens[at - 1]!.text !== 'extends' && inner-- === 0) return at;
     else if (text === ';' || text === ')' || text === ']' || text === '}') return undefined;
@@ -2996,7 +3050,13 @@ function coveredByEnclosingPattern(context: ScanContext, open: number): boolean 
 function parameterListCertainty(context: ScanContext, open: number): 'certain' | 'tentative' | 'none' {
   const known = context.parameterListOpens.get(open);
   if (known !== undefined) return known ? 'tentative' : 'certain';
-  const { tokens } = context;
+  let result = context.parameterListResults.get(open);
+  if (result === undefined) context.parameterListResults.set(open, result = decideParameterList(context.tokens, open));
+  return result;
+}
+
+/** parameterListCertainty의 판정 본체다(기억하지 않는다). */
+function decideParameterList(tokens: readonly JsToken[], open: number): 'certain' | 'tentative' | 'none' {
   const close = findMatching(tokens, open, '(', ')');
   if (close === undefined) return 'none';
   if (tokens[close + 1]?.text === '=>') return 'certain';
@@ -3737,10 +3797,12 @@ function typeParametersOpen(tokens: readonly JsToken[], close: number): number |
       cursor = opening;
       continue;
     }
-    if (text === '>') depth++;
-    else if (text === '>>' || text === '>>>') depth += text.length;
-    else if (text === '<' && --depth === 0) return cursor;
-    else if (text === ';' || text === '{' || text === '(' || text === '[') return undefined;
+    if (/^>+$/.test(text)) depth += text.length;
+    else if (typeOpeners.has(text)) {
+      // `Array<<T>() => T>`의 `<<`는 두 단계를 함께 연다. 안쪽 목록만 닫는 `>`의 짝은 그 토큰의 일부라 위치로 줄 수 없다.
+      depth -= text.length;
+      if (depth <= 0) return depth === 0 ? cursor : undefined;
+    } else if (text === ';' || text === '{' || text === '(' || text === '[') return undefined;
   }
   return undefined;
 }
@@ -3866,8 +3928,8 @@ function skipTypeAnnotation(
   for (let index = start; index < tokens.length; index++) {
     const text = tokens[index]!.text;
     if (depth === 0 && index > start && endsTypeByLineBreak(tokens, index)) return index;
-    if (text === '(' || text === '[' || text === '{' || text === '<') {
-      depth++;
+    if (text === '(' || text === '[' || text === '{' || typeOpeners.has(text)) {
+      depth += text.length;
     } else if (typeClosers.has(text)) {
       depth -= typeClosers.get(text)!;
       if (depth < 0) return index;
@@ -4661,6 +4723,13 @@ export function skipTypeArguments(
       depth++;
       opened.push(index);
       lists.push({ declares: nestedShifts && !completesType(tokens, index - 1) && !['!', '++', '--'].includes(tokens[index - 1]?.text ?? ''), defaults: false });
+    } else if (nestedShifts && /^>+=$/.test(text) && depth - text.length + 1 > (brackets.at(-1)?.depth ?? 0) &&
+      lists[depth - text.length]!.declares) {
+      // `<U extends A<B>=C>`의 `>=`는 안쪽 인수를 닫고 바깥 타입 매개변수의 기본값을 연다.
+      depth -= text.length - 1;
+      lists.splice(depth);
+      closedFrom = opened.splice(depth)[0] ?? -1;
+      lists.at(-1)!.defaults = true;
     } else if (text === '>' || (nestedShifts && (text === '>>' || text === '>>>'))) {
       // `nestedShifts`면 한 토큰인 `>>`·`>>>`가 중첩 제네릭을 두세 단계 닫는다. 안쪽 괄호 안의 `>`는 그 괄호 안에서
       // 연 제네릭만 닫는다 — 밖에서 연 `<`를 닫으면(`a < f(b > (c))`, `w < 10 … { x > (y) }`) 타입 인수가 아니다.
@@ -5189,7 +5258,7 @@ function collectPropertyApi(context: ScanContext, index: number): number {
   // 속성 자리(`.` 뒤)는 선언·패턴·키 이름이 될 수 없다 — 이름 자리는 대입·증감 대상뿐이다.
   const after = tokens[index + 1]?.text ?? '';
   const valueUse = !assignmentOperators.has(after) && !['++', '--'].includes(after) &&
-    !['++', '--'].includes(tokens[index - 3]?.text ?? '');
+    !isPrefixUpdate(tokens, index - 3);
   if (!traced) {
     if (valueUse) context.counts.untracedApiAccesses++;
     return index;
@@ -5886,8 +5955,23 @@ function returnTypeEnd(tokens: readonly JsToken[], start: number): number | unde
   return end !== undefined && tokens[end]!.text === '{' && dividesValues(tokens, start - 1) ? undefined : end;
 }
 
+/**
+ * 반환 타입(시작 위치 `start`)이 타입 술어(`name is T`, `asserts name is T`)면 `T`의 시작, `asserts name`이면 그 다음 위치다. 이름은 매개변수라
+ * `async`·`keyof` 같은 낱말도 접두사가 아니다. 술어가 아니면 `start`다. `async is => z`는 매개변수가 `is`인 화살표다.
+ */
+function predicateTypeStart(tokens: readonly JsToken[], start: number): number {
+  const named = (at: number) => (isBindingIdentifier(tokens[at]) || tokens[at]?.text === 'this' || scriptNames.has(tokens[at]?.text ?? '')) &&
+    !breaksBefore(tokens, at + 1);
+  const joins = (at: number) => named(at) && tokens[at + 1]?.text === 'is' && tokens[at + 2]?.text !== '=>';
+  if (joins(start)) return start + 2;
+  if (tokens[start]?.text !== 'asserts' || !named(start)) return start;
+  if (joins(start + 1)) return start + 3;
+  return named(start + 1) && ['{', '=>'].includes(tokens[start + 2]?.text ?? '') ? start + 2 : start;
+}
+
 /** returnTypeEnd의 판독이다. `(…):`가 값을 나누는 자리인지는 보지 않는다. */
-function returnTypeSpan(tokens: readonly JsToken[], start: number): number | undefined {
+function returnTypeSpan(tokens: readonly JsToken[], from: number): number | undefined {
+  const start = predicateTypeStart(tokens, from);
   let conditions = 0;
   let branches = 0;
   const limit = Math.min(tokens.length, start + TYPE_ARGUMENTS_TOKEN_LIMIT);
@@ -5900,7 +5984,8 @@ function returnTypeSpan(tokens: readonly JsToken[], start: number): number | und
     if (index > start && tokens[index - 1]!.text === 'async' && !['.', 'typeof'].includes(tokens[index - 2]!.text) &&
       (isBindingIdentifier(tokens[index]) || text === '(') && !assertionKeywords.has(text)) return undefined;
     // `typeof keyof {`의 `keyof`는 값의 이름이라 뒤의 `{`가 본문이다.
-    if (text === '(' || text === '[' || (text === '{' && typeLiteralOpeners.has(tokens[index - 1]?.text ?? '') && !completesType(tokens, index - 1))) {
+    if (text === '(' || text === '[' || (text === '{' && (index === start && start > from ? tokens[index - 1]!.text === 'is'
+      : typeLiteralOpeners.has(tokens[index - 1]?.text ?? '') && !completesType(tokens, index - 1)))) {
       const inner = findMatching(tokens, index, text, bracketPairs.get(text)!);
       if (inner === undefined) return undefined;
       index = inner;
@@ -6283,7 +6368,7 @@ function isNameOnlyPosition(
     (before === '*' && tokens[index - 2]?.text === 'function')) {
     return true;
   }
-  if (assignmentOperators.has(after) || ['++', '--'].includes(after) || ['++', '--'].includes(before)) return true;
+  if (assignmentOperators.has(after) || ['++', '--'].includes(after) || isPrefixUpdate(tokens, index - 1)) return true;
   if (after === ':' && (before === '{' || before === ',')) return true;
   if (after === '=>' || isArrowParameter(tokens, index)) return true;
   if ((before === '{' || before === ',') && ['=', ',', '}'].includes(after) && isEnumMemberName(tokens, index)) return true;

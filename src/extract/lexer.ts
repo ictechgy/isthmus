@@ -168,6 +168,13 @@ export function tokenizeJsSource(source: string): JsToken[] {
       push('template', start, startLine, startColumn, template.value);
       continue;
     }
+    // 비공개 이름(`#default`, `#C`)은 `#`까지 이름 하나다. 예약어나 바깥 바인딩과 철자가 같아도 관계없다.
+    const hidden = char === '#' ? readIdentifier(source, index + 1) : undefined;
+    if (hidden?.valid === true) {
+      index = hidden.end;
+      tokens.push({ kind: 'identifier', text: `#${hidden.name}`, offset: start, ...(hidden.escaped ? { end: index } : {}), line: startLine, column: startColumn });
+      continue;
+    }
     const word = readIdentifier(source, index);
     if (word !== undefined) {
       index = word.end;
