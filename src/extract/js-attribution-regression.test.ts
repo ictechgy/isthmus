@@ -1058,3 +1058,74 @@ test('클래스 멤버의 선택 표시는 뒤 메서드의 매개변수 가림�
     assert.deepEqual(heldMethods(`class K { label? = ${value}\n m(): void {} }`), ['s:C.run', 's:C.stop'], value);
   }
 });
+
+test('배열·쉼표식·객체 값의 삼항 ?는 줄이 바뀌어도 선택 표시가 아니다', () => {
+  for (const value of ['[0, a?\n 1:2][1]', '[a?\n 1:2, 3]', '[0, a?(1):2][1]', "{ a: b?\n 1:2 }['a']", "{ a: b?(1):2 }['a']", '(0, a?\n 1:2)']) {
+    assert.deepEqual(heldMethods(`const n = 2; [C.run < ${value}, n > (0)];`), ['s:C.stop'], value);
+  }
+  for (const type of ['{ a?\n get as(): number }', "{ ['a']?\n get as(): number }", '{ a?(): B }', '{ a?<T>(b: T): B }', "{ x: A\n ['a']?(): B }", '[a?: A, b?: B]', '[A?, B?]']) {
+    assert.deepEqual(heldMethods(`C.run<${type}>();`), ['s:C.run', 's:C.stop'], type);
+  }
+});
+
+test('typeof 뒤의 문맥 키워드는 타입 조회를 끝내는 값의 이름이다', () => {
+  for (const name of ['async', 'as', 'is', 'of', 'from', 'get', 'set', 'type', 'satisfies', 'keyof', 'readonly', 'infer', 'x.async', 'x.keyof']) {
+    const type = `{ a: typeof ${name}\n get as(): number }`;
+    assert.deepEqual(heldMethods(`C.run<${type}>();`), ['s:C.run', 's:C.stop'], name);
+    assert.deepEqual(heldMethods(`const L = C as Box<any, ${type}>; L.run = mock; C.run();`), ['s:C.stop'], name);
+    assert.deepEqual(heldMethods(`function g(C: any): typeof ${name} { C.run(); }`), ['s:C.stop'], name);
+    assert.deepEqual(heldMethods(`for (x as typeof ${name} of /C.run()/.source as any) {}`), ['s:C.stop'], name);
+  }
+  assert.deepEqual(heldMethods('C.run<{ a: async\n get as(): number }>();'), ['s:C.run', 's:C.stop']);
+});
+
+test('연산자나 값 뒤의 괄호는 화살표의 매개변수 목록이 아니다', () => {
+  const written = 'function f() {} (C || {}).run = mock; break; } C.run();';
+  for (const value of ['!(x)', '~(x)', '-(x)', 'typeof (x)', 'void (x)', 'a + (x)', 'a || (x)', 'a > (x)', 'g(x)', 'g<A>(x)', '!async (x)', '!((): y => 1)']) {
+    assert.deepEqual(heldMethods(`switch (true) { case true ? ${value} : y => 1: ${written}`), ['s:C.stop'], value);
+    assert.deepEqual(heldMethods(`switch (true) { case true ? ${value} : y => 1: { const L = C; L.run(); } break; }`), ['s:C.run', 's:C.stop'], value);
+  }
+  for (const value of ['(x): y => 1', 'async (x): y => 1', '<T,>(x): y => 1', 'a = (x): y => 1', '(x)', 'true ? (x): y => 1 : 2']) {
+    assert.deepEqual(heldMethods(`switch (true) { case ${value}: ${written}`), ['s:C.stop'], value);
+  }
+  // 식을 묶은 괄호 안의 실제 호출은 뒤 화살표의 매개변수가 아니다.
+  for (const value of ['(C.run()) : y => {}', '(C.run()) : async y => {}', '(b ? 1 : C.run()) : y => {}']) {
+    assert.deepEqual(heldMethods(`const v = a ? ${value};`), ['s:C.run', 's:C.stop'], value);
+  }
+});
+
+test('case 절의 반복과 클래스 필드의 비교 반복은 토큰을 선형으로 읽는다', { timeout: 30_000 }, () => {
+  const inputs = [
+    (size: number) => `const x = false; switch (true) { ${'case true ? !(x) : y => 1: '.repeat(size)}default: function f() {} (C || {}).run = mock; break; } C.run();`,
+    (size: number) => `switch (true) { ${'case true ? (x) : (y) => (z): '.repeat(size)}default: break; } C.run();`,
+    (size: number) => `switch (true) { ${'case (x): (y): T => (z); case a ? async (x): T => b : (c): '.repeat(size)}default: break; } C.run();`,
+    (size: number) => `class K { p = ${'a < '.repeat(size)}b\n ${'q = f<A>\n '.repeat(size)}}`,
+  ];
+  for (const input of inputs) {
+    const [small, large] = [64, 256].map((size) => tokenReads(`const C = NativeModules.C; ${input(size)}`)) as [number, number];
+    assert.ok(large < small * 5, `${input(1)}: ${small} -> ${large}`);
+  }
+});
+
+test('비교 연산자 뒤의 객체는 값이고, 선언 머리와 반환 타입의 > 뒤는 본문이다', () => {
+  for (const value of ['n > {}', 'n >\n{}', 'n < {}', 'n >= {}', 'n >> {}', 'n << {}', 'a < b > {}', 'n > { a: 1 }', 'n > function() {}', 'n > class {}']) {
+    assert.deepEqual(heldMethods(`const v = ${value}!\nfunction f() {} (C).run = mock; C.run();`), ['s:C.stop'], value);
+  }
+  for (const block of ['class Box<T> {}', 'class A extends B<C<D>> {}', 'class A implements B<C, D> {}', 'interface Box<T> {}', 'interface A extends B<C> {}', 'function g(): A<B> {}', 'function g<T>() {}', 'type T = A<B>\n{}']) {
+    assert.deepEqual(heldMethods(`${block}\n!\nfunction(x) { return { run: 1 }; }(C).run++; C.run();`), ['s:C.run', 's:C.stop'], block);
+  }
+});
+
+test('클래스 필드의 초기값은 완결된 단언 타입에서 끝나고 전위 연산자와 비교 뒤로 이어진다', () => {
+  for (const type of ['const', 'void', 'null', 'undefined', 'never', 'unknown', 'any', 'number', 'string', 'boolean', 'bigint', 'symbol', 'object', 'A | void', '() => void', 'A<void>', 'typeof async', 'A extends B ? C : void']) {
+    for (const name of ['m?', "['m']?", '#m?', 'm']) {
+      assert.deepEqual(heldMethods(`class K { label = [1] as ${type}\n ${name}(C: any): void { C.run(); } }`), ['s:C.stop'], `${type} ${name}`);
+    }
+  }
+  for (const value of ['x++', 'x!--', 'x!', 'f<A>', 'a > b', 'x satisfies void', '[0][0]++']) {
+    assert.deepEqual(heldMethods(`class K { p = ${value}\n m?(C: any): void { C.run(); } }`), ['s:C.stop'], value);
+  }
+  for (const value of ['++\n[0][0]', '--\nx.y', '!\nb', 'void\n0', 'typeof\nb', 'a >\nb', 'a <\nb', 'a +\nb', 'a -\nb', 'a as A >\nb', 'a ? b as A : void\n0']) {
+    assert.deepEqual(heldMethods(`class K { p = ${value} ? (C.run()) : keyof as { a: number } }`), ['s:C.run', 's:C.stop'], value);
+  }
+});

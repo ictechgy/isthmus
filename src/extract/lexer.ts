@@ -260,6 +260,8 @@ function endsLoopType(tokens: readonly JsToken[], opener: number, at: number): b
   const before = tokens[at - 1]!;
   // 점 뒤의 낱말은 한정 이름의 속성이다(`typeof item.is`).
   if (['.', '?.'].includes(before.text)) return true;
+  // `typeof` 뒤의 낱말은 값의 이름이다(`x as typeof keyof of xs`).
+  if (before.text === 'typeof' && !['.', '?.'].includes(tokens[at - 2]?.text ?? '')) return true;
   if (typeInfixes.has(text)) return at === opener + 1 || typePrefixes.has(before.text) || (before.kind === 'punct' && !typeEnds.has(before.text));
   return !typePrefixes.has(text);
 }

@@ -1100,17 +1100,16 @@ function balancedTypeArguments(tokens: readonly JsToken[], open: number): number
 function typeArgumentsEnd(tokens: readonly JsToken[], open: number, nestedShifts = false): number | undefined {
   const close = skipTypeArguments(tokens, open, nestedShifts);
   if (close === undefined) return undefined;
-  const levels = [{ conditions: 0, branches: 0 }];
+  const levels = [{ bracket: '', conditions: 0, branches: 0 }];
   for (let at = open + 1; at < close; at++) {
     const { text } = tokens[at]!;
     const level = levels.at(-1)!;
     const inner = levels.length > 1;
-    if (bracketPairs.has(text)) levels.push({ conditions: 0, branches: 0 });
+    if (bracketPairs.has(text)) levels.push({ bracket: text, conditions: 0, branches: 0 });
     else if (text === ')' || text === ']' || text === '}') levels.pop();
     else if (text === 'extends') level.conditions++;
     else if (text === '?') {
-      if (!completesType(tokens, at - 1) || (inner && (optionalMarkFollowers.has(tokens[at + 1]!.text) ||
-        (breaksBefore(tokens, at + 1) && startsTypeMember(tokens, at - 1))))) continue;
+      if (!completesType(tokens, at - 1) || (inner && marksOptional(tokens, at, level.bracket))) continue;
       if (--level.conditions < 0) return undefined;
       level.branches++;
     } else if (text === ':' && --level.branches < 0 && !inner) return undefined;
@@ -1118,8 +1117,23 @@ function typeArgumentsEnd(tokens: readonly JsToken[], open: number, nestedShifts
   return close;
 }
 
-/** 안쪽 괄호에서 선택 표시 `?` 뒤에 오는 토큰이다(`(a?: T)`, `[T?]`, `{ a?(): T }`). */
-const optionalMarkFollowers = new Set([':', ',', ')', ']', '}', ';', '(', '<']);
+/** 안쪽 괄호에서 선택 표시 `?` 뒤에 오는 토큰이다(`(a?: T)`, `[T?]`, `{ a?; b? }`). */
+const optionalMarkFollowers = new Set([':', ',', ')', ']', '}', ';']);
+
+/**
+ * 여는 괄호 `bracket` 바로 안의 `?`(위치 `mark`)가 삼항이 아니라 선택 표시인지 본다. 메서드(`a?()`·`a?<T>()`)와 줄바꿈으로 끝나는 멤버는
+ * 객체 타입에만 있고, 그때 `?` 앞은 멤버의 이름이다. 배열·쉼표식의 `[0, a?⏎1 : 2]`·`[a?(1) : 2]`는 삼항이다.
+ */
+function marksOptional(tokens: readonly JsToken[], mark: number, bracket: string): boolean {
+  if (optionalMarkFollowers.has(tokens[mark + 1]!.text)) return true;
+  if (bracket !== '{' || !(['(', '<'].includes(tokens[mark + 1]!.text) || breaksBefore(tokens, mark + 1))) return false;
+  return startsTypeMember(tokens, memberNameStart(tokens, mark - 1));
+}
+
+/** 위치 `end`에서 끝나는 멤버 이름의 시작이다. 계산 이름(`['a']`)은 여는 `[`다. */
+function memberNameStart(tokens: readonly JsToken[], end: number): number {
+  return tokens[end]?.text === ']' ? openingOf(tokens, end) ?? end : end;
+}
 
 /**
  * 값 식의 `<`(위치 `open`)가 타입 인수나 타입 매개변수(`make<A, B>(x)`, `` tag<A, B>`…` ``, `make<A, B>`, `<T, U>(x) => x`)를
@@ -1203,6 +1217,8 @@ const typeOperators = new Set(['keyof', 'unique', 'readonly', 'infer', 'asserts'
 function completesType(tokens: readonly JsToken[], at: number): boolean {
   const token = tokens[at];
   if (typePrefixWords.has(token?.text ?? '') && !['.', '?.'].includes(tokens[at - 1]?.text ?? '')) {
+    // `typeof` 뒤의 낱말은 값의 이름이라 타입 조회를 끝낸다(`typeof async`).
+    if (tokens[at - 1]?.text === 'typeof' && !['.', '?.'].includes(tokens[at - 2]?.text ?? '')) return true;
     // 뒤에 타입이 올 수 없는 연산자가 오면 그 낱말이 타입의 이름이다(`C as is === x`).
     const next = tokens[at + 1]?.text ?? '';
     if (token!.text === 'extends') return false;
@@ -1320,7 +1336,7 @@ function arrowBodyEnd(tokens: readonly JsToken[], from: number, ternary: boolean
       at = tokens[arrow + 1]?.text === '{' ? (findMatching(tokens, arrow + 1, '{', '}') ?? tokens.length) : arrow;
       continue;
     }
-    if (valueTerminators.has(text) || endsByLineBreak(tokens, from - 2, at, 0)) break;
+    if (valueTerminators.has(text) || startsClause(tokens[at]!) || endsByLineBreak(tokens, from - 2, at, 0)) break;
     if (text === '?') {
       ternaries++;
       marks.push({ at, kind: '?' });
@@ -1398,16 +1414,29 @@ function isLoopSeparator(tokens: readonly JsToken[], at: number): boolean {
 
 /**
  * 괄호로 끝난 매개변수 목록 뒤 `:`(위치 `colon`)가 화살표 함수의 반환 타입이면 그 `=>` 위치다. 삼항의 갈래에서는 화살표 뒤에
- * 삼항의 `:`가 또 있을 때만 그렇게 읽는다(TypeScript와 같은 규칙).
+ * 삼항의 `:`가 또 있을 때만 그렇게 읽는다(TypeScript와 같은 규칙). 연산자 뒤의 괄호(`!(x) : y => 1`)는 매개변수 목록이 아니다.
  */
 function returnTypedArrow(tokens: readonly JsToken[], colon: number, ternary: boolean): number | undefined {
   if (tokens[colon]?.text !== ':' || tokens[colon - 1]?.text !== ')') return undefined;
   const open = openingOf(tokens, colon - 1);
-  const head = tokens[open === undefined ? -1 : open - 1];
-  if (open === undefined || isOperandEnd(head) || (isBindingIdentifier(head) && head!.text !== 'async') || !isParameterList(tokens, open, colon - 1)) return undefined;
+  if (open === undefined || !startsArrow(tokens, open) || !isParameterList(tokens, open, colon - 1)) return undefined;
   const arrow = returnTypeEnd(tokens, colon + 1);
   if (arrow === undefined || tokens[arrow]?.text !== '=>') return undefined;
   return !ternary || tokens[arrowBodyEnd(tokens, arrow + 1, true)]?.text === ':' ? arrow : undefined;
+}
+
+/**
+ * 괄호(위치 `open`)가 화살표 함수의 매개변수 목록이 올 자리에 있는지 본다. 화살표는 대입식이라 앞의 `async`·타입 매개변수를 뺀 자리에
+ * 대입·구분 기호나 문장의 시작이 와야 한다. 값·이름 뒤의 괄호는 호출이고, 단항·이항 연산자 뒤의 괄호는 피연산자다.
+ */
+function startsArrow(tokens: readonly JsToken[], open: number): boolean {
+  let start = /^>+$/.test(tokens[open - 1]?.text ?? '') ? typeParametersOpen(tokens, open - 1) ?? open : open;
+  if (tokens[start - 1]?.text === 'async' && !breaksBefore(tokens, start)) start--;
+  const before = tokens[start - 1];
+  if (before === undefined || arrowHeadPredecessors.has(before.text) || ['?', '...'].includes(before.text)) return true;
+  if (['++', '--'].includes(before.text)) return breaksBefore(tokens, start);
+  return (before.kind === 'keyword' && before.text !== 'async' && (arrowHeadKeywords.has(before.text) || before.text === 'case')) || isLoopSeparator(tokens, start - 1) ||
+    closesControlHead(tokens, start - 1);
 }
 
 /** 예약어가 아니라 바인딩 이름으로도 쓸 수 있는데 lexer가 키워드로 나누는 낱말이다. */
@@ -1426,6 +1455,7 @@ function isParameterList(tokens: readonly JsToken[], open: number, close: number
     if (pattern === ')' || (pattern === undefined && !isBindingIdentifier(tokens[at]) && tokens[at]!.text !== 'this')) return false;
     at = pattern === undefined ? at + 1 : (findMatching(tokens, at, tokens[at]!.text, pattern) ?? close) + 1;
     if (at < close && ![',', ':', '=', '?'].includes(tokens[at]!.text)) return false;
+    if (at < close && tokens[at]!.text === '?' && ![',', ':', '=', ')'].includes(tokens[at + 1]!.text)) return false;
     for (; at < close && tokens[at]!.text !== ','; at++) {
       const pair = bracketPairs.get(tokens[at]!.text);
       if (pair !== undefined) at = findMatching(tokens, at, tokens[at]!.text, pair) ?? close;
@@ -2357,8 +2387,33 @@ function closesValue(tokens: readonly JsToken[], close: number): boolean {
   const open = openingOf(tokens, close);
   const before = tokens[(open ?? 0) - 1]?.text ?? '';
   if (open === undefined || before === '=>' || (before === '!' && breaksBefore(tokens, open))) return false;
-  return (expressionPrefixes.has(before) || assignmentOperators.has(before) || binaryOnlyOperators.has(before) || before === '<' || before === '/') &&
+  if (/^>+$/.test(before)) return !closesDeclaredType(tokens, open - 1);
+  return (expressionPrefixes.has(before) || assignmentOperators.has(before) || binaryOnlyOperators.has(before) || ['<', '<<', '/'].includes(before)) &&
     (before === '!' || !startsDeclaration(tokens, open));
+}
+
+/**
+ * `{` 바로 앞의 `>`(위치 `close`)가 비교·시프트 연산자(`n > {}`)가 아니라 타입을 닫는지 본다 — 클래스·인터페이스의 머리, 함수의 반환
+ * 타입, 줄바꿈으로 끝난 타입 인수(`type T = A<B>⏎{}`)다. 뒤의 `{`는 본문이나 블록이다.
+ */
+function closesDeclaredType(tokens: readonly JsToken[], close: number): boolean {
+  if (typeBodyOpens(tokens).has(close + 1) || returnTypeParamsClose(tokens, close + 1) !== undefined) return true;
+  const open = breaksBefore(tokens, close + 1) ? typeParametersOpen(tokens, close) : undefined;
+  return open !== undefined && balancedTypeArguments(tokens, open) === close;
+}
+
+/** 토큰 열마다 한 번 만든, 클래스·인터페이스 본문의 여는 `{` 위치다. */
+const typeBodyTables = new WeakMap<readonly JsToken[], ReadonlySet<number>>();
+
+/** 클래스·인터페이스 본문의 여는 `{` 위치다. */
+function typeBodyOpens(tokens: readonly JsToken[]): ReadonlySet<number> {
+  let opens = typeBodyTables.get(tokens);
+  if (opens === undefined) {
+    opens = new Set(tokens.flatMap(({ kind, text }, at) => ((kind === 'keyword' && text === 'class') ||
+      (text === 'interface' && isBindingIdentifier(tokens[at + 1]) && !breaksBefore(tokens, at + 1)) ? [classBodyOpen(tokens, at) ?? -1] : [])));
+    typeBodyTables.set(tokens, opens);
+  }
+  return opens;
 }
 
 /**
@@ -2393,12 +2448,18 @@ function insideSwitch(tokens: readonly JsToken[], at: number): boolean {
   return keyword?.kind === 'keyword' && keyword.text === 'switch';
 }
 
+/** 토큰이 `switch`의 절을 시작하는 `case`·`default`인지 본다. 속성 이름은 어휘 분석이 이름으로 읽는다. */
+function startsClause({ kind, text }: JsToken): boolean {
+  return kind === 'keyword' && (text === 'case' || text === 'default');
+}
+
 /** `case`(위치 `at`)의 식을 끝내는 `:` 위치다. 삼항의 `:`는 그 `?`와 짝짓고, 함수·화살표의 반환 타입 `:`는 본문까지 지난다. */
 function caseColon(tokens: readonly JsToken[], at: number): number | undefined {
   let ternaries = 0;
   for (let cursor = at + 1; cursor < tokens.length; cursor++) {
     const { kind, text } = tokens[cursor]!;
-    if (text === ';' || text === '}') return undefined;
+    // 같은 깊이의 다음 절까지 `:`가 없으면 끝을 알 수 없다. 뒤 절을 거듭 훑지 않는다.
+    if (text === ';' || text === '}' || startsClause(tokens[cursor]!)) return undefined;
     if (text === '?') ternaries++;
     else if (text === ':') {
       const arrow = returnTypedArrow(tokens, cursor, ternaries > 0);
@@ -2457,7 +2518,7 @@ function arrowTypeParametersOpen(tokens: readonly JsToken[], close: number): num
 /** 위치 `colon`의 `:`가 매개변수 목록과 `=>` 사이의 반환 타입을 여는지 본다. */
 function opensArrowType(tokens: readonly JsToken[], colon: number): boolean {
   const open = tokens[colon - 1]?.text === ')' ? openingOf(tokens, colon - 1) : undefined;
-  return open !== undefined && isParameterList(tokens, open, colon - 1) && tokens[returnTypeSpan(tokens, colon + 1) ?? -1]?.text === '=>';
+  return open !== undefined && startsArrow(tokens, open) && isParameterList(tokens, open, colon - 1) && tokens[returnTypeSpan(tokens, colon + 1) ?? -1]?.text === '=>';
 }
 
 /** 앞에 오면 그 `?`가 삼항이 아니라 Flow의 `?T`인 토큰이다. */
@@ -2708,11 +2769,40 @@ function classFieldHeads(tokens: readonly JsToken[]): ReadonlySet<number> {
     const open = token.kind === 'keyword' && token.text === 'class' ? classBodyOpen(tokens, index) : undefined;
     const close = open === undefined ? undefined : findMatching(tokens, open, '{', '}');
     let head = true;
+    // 초기값에서 지금 읽는 단언의 타입, 아직 닫히지 않은 `<`, 타입 인수를 닫은 마지막 `>`다.
+    let asserted: { conditions: number; branches: number } | undefined;
+    let angles: number[] = [];
+    let closed = -1;
     for (let at = open === undefined ? 0 : open + 1; close !== undefined && at < close; at++) {
       const { text } = tokens[at]!;
-      if (text === ';' || (!head && startsClassMember(tokens, at))) head = true;
+      if (text === ';' || (!head && startsClassMember(tokens, at, asserted !== undefined, closed))) head = true;
       else if (text === '=') head = false;
       if (head) found.add(at);
+      if (head || text === '=') {
+        asserted = undefined;
+        angles = [];
+      } else if (assertionKeywords.has(text) && !breaksBefore(tokens, at) && endsInitializer(tokens, at - 1, asserted !== undefined, closed)) asserted = { conditions: 0, branches: 0 };
+      else if (asserted !== undefined) {
+        if (text === 'extends') asserted.conditions++;
+        else if (text === '?' && asserted.conditions > 0) {
+          asserted.conditions--;
+          asserted.branches++;
+        } else if (text === ':' && asserted.branches > 0) asserted.branches--;
+        else if (valueSeparators.has(text) || (assertionOperators.has(text) && text !== '(' && completesType(tokens, at - 1))) asserted = undefined;
+      }
+      if (!head && typeOpeners.has(text)) {
+        const angle = asserted === undefined ? undefined : balancedTypeArguments(tokens, at);
+        if (angle !== undefined && angle < close) {
+          at = closed = angle;
+          continue;
+        }
+        asserted = undefined;
+        for (let count = text.length; count > 0; count--) angles.push(at);
+      } else if (!head && /^>+$/.test(text)) {
+        // 줄 끝의 `>`는 짝인 `<`부터 타입 인수로 읽힐 때만 식을 끝낸다(`f<A>⏎`). 아니면 비교다.
+        const opened = angles.splice(-text.length)[0];
+        if (opened !== undefined && breaksBefore(tokens, at + 1) && balancedTypeArguments(tokens, opened) === at) closed = at;
+      }
       // 메서드의 타입 매개변수와 필드 타입의 인수는 한 덩어리다. 그 안의 기본값 `=`는 초기값이 아니다.
       const end = head && text === '<' ? typeParametersEnd(tokens, at) : undefined;
       if (end !== undefined && end < close) {
@@ -2731,18 +2821,42 @@ function classFieldHeads(tokens: readonly JsToken[]): ReadonlySet<number> {
   return heads;
 }
 
-/** 필드 초기값 뒤 위치 `at`에서 줄바꿈으로 새 멤버가 시작되는지 본다. */
-function startsClassMember(tokens: readonly JsToken[], at: number): boolean {
-  const previous = tokens[at - 1];
-  if (!breaksBefore(tokens, at)) return false;
+/**
+ * 필드 초기값 뒤 위치 `at`에서 줄바꿈으로 새 멤버가 시작되는지 본다. `asserted`는 앞이 단언의 타입인지, `closed`는 타입 인수를 닫은 `>`다.
+ */
+function startsClassMember(tokens: readonly JsToken[], at: number, asserted: boolean, closed: number): boolean {
+  if (!breaksBefore(tokens, at) || !endsInitializer(tokens, at - 1, asserted, closed)) return false;
   // 화살표 함수의 블록 본문 뒤에는 연산도 접근도, 후위 증감과 단언의 타입 뒤에는 접근도 오지 않는다. 다음 줄의 `[`·`*`는 계산 이름과
   // 제너레이터다.
-  const before = tokens[(previous!.text === '}' ? openingOf(tokens, at - 1) ?? 0 : at - 1) - 1]?.text ?? '';
-  if (previous!.text === '}' && before === '=>' && ['[', '*'].includes(tokens[at]!.text)) return true;
-  if (tokens[at]!.text === '[' && (['++', '--'].includes(previous!.text) || assertionKeywords.has(before))) return true;
-  return !expressionContinuations.has(tokens[at]!.text) &&
-    (isOperandEnd(previous) || isBindingIdentifier(previous) || typeClosers.has(previous!.text) || ['!', '++', '--'].includes(previous!.text) ||
-      (previous!.kind === 'other' && /^\/./.test(previous!.text)));
+  const previous = tokens[at - 1]!.text;
+  if (previous === '}' && ['[', '*'].includes(tokens[at]!.text) && tokens[(openingOf(tokens, at - 1) ?? 0) - 1]?.text === '=>') return true;
+  if (tokens[at]!.text === '[' && (asserted || ['++', '--'].includes(previous))) return true;
+  return !expressionContinuations.has(tokens[at]!.text);
+}
+
+/**
+ * 필드 초기값의 식이나 단언의 타입이 위치 `end`에서 끝날 수 있는지 본다. 전위 연산자(`++`·`!`·`void`)와 비교의 `>`는 다음 줄의
+ * 피연산자로 이어진다.
+ */
+function endsInitializer(tokens: readonly JsToken[], end: number, asserted: boolean, closed: number): boolean {
+  const { kind, text } = tokens[end]!;
+  if (/^>+$/.test(text)) return end === closed;
+  if (text === '++' || text === '--') return isPostfixUpdate(tokens, end);
+  if (text === '!') {
+    let operand = end;
+    while (tokens[operand]!.text === '!' && !breaksBefore(tokens, operand)) operand--;
+    return operand < end && tokens[operand]!.text !== '!' && endsInitializer(tokens, operand, asserted, closed);
+  }
+  return isOperandEnd(tokens[end]) || isBindingIdentifier(tokens[end]) || text === '}' || (kind === 'other' && /^\/./.test(text)) ||
+    (asserted && (plainTypeNames.has(text) || completesType(tokens, end)));
+}
+
+/** 위치 `at`의 `++`·`--`가 앞 값에 붙은 후위 연산인지 본다. 전위 연산은 다음 줄의 피연산자로도 이어진다. */
+function isPostfixUpdate(tokens: readonly JsToken[], at: number): boolean {
+  let operand = at - 1;
+  let joined = !breaksBefore(tokens, at);
+  while (joined && tokens[operand]?.text === '!') joined = !breaksBefore(tokens, operand--);
+  return joined && (isOperandEnd(tokens[operand]) || isBindingIdentifier(tokens[operand]));
 }
 
 /** 위치 `keyword`의 `class`가 여는 본문 `{`다. 타입 인수와 상속절 안의 중괄호는 지난다. 클래스가 아니면 undefined다. */
@@ -3674,7 +3788,7 @@ function endsByLineBreak(tokens: readonly JsToken[], start: number, index: numbe
     return false;
   }
   // 피연산자 뒤의 `!`는 TS non-null 후위 연산이고, `as const`의 `const`는 단언의 끝이다.
-  const operandEnd = isOperandEnd(previous) || isContextualName(tokens, index - 1) || ['}', '++', '--'].includes(previous.text) ||
+  const operandEnd = isOperandEnd(previous) || isContextualName(tokens, index - 1) || previous.text === '}' || (['++', '--'].includes(previous.text) && isPostfixUpdate(tokens, index - 1)) ||
     (previous.text === '!' && isOperandEnd(tokens[index - 2])) ||
     (previous.text === 'const' && tokens[index - 2]?.text === 'as');
   return operandEnd && tokens[index]!.text !== ',' && !expressionContinuations.has(tokens[index]!.text);
@@ -4608,17 +4722,20 @@ function namesTypeMember(tokens: readonly JsToken[], at: number): boolean {
 
 /**
  * 객체 타입 바로 안의 위치 `name`이 멤버가 시작될 자리인지 본다. 줄바꿈은 앞 멤버가 끝난 뒤에만 새 멤버를 시작한다. 타입 없는 선택
- * 멤버(`a?⏎get as()`)와 `as`·`is`라는 이름의 타입(`a: as⏎get as()`)으로 끝난 멤버도 끝난 멤버다.
+ * 멤버(`a?⏎get as()`)와 `as`·`async`라는 이름의 타입(`a: as⏎get as()`)으로 끝난 멤버도 끝난 멤버다.
  */
 function startsTypeMember(tokens: readonly JsToken[], name: number): boolean {
   let start = name;
-  for (; !['{', ';', ','].includes(tokens[start - 1]?.text ?? ''); start -= 2) {
+  for (; !['{', ';', ','].includes(tokens[start - 1]?.text ?? ''); start = memberNameStart(tokens, start - 2)) {
     if (!breaksBefore(tokens, start)) return false;
     const last = tokens[start - 1]!.text;
-    if (last !== '?') return completesType(tokens, start - 1) || (['as', 'satisfies', 'is'].includes(last) && !completesType(tokens, start - 2));
+    if (last !== '?') return completesType(tokens, start - 1) || (typeNameWords.has(last) && !completesType(tokens, start - 2));
   }
   return true;
 }
+
+/** 뒤에 줄바꿈이 오면 접두사나 연산자가 아니라 타입의 이름인 낱말이다. */
+const typeNameWords = new Set(['as', 'satisfies', 'is', 'async', 'asserts']);
 
 /** 위치 `at`이 타입 안에서 `.`로 이어질 수 있는 이름이나 `import(…)`의 끝인지 본다. 리터럴과 `this` 타입은 멤버를 갖지 않는다. */
 function namesType(tokens: readonly JsToken[], at: number): boolean {
@@ -5652,6 +5769,8 @@ function classBody(tokens: readonly JsToken[], index: number): { open: number; c
  */
 function arrowParameterKind(tokens: readonly JsToken[], open: number, returnType: boolean): 'function' | 'ambiguous' | 'none' {
   if (!returnType) return 'function';
+  // `a ? (f()) : e => {…}`의 괄호는 식을 묶는다.
+  if (!isParameterList(tokens, open, findMatching(tokens, open, '(', ')') ?? open)) return 'none';
   let start = open;
   if (tokens[open - 1]?.text === '>' || tokens[open - 1]?.text === '>>') start = typeParametersOpen(tokens, open - 1) ?? open;
   const before = tokens[start - 1];
@@ -5751,7 +5870,7 @@ function bodyAfterParameters(
 }
 
 /** 타입에 올 수 없는 키워드다 — 반환 타입 주석으로 읽던 구간이 값 식(삼항 갈래의 함수식 등)이면 여기서 멈춘다. */
-const valueOnlyKeywords = new Set(['function', 'class', 'return', 'var', 'let', 'const']);
+const valueOnlyKeywords = new Set(['function', 'class', 'return', 'var', 'let', 'const', 'case', 'default']);
 
 /** 완결된 타입 뒤에 오면 타입이 아니라 값 식인 연산자다. Flow의 `%checks`는 타입 뒤에 올 수 있어 `%`는 뺀다. */
 const returnTypeStops = new Set(['&&', '||', '??', '?.', ...[...assertionOperators].filter((text) => text !== '%' && text !== '(')]);
@@ -5777,7 +5896,11 @@ function returnTypeSpan(tokens: readonly JsToken[], start: number): number | und
     // 완결된 타입 뒤 ASI 줄바꿈에서 주석이 끝난다 — 세미콜론 없는 오버로드·추상 시그니처(`open(x): void` 다음 줄
     // 메서드)를 건너 다음 메서드의 `{`를 이 목록의 본문으로 읽지 않는다. 다음 줄 `{`(올맨 스타일 본문)만 이어 본다.
     if (index > start && text !== '{' && endsTypeByLineBreak(tokens, index)) return undefined;
-    if (text === '(' || text === '[' || (text === '{' && typeLiteralOpeners.has(tokens[index - 1]?.text ?? ''))) {
+    // `async`는 타입의 이름일 수는 있어도 접두사는 아니다. 뒤에 이름이나 괄호가 이어지면 값인 화살표다(`a ? (x) : async y => z`).
+    if (index > start && tokens[index - 1]!.text === 'async' && !['.', 'typeof'].includes(tokens[index - 2]!.text) &&
+      (isBindingIdentifier(tokens[index]) || text === '(') && !assertionKeywords.has(text)) return undefined;
+    // `typeof keyof {`의 `keyof`는 값의 이름이라 뒤의 `{`가 본문이다.
+    if (text === '(' || text === '[' || (text === '{' && typeLiteralOpeners.has(tokens[index - 1]?.text ?? '') && !completesType(tokens, index - 1))) {
       const inner = findMatching(tokens, index, text, bracketPairs.get(text)!);
       if (inner === undefined) return undefined;
       index = inner;
