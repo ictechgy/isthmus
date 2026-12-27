@@ -444,6 +444,25 @@ test('workspace link: 계약 측만 미결이면 이미 판정한 선언 측을 
   assert.deepEqual(reasons([contract('/unrelated', { service: 'a' }), contract('/{}/end', { service: 's2' })]), [1_000, 1_000]);
 });
 
+test('workspace link: 계약 측만 미결인 호출은 동적 선언 범위를 다시 비교하지 않는다', () => {
+  const extra = { authority: 'api.example.com', pathAnchor: 'root' };
+  const paths = [...Array.from({ length: 1_000 }, (_, index) => `/a${index}/end`), '/pending'];
+  const contract = (path: string, more: Record<string, unknown> = {}) => fact('route-contract', 'GET', path, more);
+  const scoped = Array.from({ length: 1_800 }, (_, index) => ({ ...decl('GET', '/x', { service: 'b' }), channel: null, dynamic: true,
+    dynamicScope: { templates: ['/{}/end'] }, location: { path: `src/dynamic${index}.ts`, line: 1, column: 1 } }));
+  const workspace = parseWorkspaceManifest({ format: 'isthmus-workspace', version: 1,
+    members: [{ name: 'api', project: '/work/example', revision: 'r1', documents: ['server.json', 'spec.json'] },
+      { name: 'app', project: '/work/example', revision: 'r1', documents: ['client.json'] }],
+    links: [{ name: 'app-api', client: 'app', server: 'api', match: { hosts: ['api.example.com'] } }] });
+  const snapshot = (decls: unknown[], contracts: unknown[]) => ({ workspace, documents: new Map([['server.json', server(decls)],
+    ['spec.json', document('openapi', ['server'], contracts)], ['client.json', client(...paths.map((path) => call('GET', path, extra)))]]) });
+  const { findings } = createHttpWorkspaceDiff(snapshot(paths.map((path) => decl('GET', path)), paths.slice(0, -1).map((path) => contract(path))),
+    snapshot([decl('GET', '/{}/end', { service: 'a' }), ...scoped], [contract('/unrelated', { service: 'a' })]));
+  const declared = findings.filter((finding) => finding.side === 'decl').flatMap((finding) => finding.calls ?? []);
+  assert.deepEqual(declared.filter(({ reasons }) => !(reasons ?? []).includes('after-service-ambiguous')).map(({ call: { route } }) => route!.template), ['/pending']);
+  assert.equal(declared.length, 1_001);
+});
+
 test('길이가 맞지 않는 방문의 나머지는 색인이 바뀌어도 공유 예산에 이어진다', () => {
   const declaration = { id: 0, template: '/end', segments: [{ kind: 'literal', value: 'end' }], method: 'GET', anchor: 'root',
     caseInsensitive: false, catchAllPrefix: false, constraints: new Map() } as const;

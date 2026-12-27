@@ -298,9 +298,9 @@ function buildLinkScope(
         }
         continue;
       }
-      const evaluates = (side: 'decl' | 'contract') => rule.evaluates?.(endpoint, side) ?? true;
-      calls.push(matchCall(fact, endpoint, declScanned && evaluates('decl') ? declIndex : undefined,
-        contractDocuments > 0 && evaluates('contract') ? contractIndex : undefined, serverScopes, dynamic));
+      const sides = { decl: rule.evaluates?.(endpoint, 'decl') ?? true, contract: rule.evaluates?.(endpoint, 'contract') ?? true };
+      calls.push(matchCall(fact, endpoint, declScanned && sides.decl ? declIndex : undefined,
+        contractDocuments > 0 && sides.contract ? contractIndex : undefined, serverScopes, dynamic, sides));
     }
   }
   return {
@@ -626,6 +626,7 @@ function matchCall(
   contractIndex: RouteIndex | undefined,
   serverScopes: RouteLimitationScopeIndex,
   dynamic: DynamicGaps,
+  sides: { readonly decl: boolean; readonly contract: boolean } = { decl: true, contract: true },
 ): RouteCallResult {
   const parsed = parseRouteTemplate(fact.channel as string);
   // 파서가 이미 검증한 템플릿이라 실패하면 내부 불변 위반이다.
@@ -652,8 +653,8 @@ function matchCall(
     ...(decl === undefined ? {} : { decl }),
     ...(contract === undefined ? {} : { contract }),
     serverLimitations: unbound ? serverScopes.applicable({ ...probe, side: 'call' }) : serverScopes.messages,
-    dynamicDeclGap: applies(dynamic.decls),
-    dynamicContractGap: applies(dynamic.contracts),
+    dynamicDeclGap: sides.decl && applies(dynamic.decls),
+    dynamicContractGap: sides.contract && applies(dynamic.contracts),
     baseDeclGap: isUnbound(decl) && dynamic.baseDecls.applicable({ ...probe, side: 'call' }).length > 0,
     baseContractGap: isUnbound(contract) && dynamic.baseContracts.applicable({ ...probe, side: 'call' }).length > 0,
   };
