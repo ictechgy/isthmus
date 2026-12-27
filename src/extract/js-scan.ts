@@ -193,10 +193,10 @@ interface SuspendedDeclaration {
 
 /** 선언 패턴의 본문 사이에서 건너뛰며 재대입만 반영할 구간이다. */
 interface PatternJump {
-  /** 이어 읽을 위치다. */
+  /** 건너뛰는 동안 재대입만 반영할 구간이다(실행 순서). */
+  readonly notes: readonly TokenRange[];
+  /** 이어 읽을 위치다. 중첩 패턴보다 상위 기본값을 먼저 읽으므로 지금보다 앞일 수 있다. */
   readonly to: number;
-  /** 패턴이 선언한 이름의 위치다. 재대입이 아니다. */
-  readonly bindings: ReadonlySet<number>;
 }
 
 /**
@@ -358,7 +358,7 @@ interface ScanContext {
   moduleBindings: ReadonlyMap<string, BoundName>;
   /** 바깥 순회가 본문을 읽는 동안 멈춘 선언문 더미다(닫는 위치가 안쪽일수록 위). */
   readonly suspendedDeclarations: SuspendedDeclaration[];
-  /** 바깥 순회가 선언 패턴 안의 본문만 읽도록 건너뛸 구간이다(지금 위치 → 다음에 읽을 위치와 패턴이 선언한 이름의 위치). */
+  /** 바깥 순회가 선언 패턴 안의 본문만 읽도록 건너뛸 구간이다(지금 위치 → 재대입을 반영할 구간과 다음에 읽을 위치). */
   readonly patternJumps: Map<number, PatternJump>;
   readonly imports: ScannedImport[];
   /**
@@ -844,7 +844,7 @@ function otherModuleRequire(context: ScanContext, name: string, origin: Registry
  * 읽지 않으므로(`var` 재선언 앞의 접근은 실제로 레지스트리일 수 있다) 조용히 사라지지 않게 한다.
  */
 function replayRegistryEvents(context: ScanContext): ScopedBindingTable {
-  const table = new ScopedBindingTable();
+  const table = new ScopedBindingTable(true);
   let registryDeclarations = 0;
   context.registryEvents.forEach((event) => {
     if (event.kind === 'invalidate') {
@@ -1201,6 +1201,8 @@ function completesType(tokens: readonly JsToken[], at: number): boolean {
     const next = tokens[at + 1]?.text ?? '';
     if (token!.text === 'extends') return false;
     if (binaryOnlyOperators.has(next)) return true;
+    // 뒤에 단언이 이어지면 타입이 시작될 자리의 낱말만 이름이다(`A extends B ? C : is as T`).
+    if (assertionKeywords.has(next)) return !isOperandEnd(tokens[at - 1]) || typePrefixWords.has(tokens[at - 1]!.text);
     if (next !== '?' && (next === '(' || !assertionOperators.has(next))) return false;
     // 타입에는 `async` 접두어가 없다. 다른 낱말은 타입이 시작될 자리에 있을 때 이름이다(`T extends is ? A : B`). 앞에 이름이
     // 있으면 접두어다(`x is ?T`).
@@ -1218,7 +1220,7 @@ function typeAnglesEnd(tokens: readonly JsToken[], from: number, open: number): 
   const previous = tokens[open - 1];
   const starts = open === from || !completesType(tokens, open - 1);
   const named = isBindingIdentifier(previous) && previous!.line === tokens[open]!.line &&
-    (!plainTypeNames.has(previous!.text) || tokens[open - 2]?.text === '.');
+    (!plainTypeNames.has(previous!.text) || ['.', 'typeof'].includes(tokens[open - 2]?.text ?? ''));
   if (!starts && !named) return undefined;
   const close = balancedTypeArguments(tokens, open);
   if (close === undefined || !starts || tokens[close + 1]?.text !== '(') return close;
@@ -1242,6 +1244,9 @@ function assertionEnd(tokens: readonly JsToken[], from: number): number {
 /** 토큰 열마다 읽은 단언 타입의 시작 → 다음 위치다. */
 const assertionEndTables = new WeakMap<readonly JsToken[], Map<number, number>>();
 
+/** 단언의 조건 타입이 쓴 `:`이다. 뒤의 이름은 값이 아니다. */
+const typeColons = new WeakSet<JsToken>();
+
 /** assertionEnd의 판독이다. 지나온 뒤 단언의 타입 시작을 `starts`에 더하고, 그중 이미 읽은 것이 있으면 `known`의 끝을 쓴다. */
 function readAssertionEnd(tokens: readonly JsToken[], from: number, starts: number[], known: ReadonlyMap<number, number>): number {
   let conditions = 0;
@@ -1256,6 +1261,7 @@ function readAssertionEnd(tokens: readonly JsToken[], from: number, starts: numb
     }
     if (text === ':' && branches > 0) {
       branches--;
+      typeColons.add(tokens[at]!);
       continue;
     }
     if (text === ',' || valueSeparators.has(text) || (at > from && endsTypeByLineBreak(tokens, at)) || isLoopSeparator(tokens, at)) return at;
@@ -1405,16 +1411,17 @@ function isParameterList(tokens: readonly JsToken[], open: number, close: number
 /**
  * 위치 `start`에서 시작하는 식이 낼 수 있는 값의 경로를 모두 읽는다. 괄호, `await`, 정적 대괄호 접근(`RN['X']`), TS 단언과
  * non-null, Babel·TS의 import 변환 호출을 지난다. `||`·`??`·삼항은 갈래마다 읽고, 대입식의 값은 왼쪽의 옛 값이 아니라 오른쪽
- * 식이다. `grouped`면 괄호 안의 식이라 쉼표식까지 읽는다. `onAssigned`는 식 전체가 대입의 연쇄(`a = b = 식`, `a = (b = 식)`)일 때 오른쪽 식의 위치를 받고, 이미 읽은 식이면 그 결과를 준다.
+ * 식이다. `receiver`면 멤버를 쓸 객체를 감싼 괄호
+ * 안의 식이라 쉼표식까지 읽고, 결과가 되지 않는 피연산자는 들어가지 않는다. `onAssigned`는 식 전체가 대입의 연쇄(`a = b = 식`, `a = (b = 식)`)일 때 오른쪽 식의 위치를 받고, 이미 읽은 식이면 그 결과를 준다.
  * 깊은 중첩에서도 호출 스택을 쓰지 않는다.
  */
 function readValuePaths(context: ScanContext, start: number,
-  onAssigned: (expression: number) => readonly ValuePath[] | undefined, grouped = false): readonly ValuePath[] {
+  onAssigned: (expression: number) => readonly ValuePath[] | undefined, receiver = false): readonly ValuePath[] {
   const { tokens } = context;
   const found: { readonly base: number; readonly members: readonly string[] | undefined; readonly result: boolean; readonly leading: boolean }[] = [];
   // 식이 경로 하나가 아니라 여러 값·호출·연산으로 되어 있는지다.
   let composite = false;
-  const pending: PendingValue[] = [{ at: start, members: [], result: true, leading: true, grouped }];
+  const pending: PendingValue[] = [{ at: start, members: [], result: true, leading: true, grouped: receiver }];
   for (let item = pending.pop(); item !== undefined; item = pending.pop()) {
     const operands: { at: number; group: boolean; members: readonly string[] | undefined; result: boolean; leading: boolean }[] = [];
     // 이 식의 값이 전체 식의 값과 같은지다. 뒤에 쉼표식이 오는 괄호는 아니다.
@@ -1505,6 +1512,7 @@ function readValuePaths(context: ScanContext, start: number,
       composite = true;
     }
     for (const operand of operands) {
+      if (receiver && !operand.result) continue;
       const value = { members: joinMembers(operand.members, item.members), result: item.result && operand.result, leading: operand.leading };
       if (operand.group) pending.push({ at: operand.at, ...value, grouped: true });
       else found.push({ base: operand.at, ...value });
@@ -1633,7 +1641,7 @@ class ValueFlows {
   #table(name: string): ScopedBindingTable {
     const known = this.#tables.get(name);
     if (known !== undefined) return known;
-    const table = new ScopedBindingTable();
+    const table = new ScopedBindingTable(true);
     for (const event of this.#context.bindingEvents.get(name) ?? []) {
       if (event.kind !== 'declare') continue;
       const { shadow } = event.input;
@@ -1759,8 +1767,7 @@ function withAliasWrites(context: ScanContext, flows: ValueFlows, writes: readon
         for (const { base, members } of flows.aliasSources(name, key)) {
           if (++steps > ALIAS_WALK_LIMIT) break;
           const path = [...members, ...item.path];
-          // `NativeModules.모듈.메서드`에 모듈 객체와 `default`를 더한 것보다 긴 경로는 메서드를 바꾸지 않는다.
-          if (path.length <= 4) pending.push({ base, path });
+          if (path.length <= MAX_WRITE_MEMBERS) pending.push({ base, path });
         }
       }
       if (steps > ALIAS_WALK_LIMIT) {
@@ -1790,6 +1797,9 @@ interface PropertyWrite {
   readonly path: readonly string[];
 }
 
+/** `NativeModules.모듈.메서드`에 모듈 객체와 `default`를 더한 길이다. 더 긴 경로의 쓰기는 메서드를 바꾸지 않는다. */
+const MAX_WRITE_MEMBERS = 4;
+
 /** 파일의 멤버 경로 쓰기를 모은다. 경로마다 첫 식별자에서 한 번만 걷는다. */
 function propertyWrites(context: ScanContext): PropertyWrite[] {
   const { tokens } = context;
@@ -1803,10 +1813,10 @@ function propertyWrites(context: ScanContext): PropertyWrite[] {
     const close = findMatching(tokens, open, '(', ')');
     if (close === undefined || closesControlHead(tokens, close) || !opensReceiver(tokens, open)) continue;
     const { start, end, path } = extendMemberPath(context, open, close);
-    if (path.length === 0 || !isWriteTarget(context, start, end)) continue;
+    if (path.length === 0 || path.length > MAX_WRITE_MEMBERS || !isWriteTarget(context, start, end)) continue;
     // `(C as any || {}).run = mock`은 괄호 식의 값이 될 수 있는 객체마다 쓴 것으로 본다.
     for (const { base, members, result } of readValuePaths(context, open + 1, () => undefined, true)) {
-      if (result && members !== undefined) writes.push({ base, path: [...members, ...path] });
+      if (result && members !== undefined && members.length + path.length <= MAX_WRITE_MEMBERS) writes.push({ base, path: [...members, ...path] });
     }
   }
   return writes;
@@ -1823,10 +1833,43 @@ function compositeGroups(tokens: readonly JsToken[]): Set<number> {
   return groups;
 }
 
-/** 여는 `(`가 멤버를 읽을 객체를 감싸는지 본다. 블록 뒤의 `(`는 호출이 아니라 새 문장일 수 있어 객체로 본다. */
+/**
+ * 여는 `(`가 호출 인자가 아니라 멤버를 읽을 객체를 감싸는지 본다. 블록이나 제어문 머리 뒤의 `(`는 새 문장이고, 함수·클래스 식의
+ * 본문과 후위 `!`(`f!(C)`) 뒤의 `(`는 호출 인자다.
+ */
 function opensReceiver(tokens: readonly JsToken[], open: number): boolean {
-  return !isCallParen(tokens, open) || tokens[open - 1]!.text === '}';
+  if (tokens[open - 1]?.text === '}') return !expressionBodyEnds(tokens).has(open - 1);
+  let end = open - 1;
+  while (tokens[end]?.text === '!' && !breaksBefore(tokens, end)) end--;
+  if (closesControlHead(tokens, end)) return true;
+  if (end === open - 1) return !isCallParen(tokens, open);
+  return !isOperandEnd(tokens[end]) && !isContextualName(tokens, end) && tokens[end]?.text !== '}';
 }
+
+/** 토큰 열마다 한 번 만든, 식 자리에 온 함수·클래스 본문의 닫는 `}` 위치다. */
+const expressionBodyTables = new WeakMap<readonly JsToken[], ReadonlySet<number>>();
+
+/** 식 자리에 온 함수·클래스(`x = function () {…}`, `new class {…}`) 본문의 닫는 `}` 위치다. 선언은 빠진다. */
+function expressionBodyEnds(tokens: readonly JsToken[]): ReadonlySet<number> {
+  let ends = expressionBodyTables.get(tokens);
+  if (ends === undefined) {
+    const found = new Set<number>();
+    tokens.forEach((token, at) => {
+      if (token.kind !== 'keyword' || (token.text !== 'function' && token.text !== 'class')) return;
+      const first = tokens[at - 1]?.text === 'async' && !breaksBefore(tokens, at) ? at - 1 : at;
+      const before = tokens[first - 1];
+      if (before === undefined || statementStarts.has(before.text) || isOperandEnd(before) || isBindingIdentifier(before) ||
+        (before.text === ':' && clauseBefore(tokens, first - 2) === 'case')) return;
+      const end = functionBodyEnd(tokens, at);
+      if (end !== undefined) found.add(end);
+    });
+    expressionBodyTables.set(tokens, ends = found);
+  }
+  return ends;
+}
+
+/** 뒤에 문장이 시작되는 토큰이다. 그 자리의 `function`·`class`는 선언이다. */
+const statementStarts = new Set([';', '{', '}', ')', 'else', 'do', 'export', 'default', '++', '--']);
 
 /**
  * 식별자에서 시작하는 멤버 경로를 읽는다. 값을 바꾸지 않는 표기(TS non-null `!`, 괄호와 `as`·`satisfies` 단언)는 지나고
@@ -2179,10 +2222,8 @@ function collectBindings(context: ScanContext): void {
   const { tokens } = context;
   for (let index = 0; index < tokens.length; index++) {
     // 선언 패턴에서는 기본값·계산 키 안의 본문만 읽고 나머지는 건너뛴다(suspendPattern).
-    // 건너뛰는 기본값·계산 키의 재대입은 원문 순서대로 반영한다. 뒤 기본값의 대입은 앞 본문의 별칭에 닿지 않는다.
-    for (let jump = context.patternJumps.get(index); jump !== undefined; jump = context.patternJumps.get(index)) {
-      for (; index < jump.to; index++) if (!jump.bindings.has(index)) noteReassignment(context, index);
-    }
+    // 건너뛰는 기본값·계산 키의 재대입은 실행 순서대로 반영한다. 뒤 기본값의 대입은 앞 본문의 별칭에 닿지 않는다.
+    for (let jump = context.patternJumps.get(index); jump !== undefined; jump = context.patternJumps.get(index)) index = followPatternJump(context, index, jump);
     const resumed = resumeDeclaration(context, index);
     if (resumed !== undefined) {
       index = resumed;
@@ -2420,7 +2461,8 @@ function reassignsName(context: ScanContext, index: number): boolean {
  * 반복문의 `of`·`in`이 와야 한다.
  */
 function assertedTargetEnd(tokens: readonly JsToken[], first: number, last: number): number | undefined {
-  if (!['(', '[', ',', ':', '...'].includes(tokens[first - 1]?.text ?? '') || !isAssertionKeyword(tokens, last + 1)) return undefined;
+  const before = tokens[first - 1];
+  if (!['(', '[', ',', ':', '...'].includes(before?.text ?? '') || typeColons.has(before!) || !isAssertionKeyword(tokens, last + 1)) return undefined;
   const end = assertionEnd(tokens, last + 2);
   return [')', ']', '}', ',', 'of', 'in'].includes(tokens[end]?.text ?? '') ? end - 1 : undefined;
 }
@@ -3650,26 +3692,31 @@ function collectPattern(context: ScanContext, open: number, scope: DeclarationSc
   return after;
 }
 
-/** 선언 패턴 안에서 이름을 담지 않은 `{…}`다 — 기본값·계산 키 안의 함수·클래스 본문이나 객체 리터럴이다. */
-function patternBodies(tokens: readonly JsToken[], open: number, close: number, bindings: ReadonlySet<number>): TokenRange[] {
-  const patterns = new Set([open]);
-  for (const index of bindings) {
-    for (let outer = enclosingOpen(tokens, index); outer !== undefined && !patterns.has(outer); outer = enclosingOpen(tokens, outer)) patterns.add(outer);
+/**
+ * 선언 패턴(`open`..`close`)에서 값을 계산하는 구간(계산 키와 기본값)을 실행 순서로 낸다. 항목은 왼쪽부터 읽고, 한 항목에서는 계산 키,
+ * 기본값, 중첩 패턴 순이다 — `{ p: { x = f() } = (C = fake) }`는 `C = fake` 뒤에 `f()`를 부른다. 깊은 중첩에서도 호출 스택을 쓰지
+ * 않는다.
+ */
+function patternExpressions(tokens: readonly JsToken[], open: number, close: number): TokenRange[] {
+  const ranges: TokenRange[] = [];
+  const pending: { readonly pattern?: TokenRange; readonly entry?: PatternEntry }[] = [{ pattern: { from: open, to: close } }];
+  for (let item = pending.pop(); item !== undefined; item = pending.pop()) {
+    if (item.pattern !== undefined) {
+      for (const entry of topLevelPatternEntries(tokens, item.pattern.from, item.pattern.to).reverse()) pending.push({ entry });
+      continue;
+    }
+    const { computedKey, initial, nested } = item.entry!;
+    if (computedKey !== undefined) ranges.push(computedKey);
+    if (initial !== undefined) ranges.push(initial);
+    if (nested !== undefined) pending.push({ pattern: nested });
   }
-  const bodies: TokenRange[] = [];
-  for (let index = open + 1; index < close; index++) {
-    const end = tokens[index]!.text === '{' && !patterns.has(index) ? findMatching(tokens, index, '{', '}') : undefined;
-    if (end === undefined || end > close) continue;
-    if (end > index + 1) bodies.push({ from: index, to: end });
-    index = end;
-  }
-  return bodies;
+  return ranges;
 }
 
 /**
- * 이름을 선언한 패턴(여는 위치 `open`)의 기본값·계산 키를 읽는다. 재대입(`{ a = (M = x), [M = 'k']: v }`)을 반영하고, 안에 본문이
- * 있으면 선언을 멈춰 바깥 순회가 그 본문을 최상위 코드처럼 읽고 패턴 다음부터 이어 읽게 한다(그러면 참이다). 호출 순회는 본문 안의
- * 호출도 읽으므로 그 안의 선언이 빠지면 바깥 바인딩의 호출로 읽힌다. 패턴의 이름을 먼저 넣어야 본문의 별칭과 대입
+ * 이름을 선언한 패턴(여는 위치 `open`)의 기본값·계산 키를 실행 순서로 읽는다. 재대입(`{ a = (M = x), [M = 'k']: v }`)을 반영하고,
+ * 안에 본문이 있으면 선언을 멈춰 바깥 순회가 그 본문을 최상위 코드처럼 읽고 패턴 다음부터 이어 읽게 한다(그러면 참이다). 호출 순회는
+ * 본문 안의 호출도 읽으므로 그 안의 선언이 빠지면 바깥 바인딩의 호출로 읽힌다. 패턴의 이름을 먼저 넣어야 본문의 별칭과 대입
  * (`{ C, x = () => { const L = C; } }`)이 바깥의 같은 이름에 닿지 않는다. 깊은 중첩에서도 호출 스택을 쓰지 않는다.
  */
 function suspendPattern(context: ScanContext, declaration: Omit<SuspendedDeclaration, 'close'>, open: number): boolean {
@@ -3677,20 +3724,52 @@ function suspendPattern(context: ScanContext, declaration: Omit<SuspendedDeclara
   const text = tokens[open]!.text;
   const close = findMatching(tokens, open, text, bracketPairs.get(text)!);
   if (close === undefined) return false;
-  const bindings = new Set(patternBindingNames(tokens, open, close).map(({ index }) => index));
-  const bodies = patternBodies(tokens, open, close, bindings);
-  if (bodies.length === 0) {
-    for (let index = open + 1; index < close; index++) if (!bindings.has(index)) noteReassignment(context, index);
+  let from = open + 1;
+  let notes: TokenRange[] = [];
+  let suspended = false;
+  for (const range of patternExpressions(tokens, open, close)) {
+    let start = range.from;
+    for (let index = range.from; index <= range.to; index++) {
+      const end = tokens[index]!.text === '{' ? findMatching(tokens, index, '{', '}') : undefined;
+      if (end === undefined || end > range.to) continue;
+      if (end > index + 1) {
+        notes.push({ from: start, to: index });
+        context.patternJumps.set(from, { notes, to: index + 1 });
+        suspended = true;
+        notes = [];
+        from = end;
+        start = end;
+      }
+      index = end;
+    }
+    notes.push({ from: start, to: range.to });
+  }
+  const last = { notes, to: close };
+  if (!suspended) {
+    followPatternJump(context, open, last);
     return false;
   }
-  let from = open + 1;
-  for (const body of bodies) {
-    context.patternJumps.set(from, { to: body.from + 1, bindings });
-    from = body.to;
-  }
-  context.patternJumps.set(from, { to: close, bindings });
+  context.patternJumps.set(from, last);
   context.suspendedDeclarations.push({ ...declaration, close });
   return true;
+}
+
+/** 위치 `from`에서 패턴의 다음 본문(이나 끝)으로 건너뛰며 그 사이에 실행되는 재대입을 반영하고 이어 읽을 위치를 돌려준다. */
+function followPatternJump(context: ScanContext, from: number, { notes, to }: PatternJump): number {
+  let position = from;
+  const move = (index: number): void => {
+    if (index < position) {
+      context.scopes.rewind(index);
+      context.registryScopes.rewind(index);
+    }
+    position = index;
+  };
+  for (const range of notes) {
+    move(range.from);
+    for (; position <= range.to; position++) noteReassignment(context, position);
+  }
+  move(to);
+  return to;
 }
 
 /** 위치 `index`의 레지스트리 이름이 식의 값으로 끝나는지 본다 — 멤버 접근·호출·`&&`가 이어지면 값은 다른 것이다. */
@@ -3712,6 +3791,8 @@ interface PatternEntry {
   readonly target?: number;
   /** 대상이 중첩 패턴이면 그 구간이다. */
   readonly nested?: TokenRange;
+  /** 기본값 식의 구간이다(`=` 다음부터). */
+  readonly initial?: TokenRange;
 }
 
 /**
@@ -3747,7 +3828,7 @@ function topLevelPatternEntries(tokens: readonly JsToken[], open: number, close:
         // 단축 속성(`{ a }`·`{ a = 1 }`)은 키가 곧 대상이다.
         const token = tokens[key ?? -1];
         if (token !== undefined && (token.kind === 'identifier' || token.kind === 'keyword')) {
-          entries.push({ rest, key: key!, target: key! });
+          entries.push({ rest, key: key!, target: key!, ...patternInitial(tokens, index, close) });
         }
         index = patternElementEnd(tokens, index, close);
         continue;
@@ -3769,11 +3850,19 @@ function topLevelPatternEntries(tokens: readonly JsToken[], open: number, close:
       ...(computedKey === undefined ? {} : { computedKey }),
       ...(target === undefined ? {} : { target }),
       ...(nested === undefined ? {} : { nested }),
+      ...patternInitial(tokens, (nested?.to ?? index) + 1, close),
     });
     // `(0, a).b`처럼 괄호로 시작하는 대상의 쉼표는 항목을 나누지 않는다.
     index = patternElementEnd(tokens, nested !== undefined ? nested.to + 1 : token?.text === '(' ? index : index + 1, close);
   }
   return entries;
+}
+
+/** 패턴 항목의 대상 다음 위치 `at`에 기본값이 있으면 그 구간이다. */
+function patternInitial(tokens: readonly JsToken[], at: number, close: number): { readonly initial?: TokenRange } {
+  if (at >= close || tokens[at]!.text !== '=') return {};
+  const end = patternElementEnd(tokens, at + 1, close);
+  return end > at + 1 ? { initial: { from: at + 1, to: end - 1 } } : {};
 }
 
 /** 패턴 항목의 끝(같은 깊이의 `,` 또는 패턴의 닫는 괄호) 위치다. 기본값 식의 괄호는 짝까지 건너뛴다. */
@@ -4619,7 +4708,7 @@ function moduleObjectNames(context: ScanContext): Set<string> {
  * 다시 반영하는 것은 `scopes`와 같다.
  */
 function moduleObjectTable(context: ScanContext): ScopedBindingTable {
-  const table = new ScopedBindingTable();
+  const table = new ScopedBindingTable(true);
   for (const name of moduleObjectNames(context)) {
     for (const event of context.bindingEvents.get(name) ?? []) {
       if (event.kind === 'declare') {
@@ -5472,7 +5561,7 @@ const returnTypeStops = new Set(['&&', '||', '??', '?.', ...[...assertionOperato
 /**
  * 반환 타입 주석(시작 위치 `start`) 다음 위치 — 본문 `{` 또는 화살표 `=>` — 다. 괄호·제네릭은 짝까지 건너뛰고, 타입
  * 자리의 `{`(객체 타입)와 타입 안 괄호 뒤의 `=>`(함수 타입)는 타입으로 본다. 문장 끝·완결된 타입 뒤 ASI 줄바꿈·상한에서
- * undefined다. 완결된 타입 뒤의 값 연산자, 조건 타입(`extends`)에 속하지 않는 `?`·`:`도 타입이 아니라 값 식의 것이므로 undefined다.
+ * undefined다. 완결된 타입 뒤의 값 연산자·단언, 조건 타입(`extends`)에 속하지 않는 `?`·`:`도 타입이 아니라 값 식의 것이므로 undefined다.
  */
 function returnTypeEnd(tokens: readonly JsToken[], start: number): number | undefined {
   let conditions = 0;
@@ -5502,7 +5591,7 @@ function returnTypeEnd(tokens: readonly JsToken[], start: number): number | unde
       branches++;
     } else if (text === ':') {
       if (--branches < 0) return undefined;
-    } else if (completed && returnTypeStops.has(text)) return undefined;
+    } else if (completed && (returnTypeStops.has(text) || assertionKeywords.has(text))) return undefined;
     else if (tokens[index]!.kind === 'keyword' && valueOnlyKeywords.has(text)) return undefined;
     else if (text === '{') return index;
     else if (text === '=>') {

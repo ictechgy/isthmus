@@ -188,6 +188,12 @@ export function tokenizeJsSource(source: string): JsToken[] {
     if (char >= '0' && char <= '9') {
       while (index < source.length &&
         /[A-Za-z0-9_.xXbBoO]/.test(source[index]!)) index++;
+      // `1e-3`의 부호는 지수의 것이다. `0x1e-3`은 뺄셈이다.
+      if ((source[index - 1] === 'e' || source[index - 1] === 'E') && (source[index] === '+' || source[index] === '-') && isDigit(source[index + 1]) &&
+        decimalBeforeExponent.test(source.slice(start, index - 1))) {
+        index++;
+        while (index < source.length && /[A-Za-z0-9_]/.test(source[index]!)) index++;
+      }
       push('number', start, startLine, startColumn);
       continue;
     }
@@ -217,6 +223,9 @@ export function tokenizeJsSource(source: string): JsToken[] {
   }
   return tokens;
 }
+
+/** 지수 앞에 올 수 있는, 숫자로 시작하는 십진 리터럴이다. */
+const decimalBeforeExponent = /^[0-9][0-9_]*(?:\.[0-9_]*)?$/;
 
 /** 점으로 시작하는 소수 리터럴이다(지수와 숫자 구분자 `_` 포함). */
 const leadingDotDecimal = /\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?/y;
@@ -277,6 +286,8 @@ interface LoopGroup {
   type: number;
   /** 그 타입이나 값의 타입 인수(`box<A, B>()`)에서 열린 `<` 수다. */
   angles: number;
+  /** 아직 `?`를 만나지 않은 조건 타입의 `extends` 수다. */
+  conditions: number;
 }
 
 /**
@@ -299,7 +310,7 @@ class LoopSeparatorScan {
     if (group?.loop === true && !group.settled) this.#noteHeader(group, tokens, at);
     if (kind === 'punct' && (text === '(' || text === '[' || text === '{')) {
       const head = before?.text === 'await' ? tokens[at - 2] : before;
-      this.#groups.push({ loop: text === '(' && head?.kind === 'keyword' && head.text === 'for', settled: false, type: -1, angles: 0 });
+      this.#groups.push({ loop: text === '(' && head?.kind === 'keyword' && head.text === 'for', settled: false, type: -1, angles: 0, conditions: 0 });
     }
   }
 
@@ -310,25 +321,40 @@ class LoopSeparatorScan {
     const typed = group.type !== -1;
     if (kind === 'punct') {
       if (text === '<' || text === '<<') {
-        // 타입 인수를 받지 않는 타입 뒤의 `<`는 비교다(`n as number < 3`).
-        if (typed && group.angles === 0 && plainTypeNames.has(before.text) && tokens[at - 2]?.text !== '.') group.settled = true;
+        if (comparesAfter(tokens, at - 1, group.type)) group.settled = true;
         group.angles += text.length;
       } else if (/^>+$/.test(text)) {
         // 짝이 없는 `>`는 비교다. 반복 대상에는 올 수 없다.
         group.angles -= text.length;
         if (group.angles < 0) group.settled = true;
+      } else if (text === '?' && (typed ? endsLoopType(tokens, group.type, at - 1) : group.angles > 0)) {
+        // `extends`가 없는 `?`는 조건 타입이 아니라 값의 삼항이다(`3 < 1 ? 0 : 3 > of`).
+        if (--group.conditions < 0) group.settled = true;
       } else if (loopOperators.has(text) || (group.angles === 0 && (text === ',' || (!typed && loopValueOperators.has(text)))) ||
         (text === '!' && !endsLoopTarget(before))) group.settled = true;
-      else if (text === ':' && !typed) group.type = at;
+      else if (text === ':' && !typed && group.angles === 0) group.type = at;
       return;
     }
+    if (text === 'extends' && before.text !== '.') group.conditions++;
     if (group.angles === 0 && kind === 'keyword' && (text === 'in' || text === 'instanceof')) group.settled = true;
     if (group.settled || group.angles > 0 || !(typed ? endsLoopType(tokens, group.type, at - 1) : endsLoopTarget(before))) return;
     if (kind === 'keyword' && text === 'of') {
       group.settled = true;
       this.found.add(at);
-    } else if (text === 'as' || text === 'satisfies') group.type = at;
+    } else if (text === 'as' || text === 'satisfies') {
+      group.type = at;
+      group.conditions = 0;
+    }
   }
+}
+
+/** 위치 `at`의 값이나 타입(그 타입을 연 위치 `opener`, 값이면 -1) 뒤의 `<`가 타입 인수가 아니라 비교인지 본다. */
+function comparesAfter(tokens: readonly JsToken[], at: number, opener: number): boolean {
+  const { kind, text } = tokens[at]!;
+  if (kind === 'punct') return typeEnds.has(text);
+  if (kind !== 'identifier' && kind !== 'keyword') return true;
+  // 타입 인수를 받지 않는 타입 뒤다(`n as number < 3`). 한정 이름과 `typeof` 뒤의 이름은 값이라 받을 수 있다.
+  return opener !== -1 && at !== opener && plainTypeNames.has(text) && !['.', 'typeof'].includes(tokens[at - 1]!.text);
 }
 
 /** 토큰 열마다 찾은 for-of 구분자 위치다. */

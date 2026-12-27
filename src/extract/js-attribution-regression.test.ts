@@ -813,3 +813,93 @@ test('이어진 조건 타입 단언과 패턴 기본값의 반복은 토큰을 
     assert.ok(large < small * 5, `${input(1)}: ${small} -> ${large}`);
   }
 });
+
+test('for 머리의 삼항·숫자 뒤의 비교는 타입 인수가 아니고, typeof 뒤의 이름은 타입 인수를 받는다', () => {
+  for (const head of ['3<1 ? 0 : 3>of/C.run()/2;false;', 'a<1 ? 0 : 3>of/C.run()/2;false;', 'a<b ? c : d>of/C.run()/2;false;', 'n as number ? 0 : 3>of/C.run()/2;false;', 'n as 3 < b, c > of / C.run()/2;false;']) {
+    assert.deepEqual(heldMethods(`const of = 2; for(${head}){}`), ['s:C.run', 's:C.stop'], head);
+  }
+  for (const head of ['x as typeof number<string> of /C.run()/.source as any', 'x as typeof any.b<string> of /C.run()/.source as any', 'x as A<B extends C ? D : E> of /C.run()/.source as any',
+    'box<A extends B ? D : E>().x of /C.run()/.source as any', 'x as A extends B ? C extends D ? E : F : G of /C.run()/.source as any']) {
+    assert.deepEqual(heldMethods(`function number<T>(){} let x: any; for(${head}){}`), ['s:C.stop'], head);
+  }
+  assert.deepEqual(heldMethods('const L = C as typeof number<string>; L.run = mock; C.run();'), ['s:C.stop']);
+});
+
+test('부호 있는 지수는 수 하나라 리터럴 타입 인수가 된다', () => {
+  for (const literal of ['1e-3', '1e+3', '1E-3', '1.25e-3', '1_000e-3', '1.e-3', '.5e-3']) {
+    assert.deepEqual(heldMethods(`C.run<${literal}>();`), ['s:C.run', 's:C.stop'], literal);
+    assert.deepEqual(heldMethods(`type Box<T, N> = T; const L = C as Box<any, ${literal}>; L.run = mock; C.run();`), ['s:C.stop'], literal);
+  }
+  assert.deepEqual(heldMethods('const x = 0x1e-C.run();'), ['s:C.run', 's:C.stop']);
+});
+
+test('호출 인자 목록은 쓰기의 수신 객체가 될 괄호 식이 아니다', () => {
+  for (const source of ['const r = function(x) { return { run: mock } }(C).run = mock;', 'const r = function(x) { return { run: mock } }(0, C).run = mock;', 'const r = async function* g(x) {}(C || a).run = mock;',
+    'const r = new class A { run = 1; constructor(x) {} }(C).run = mock;', 'const f = (...xs: unknown[]) => ({ run: mock }); f!(0, C).run = mock;', 'f!!(C).run = mock;', 'f<T>(0, C).run = mock;',
+    '(f as F)(0, C).run = mock;', 'a[0]!(0, C).run = mock;', '((C || a).x++ || a).run = mock;']) {
+    assert.deepEqual(heldMethods(`${source} C.run();`), ['s:C.run', 's:C.stop'], source);
+  }
+  // 선언의 본문·제어문 머리 뒤의 괄호는 새 문장의 묶음 식이다.
+  for (const source of ['function f() {}\n(C || {}).run = mock;', 'class A {}\n(C || {}).run = mock;', 'if (a) (C || {}).run = mock;', 'if (a) {} else (C || {}).run = mock;', 'const g = () => {}\n(C || {}).run = mock;',
+    'switch (a) { case 1: function f() {}\n(C || {}).run = mock; }', '((b || c).x = C || a).run = mock;']) {
+    assert.deepEqual(heldMethods(`${source} C.run();`), ['s:C.stop'], source);
+  }
+});
+
+test('중첩 패턴은 바깥 기본값을 읽은 뒤에, 형제 기본값은 차례대로 읽는다', () => {
+  const held = (pattern: string) => retained(`let C = NativeModules.C; const ${pattern} = {};`, 'C', ['run', 'stop']);
+  const call = (method: string) => `(() => { const L = C; L.${method}() })()`;
+  assert.deepEqual(held(`{ p: { x = ${call('run')} } = (C = fake) }`), []);
+  assert.deepEqual(held(`[[x = ${call('run')}] = (C = fake)]`), []);
+  assert.deepEqual(held(`{ x = ${call('run')}, y = (C = fake) }`), ['s:C.run']);
+  assert.deepEqual(held(`{ p: { x = (C = fake) } = ${call('run')} }`), ['s:C.run']);
+  assert.deepEqual(held(`{ p: { q: { x = ${call('stop')} } = (C = fake) } = ${call('run')} }`), ['s:C.run']);
+  assert.deepEqual(held(`{ a = ${call('run')}, p: { x = ${call('stop')} } = (C = fake), z = ${call('stop')} }`), ['s:C.run']);
+  assert.deepEqual(held(`{ p: { x = ${call('run')} } = ${call('stop')} }`), ['s:C.run', 's:C.stop']);
+});
+
+test('이름인 타입 키워드·증감이 붙은 괄호·긴 경로의 반복은 토큰을 선형으로 읽는다', { timeout: 30_000 }, () => {
+  const inputs = [
+    ...['is', 'as', 'of', 'infer', 'keyof', 'readonly'].map((name) => (size: number) => `type ${name} = any; const x = 1; (x${` as any extends any ? any : ${name}`.repeat(size)});`),
+    (size: number) => `${'('.repeat(size)}C${' || a).x++'.repeat(size)};`,
+    (size: number) => `${'('.repeat(size)}C${' || a).x = 1'.repeat(size)};`,
+    (size: number) => `(${'a||'.repeat(size)}a)${'.x'.repeat(size)}=1;`,
+    (size: number) => '{ const { p: { x = (() => { const L = C; L.run() })() } = (C = fake) } = {}; } '.repeat(size),
+  ];
+  for (const input of inputs) {
+    const [small, middle, large] = [128, 256, 512].map((size) => tokenReads(`const C = NativeModules.C; ${input(size)}`)) as [number, number, number];
+    assert.ok(middle < small * 2.5 && large < middle * 2.5, `${input(1)}: ${small} -> ${middle} -> ${large}`);
+  }
+});
+
+test('삼항 갈래의 괄호 뒤 단언은 메서드의 반환 타입이 아니다', () => {
+  for (const branch of ['C as { a: any }', 'a satisfies { b: any }', 'C as A as { a: any }']) {
+    assert.deepEqual(heldMethods(`const v = is ? (C.run()) : ${branch};`), ['s:C.run', 's:C.stop'], branch);
+  }
+  // `as`라는 이름의 타입은 반환 타입이다.
+  for (const type of ['as', 'A | as', 'x is as']) assert.deepEqual(heldMethods(`const o = { run(C): ${type} { C.run(); } };`), ['s:C.stop'], type);
+});
+
+/** 스캔이 배열을 펼치거나 순회하며 꺼낸 원소 수다. 경로 복사는 토큰을 읽지 않아 `tokenReads`로 보이지 않는다. */
+function iteratedElements(source: string): number {
+  const original = Array.prototype[Symbol.iterator];
+  let count = 0;
+  Array.prototype[Symbol.iterator] = function* (this: unknown[]) {
+    for (let at = 0; at < this.length; at++) {
+      count++;
+      yield this[at];
+    }
+  } as typeof original;
+  try {
+    scanJsSource(source);
+  } finally {
+    Array.prototype[Symbol.iterator] = original;
+  }
+  return count;
+}
+
+test('모듈의 메서드보다 긴 경로의 쓰기는 후보마다 경로를 복사하지 않는다', () => {
+  const [small, large] = [128, 256].map((size) => iteratedElements(`const C = NativeModules.C; (${'a||'.repeat(size)}a)${'.x'.repeat(size)}=1;`)) as [number, number];
+  assert.ok(large < small * 2.5, `${small} -> ${large}`);
+  assert.deepEqual(heldMethods('(C || a).x.y.z.w.run = 1; C.run();'), ['s:C.run', 's:C.stop']);
+});

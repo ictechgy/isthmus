@@ -531,3 +531,32 @@ test('같은 이름의 형제 범위가 많아도 수집 중·동결 뒤 조회�
   const elapsed = performance.now() - started;
   assert.ok(elapsed < 8_000, `elapsed ${elapsed.toFixed(0)} ms`);
 });
+
+test('앞 위치로 돌아간 수집 순회의 조회는 같은 선언을 동결한 표와 같다', () => {
+  const random = seededRandom(20261227);
+  for (let round = 0; round < 400; round++) {
+    // 블록 여섯 개 중 뒤쪽 하나를 먼저 읽고 돌아와 나머지를 읽는다. 바깥 선언은 모두를 덮는다.
+    const table = new ScopedBindingTable();
+    const steps: ((target: ScopedBindingTable) => void)[] = [];
+    const apply = (step: (target: ScopedBindingTable) => void) => { steps.push(step); step(table); };
+    const whole = range(0, 600);
+    apply((target) => target.declare({ name: 'M', shadow: whole, bind: whole, value: { name: 'Outer' } }));
+    const early = 1 + Math.floor(random() * 5);
+    const back = Math.floor(random() * early);
+    const order = [...Array(back).keys(), early, ...[...Array(6).keys()].slice(back).filter((block) => block !== early)];
+    for (const [turn, block] of order.entries()) {
+      if (turn === back + 1) table.rewind(back * 100);
+      const from = block * 100;
+      for (let depth = 0; depth < 3; depth++) {
+        const scope = range(from + depth * 10 + 1, from + 95 - depth * 10);
+        if (random() < 0.6) apply((target) => target.declare({ name: 'M', shadow: scope, bind: scope, value: { name: `M${block}.${depth}` } }));
+        if (random() < 0.3) apply((target) => target.invalidate('M', from + depth * 10 + 5));
+        const oracle = new ScopedBindingTable(true);
+        for (const step of steps) step(oracle);
+        oracle.freeze();
+        const position = from + depth * 10 + 6;
+        assert.deepEqual(table.resolve('M', position), oracle.resolve('M', position), `round ${round}, block ${block}, depth ${depth}`);
+      }
+    }
+  }
+});

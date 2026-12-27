@@ -133,6 +133,14 @@ test('숫자·복합 구두점·비해석 이스케이프를 토큰화한다', (
   assert.equal(tokens.at(-1)?.value, 'aq');
 });
 
+test('부호 있는 지수는 십진수 뒤에 숫자가 이어질 때만 수의 일부다', () => {
+  const texts = (source: string) => tokenizeJsSource(source).map(({ text }) => text);
+  for (const literal of ['1e-3', '1e+3', '1E-3', '1.25e-3', '1_000e-3', '1.e-3', '.5e-3', '1e-1_0']) assert.deepEqual(texts(`${literal};`), [literal, ';']);
+  assert.deepEqual(texts('0x1e-3'), ['0x1e', '-', '3']);
+  assert.deepEqual(texts('1e-x'), ['1e', '-', 'x']);
+  assert.deepEqual(texts('1e-3-4'), ['1e-3', '-', '4']);
+});
+
 test('닫히지 않은 템플릿과 보간 안 문자열의 중괄호를 견딘다', () => {
   const unterminated = tokenizeJsSource('`never closed');
   assert.equal(unterminated[0]?.kind, 'template');
