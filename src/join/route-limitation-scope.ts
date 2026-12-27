@@ -192,16 +192,18 @@ export class RouteLimitationScopeIndex {
 
   /**
    * 요청·선언 하나에 적용되는 한계 문구다: 스코프 없는 한계 전부와, 스코프가 겹치는 한계.
-   * 스코프가 없는 색인은 공유 배열을 그대로 돌려준다. `skipped`는 비교하지 않을 한계의 접두사다(판정하지 않는 측의 공백).
+   * 스코프가 없는 색인은 공유 배열을 그대로 돌려준다. `compared`가 있으면 그 접두사의
+   * 한계만 비교하고 싣는다 — 판정하지 않는 측의 공백과 문서 정보(`producer-note:` 등)는 비교 예산을 쓰지 않는다.
    */
-  applicable(probe: RouteScopeProbe, skipped: readonly string[] = []): readonly string[] {
+  applicable(probe: RouteScopeProbe, compared?: readonly string[]): readonly string[] {
     if (this.#scoped.length === 0) return this.messages;
     const variants = pathVariants([...(probe.anchor === 'base' ? [star] : []), ...probe.segments.map(segmentToken)]);
     const matched = new Set<number>();
     for (const bucket of this.#buckets(probe)) {
       for (const tokens of variants) {
         forEachCandidate(bucket, tokens, ({ scope, tokens: element }) => {
-          if (!matched.has(scope) && !skipped.some((prefix) => this.#scoped[scope]!.startsWith(prefix)) && overlaps(element, tokens, this.#budget)) matched.add(scope);
+          if (matched.has(scope) || compared?.some((prefix) => this.#scoped[scope]!.startsWith(prefix)) === false) return;
+          if (overlaps(element, tokens, this.#budget)) matched.add(scope);
         });
       }
     }

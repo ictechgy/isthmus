@@ -463,7 +463,7 @@ test('workspace link: 계약 측만 미결인 호출은 동적 선언 범위를 
   assert.equal(declared.length, 1_001);
 });
 
-test('workspace link: 계약 측만 미결인 호출은 선언 측 한계의 범위를 다시 비교하지 않는다', () => {
+for (const [prefix, side] of [['route-coverage', '선언 측 한계'], ['producer-note', '문서 정보']] as const) test(`workspace link: 계약 측만 미결인 호출은 ${side}의 범위를 비교하지 않는다`, () => {
   const extra = { authority: 'api.example.com', pathAnchor: 'root' };
   const paths = [...Array.from({ length: 1_000 }, (_, index) => `/a${index}/end`), '/pending'];
   const contract = (path: string, more: Record<string, unknown> = {}) => fact('route-contract', 'GET', path, more);
@@ -473,7 +473,7 @@ test('workspace link: 계약 측만 미결인 호출은 선언 측 한계의 범
     links: [{ name: 'app-api', client: 'app', server: 'api', match: { hosts: ['api.example.com'] } }] });
   // 문서 한계는 모든 서비스에 닿는다.
   const limited = (decls: unknown[], count: number) => parseBridgeFactsDocument({ ...JSON.parse(JSON.stringify(server(decls))),
-    limitations: Array.from({ length: count }, (_, index) => `route-coverage: ${index}`),
+    limitations: Array.from({ length: count }, (_, index) => `${prefix}: ${index}`),
     ...(count === 0 ? {} : { limitationScopes: Array.from({ length: count }, (_, limitationIndex) => ({ limitationIndex, templates: ['/{}/end'] })) }) });
   const snapshot = (decls: unknown[], contracts: unknown[], count = 0) => ({ workspace, documents: new Map([['server.json', limited(decls, count)],
     ['spec.json', document('openapi', ['server'], contracts)], ['client.json', client(...paths.map((path) => call('GET', path, extra)))]]) });
@@ -483,6 +483,18 @@ test('workspace link: 계약 측만 미결인 호출은 선언 측 한계의 범
   assert.deepEqual(declared.filter(({ reasons }) => !(reasons ?? []).includes('after-service-ambiguous')).map(({ call: { route } }) => route!.template), ['/pending']);
   assert.equal(declared.length, 1_001);
 });
+
+test('판정에 쓰지 않는 한계의 범위는 비교 예산을 쓰지 않고 문서 정보로 남는다', () => {
+  const documents = (prefix: string) => {
+    const limitations = Array.from({ length: 900 }, (_, index) => `${prefix}: ${index}`);
+    return [parseBridgeFactsDocument({ ...JSON.parse(JSON.stringify(server([decl('GET', '/x')]))), limitations,
+      limitationScopes: limitations.map((_, limitationIndex) => ({ limitationIndex, templates: ['/{}/end'] })) }),
+    client(...Array.from({ length: 3_000 }, (_, index) => call('GET', `/a${index}/end`)))];
+  };
+  assert.throws(() => joinBridgeDocuments(documents('route-coverage')));
+  assert.ok(JSON.stringify(joinBridgeDocuments(documents('producer-note'))).includes('producer-note: 899'));
+});
+
 test('길이가 맞지 않는 방문의 나머지는 색인이 바뀌어도 공유 예산에 이어진다', () => {
   const declaration = { id: 0, template: '/end', segments: [{ kind: 'literal', value: 'end' }], method: 'GET', anchor: 'root',
     caseInsensitive: false, catchAllPrefix: false, constraints: new Map() } as const;
