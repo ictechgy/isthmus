@@ -956,3 +956,56 @@ test('타입 연산자 뒤의 as·satisfies는 단언이 아니라 그 피연산
   }
   assert.deepEqual(heldMethods('const L = C as keyof as as any; L.run = mock; C.run();'), ['s:C.stop']);
 });
+
+test('타입 인수의 객체 타입에서 as·satisfies는 멤버 이름이다', () => {
+  for (const type of ['{ get as(): number }', '{ set satisfies(x: number) }', '{\n a: number\n as: number\n}', '{\n a: A\n as?: B\n satisfies<T>(x: T): T\n get as(): B }', '{ a: A, get as(): B; set as(x) }', '{ readonly as: B, [K in T as U]: V }']) {
+    assert.deepEqual(heldMethods(`C.run<${type}>();`), ['s:C.run', 's:C.stop'], type);
+    assert.deepEqual(heldMethods(`type Box<T, U> = T; const L = C as Box<any, ${type}>; L.run = mock; C.run();`), ['s:C.stop'], type);
+  }
+  for (const value of ['{ a: get as A }.a', '{ a: 1 as A }.a']) assert.deepEqual(heldMethods(`[C.run < ${value}, n > (0)];`), ['s:C.stop'], value);
+});
+
+test('switch의 절은 속성 이름·삼항·쉼표가 든 case 식 뒤에서도 절이다', () => {
+  for (const clause of ['case o.default:', 'case o?.default:', 'case o.case:', 'case a ? b : c:', 'case a, b:', 'case (a):']) {
+    assert.deepEqual(heldMethods(`switch (1) { ${clause} class A {} (C || {}).run = mock; } C.run();`), ['s:C.stop'], clause);
+    assert.deepEqual(heldMethods(`switch (1) { ${clause} { var L = NativeModules.C; L.run(); } }`), ['s:C.run', 's:C.stop'], clause);
+  }
+  for (const value of ['{ default: class A {}(C).run = mock }', 'a ? b : class A {}(C).run = mock']) {
+    assert.deepEqual(heldMethods(`switch (1) { case 1: x = ${value}; } C.run();`), ['s:C.run', 's:C.stop'], value);
+  }
+});
+
+test('제어문 머리나 줄바꿈 뒤의 !function은 논리 부정이고 뒤 괄호는 호출 인자다', () => {
+  for (const source of ['if (true) !function(x) { return { run: 1 }; }(C).run++;', 'foo()\n!function(x) { return { run: 1 }; }(C).run++;', 'while (a) !async function(x) {}(C).run++;', 'if (a) !class { constructor(x) {} }(C).run++;', 'x\n!!function(x) {}(C).run++;']) {
+    assert.deepEqual(heldMethods(`${source} C.run();`), ['s:C.run', 's:C.stop'], source);
+  }
+  // 후위 `!` 다음 줄의 함수·클래스는 선언이고, 그 뒤 괄호는 새 문장이다.
+  for (const source of ['x!\nfunction f() {} (C || {}).run = mock;', 'x!!\nclass A {} (C || {}).run = mock;', 'if (a) !(C || {}).run++;']) {
+    assert.deepEqual(heldMethods(`${source} C.run();`), ['s:C.stop'], source);
+  }
+});
+
+test('삼항 갈래와 case 절의 괄호 뒤 콜론은 반환 타입을 열지 않는다', () => {
+  for (const name of ['keyof', 'readonly', 'infer', 'unique', 'asserts']) {
+    for (const test of ['true ? (C.run())', 'true ?\n (C.run())', 'true ?\n f(C.run())', 'a ? b ? c : (C.run())', 'a ? {}.x((C.run()))']) {
+      for (const keyword of ['as', 'satisfies']) {
+        const source = `const ${name} = {}; const v = ${test} : ${name} ${keyword} { a?: any };`;
+        assert.deepEqual(heldMethods(source), ['s:C.run', 's:C.stop'], source);
+      }
+    }
+  }
+  assert.deepEqual(heldMethods('switch (1) { case (C.run()): keyof as { a: any } }'), ['s:C.run', 's:C.stop']);
+  for (const source of ['const v = a ? function(C): keyof as { C.run() } : 1;', 'const v = a ? function* f<T>(C): keyof as { C.run() } : 1;', 'const v = a ? (C): keyof as => { C.run() } : 1;', 'class K { m?(C): keyof as { C.run() } }',
+    'class K { label?\n other?\n m(C): keyof as { C.run() } }', 'class K { p = a ? b : c\n m(C): keyof as { C.run() } }', 'class K { case(C): keyof as { C.run() } }', 'class K { p: ?T\n m(C): U { C.run() } }', 'const o = { a: b ? c : d, m(C): keyof as { C.run() } };']) {
+    assert.deepEqual(heldMethods(source), ['s:C.stop'], source);
+  }
+});
+
+test('클래스 타입 매개변수의 제약에 든 중괄호 뒤에서도 선언자를 나누지 않는다', () => {
+  for (const head of ['class Pair<A extends {}, B>', 'class Pair<A extends {}, B extends { a: 1 }, D = {}> extends Q<A, B> implements I, J']) {
+    assert.deepEqual(heldMethods(`const x = ${head} { static { const L = C; L.run(); } };`), ['s:C.run', 's:C.stop'], head);
+    assert.deepEqual(heldMethods(`const x = ${head} { static { const C = fake; C.run(); } };`), ['s:C.stop'], head);
+    assert.deepEqual(heldMethods(`const x = ${head} {}, y = C; y.run = mock; C.run();`), ['s:C.stop'], head);
+  }
+  assert.deepEqual(heldMethods('const x = class Pair<A extends {}, C> {}; C.run();'), ['s:C.run', 's:C.stop']);
+});
