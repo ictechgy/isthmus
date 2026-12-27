@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-27
+
 - `extract-js` measures the `js-binding-scope:` limitation instead of always emitting a fixed
   sentence. The line now starts with the number of native module references the scan recognized whose
   value leaves the bindings it follows: passed to a function, returned, stored in instance state or in

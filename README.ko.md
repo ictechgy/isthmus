@@ -1,6 +1,6 @@
 # isthmus
 
-이 checkout의 대상은 **isthmus-cli 0.14.0**이다. 같은 버전의 npm 발행과 producer 호환성은 따로 검증한다. 설치할 버전은 [npm](https://www.npmjs.com/package/isthmus-cli)에서 확인한다.
+이 checkout의 대상은 **isthmus-cli 0.15.0**이다. 같은 버전의 npm 발행과 producer 호환성은 따로 검증한다. 설치할 버전은 [npm](https://www.npmjs.com/package/isthmus-cli)에서 확인한다.
 
 같은 HTTP route/DB relation의 명시 필드 변경은 새 [`diff --contracts`](docs/CONTRACT-DIFF.md)로
 비교한다. 전후 호출 근거·미확인 신선도·분석/출력 범위는 분리해 보존한다.
