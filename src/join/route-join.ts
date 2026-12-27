@@ -20,8 +20,10 @@ import {
   type SuffixBudget,
 } from './route-index.ts';
 import {
+  contractRouteGapPrefixes,
   dynamicDeclarationRange,
   RouteLimitationScopeIndex,
+  serverRouteGapPrefixes,
   RouteScopeBudgetError,
   MAX_ROUTE_SCOPE_COMPARISONS,
   type RouteScopeEntry,
@@ -652,7 +654,9 @@ function matchCall(
     masked: (fact.maskedSegments ?? 0) > 0,
     ...(decl === undefined ? {} : { decl }),
     ...(contract === undefined ? {} : { contract }),
-    serverLimitations: unbound ? serverScopes.applicable({ ...probe, side: 'call' }) : serverScopes.messages,
+    // 판정하지 않는 측의 공백은 결과에 쓰이지 않으므로 비교하지 않는다.
+    serverLimitations: unbound ? serverScopes.applicable({ ...probe, side: 'call' },
+      [...(sides.decl ? [] : serverRouteGapPrefixes), ...(sides.contract ? [] : contractRouteGapPrefixes)]) : serverScopes.messages,
     dynamicDeclGap: sides.decl && applies(dynamic.decls),
     dynamicContractGap: sides.contract && applies(dynamic.contracts),
     baseDeclGap: isUnbound(decl) && dynamic.baseDecls.applicable({ ...probe, side: 'call' }).length > 0,
