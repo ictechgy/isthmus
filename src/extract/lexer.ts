@@ -61,12 +61,12 @@ const multiCharPuncts = [
  * JS 문법상 나눗셈과 정규식은 앞 토큰으로만 구분된다 — 식별자·숫자·문자열·
  * `)`·`]`·`}` 뒤의 `/`는 나눗셈이다. 잘못 판정하면 `/` 이후가 문자열로 삼켜져
  * 위치가 어긋나므로 보수적으로 나눗셈 쪽으로 본다. 이름으로 쓰인 문맥 키워드(`get / 2`)도 피연산자다.
- * `of`는 앞에 대상이 있으면(`for (x of /re/…)`) 구분자라 뒤에 정규식이 올 수 있다.
+ * `of`도 이름일 수 있지만, for 머리의 구분자(`loopOf`)면 뒤에 식이 시작된다(`for (x of /re/…)`).
  */
-function isRegexPosition(previous: JsToken | undefined, before?: JsToken): boolean {
+function isRegexPosition(previous: JsToken | undefined, loopOf: boolean): boolean {
   if (previous === undefined) return true;
   if (previous.kind === 'keyword' && nameLikeKeywords.has(previous.text)) return false;
-  if (previous.kind === 'keyword' && previous.text === 'of') return before !== undefined && !isRegexPosition(before);
+  if (previous.kind === 'keyword' && previous.text === 'of') return loopOf;
   if (previous.kind === 'identifier' || previous.kind === 'number' ||
     previous.kind === 'string' || previous.kind === 'template') {
     return false;
@@ -110,6 +110,28 @@ export function tokenizeJsSource(source: string): JsToken[] {
       index++;
     }
   };
+  // 연 괄호마다 for 머리인지와, 그 머리에서 `of` 구분자나 `;`을 이미 지났는지다.
+  const groups: { readonly loop: boolean; settled: boolean }[] = [];
+  // 마지막 for-of 구분자의 토큰 위치다.
+  let loopOf = -1;
+  /** 방금 넣은 토큰이 괄호나 for 머리의 구분자면 반영한다. */
+  const noteGroup = (): void => {
+    const { kind, text } = tokens.at(-1)!;
+    const before = tokens.at(-2);
+    if (kind === 'punct') {
+      if (text === '(' || text === '[' || text === '{') {
+        const head = before?.text === 'await' ? tokens.at(-3) : before;
+        groups.push({ loop: text === '(' && head?.kind === 'keyword' && head.text === 'for', settled: false });
+      } else if (text === ')' || text === ']' || text === '}') groups.pop();
+      else if (text === ';' && groups.length > 0) groups.at(-1)!.settled = true;
+      return;
+    }
+    const group = groups.at(-1);
+    if (kind === 'keyword' && text === 'of' && group?.loop === true && !group.settled && endsLoopTarget(before)) {
+      group.settled = true;
+      loopOf = tokens.length - 1;
+    }
+  };
   while (index < source.length) {
     // 어휘 분기가 index를 한 번에 옮겨도, 위치 계산은 원문을 한 번만 훑는다.
     while (columnOffset < index) {
@@ -134,7 +156,7 @@ export function tokenizeJsSource(source: string): JsToken[] {
       advance(close === -1 ? source.length : close + 2);
       continue;
     }
-    if (char === '/' && isRegexPosition(tokens.at(-1), tokens.at(-2))) {
+    if (char === '/' && isRegexPosition(tokens.at(-1), loopOf === tokens.length - 1)) {
       // 정규식 본문을 훑는다. 문자 클래스 안의 `/`는 종료가 아니다.
       let cursor = index + 1;
       let inClass = false;
@@ -172,6 +194,7 @@ export function tokenizeJsSource(source: string): JsToken[] {
         // 멤버 접근 뒤의 낱말(`range.from`·`module.default`)은 예약어와 같아도 속성 이름이다.
         const property = ['.', '?.'].includes(tokens.at(-1)?.text ?? '');
         push(!property && keywords.has(word.name) ? 'keyword' : 'identifier', start, startLine, startColumn);
+        noteGroup();
       } else if (word.valid) {
         // 이스케이프로 쓴 예약어는 키워드로 동작하지 않는다 — 이름으로만 읽는다.
         tokens.push({ kind: 'identifier', text: word.name, offset: start, end: index, line: startLine, column: startColumn });
@@ -204,6 +227,7 @@ export function tokenizeJsSource(source: string): JsToken[] {
     if (isPunct(char)) {
       index++;
       push('punct', start, startLine, startColumn);
+      noteGroup();
       continue;
     }
     index++;
@@ -217,6 +241,16 @@ const leadingDotDecimal = /\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?/y;
 
 /** 값의 이름으로 쓰일 수 있고, 키워드로 쓰여도 뒤에 정규식이 오지 않는 낱말이다. */
 const nameLikeKeywords = new Set(['async', 'from', 'as', 'get', 'set', 'static', 'let']);
+
+/**
+ * for 머리에서 `of` 앞의 토큰이 반복 대상(이름·멤버·패턴·괄호·non-null `!`)을 끝내는지 본다. 아니면 그 `of`는
+ * 이름이다(`for (of of xs)`, `for (let of = 1; …)`).
+ */
+export function endsLoopTarget(token: JsToken | undefined): boolean {
+  if (token === undefined) return false;
+  if (token.kind === 'keyword') return token.text === 'of' || (token.text !== 'let' && nameLikeKeywords.has(token.text));
+  return token.kind === 'identifier' || (token.kind === 'punct' && [')', ']', '}', '!'].includes(token.text));
+}
 
 /** ASCII 숫자 한 글자인지 본다. */
 function isDigit(char: string | undefined): boolean {

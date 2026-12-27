@@ -493,6 +493,122 @@ test('가려진 require의 호출은 별칭 추적 상한을 쓰지 않는다', 
   }
 });
 
+/** 네이티브 모듈 C를 가리키는 이름을 둔 소스에서 살아 있다고 보는 네이티브 메서드다. */
+const heldMethods = (source: string): string[] => retained(`let C = NativeModules.C; ${source} C.stop();`, 'C', ['run', 'stop']);
+/** 문맥 키워드이거나 타입 연산자이지만 이름으로도 쓸 수 있는 낱말이다. */
+const contextualNames = ['value', 'get', 'set', 'from', 'of', 'async', 'as', 'type', 'module', 'satisfies', 'is', 'declare', 'readonly', 'infer', 'asserts', 'require'];
+
+test('호출 순회가 읽는 조회 인자·계산 키·기본값 안의 선언과 재대입을 바인딩 순회도 읽는다', () => {
+  const shadowed = '(() => { const C = { run() {} }; return C.run(); })()';
+  for (const source of [`const D = NativeModules[${shadowed}];`, `const D = requireNativeModule(${shadowed});`, `const D = TurboModuleRegistry.get(${shadowed});`,
+    `export const D = NativeModules[${shadowed}];`, `export default NativeModules[${shadowed}];`, `module.exports = NativeModules[${shadowed}];`, `exports.D = NativeModules[${shadowed}];`,
+    `const D = NativeModules[(() => { const E = NativeModules[${shadowed}]; return E; })()];`, `const { a = ${shadowed} } = o;`, `const { [${shadowed}]: a } = o;`, `const { a: { b } = { b: ${shadowed} } } = o;`,
+    `const [a = ${shadowed}, b = ${shadowed}] = o, D = ${shadowed};`]) {
+    assert.deepEqual(heldMethods(source), ['s:C.stop'], source);
+  }
+  for (const source of ['const D = requireNativeModule((C = fake, C.run()));', 'export const D = requireNativeModule((C = fake, C.run()));', 'export default requireNativeModule((C = fake, C.run()));',
+    'module.exports = requireNativeModule((C = fake, C.run()));', 'const D = requireNativeModule(`${C = fake}`); C.run();', "const D = requireNativeModule('x', (C = fake)); C.run();"]) {
+    assert.deepEqual(heldMethods(source), [], source);
+  }
+  // 안쪽에서 가리지 않은 호출은 그대로 네이티브 호출이다.
+  for (const source of ['const D = NativeModules[(() => { const E = 1; return C.run(); })()];', 'const { a = (() => { const E = 1; return C.run(); })() } = o;']) {
+    assert.deepEqual(heldMethods(source), ['s:C.run', 's:C.stop'], source);
+  }
+});
+
+test('클래스 필드·타입 별칭·타입 매개변수의 이름은 바깥 변수의 대입이 아니다', () => {
+  for (const name of contextualNames) {
+    for (const declared of ['class K { X = C }', 'class K { X = C; }', 'class K { static X = C }', 'class K { a = 1\nX = C }', 'class K { a = X\nb = C }', 'class K { m() {} X = C }', 'class K { @dec() X = C }',
+      'class K extends mixin({ a: 1 }) { X = C }', 'const K = class { X = C };', 'type X = C;', 'type X<T> = C;', 'export type X = C;', 'class K<T, X = C> {}', 'enum E { X = C }']) {
+      const source = `${declared.replace(/\bX\b/g, name)} const ${name} = { run() {} }; ${name}.run = mock; C.run();`;
+      assert.deepEqual(heldMethods(source), ['s:C.run', 's:C.stop'], source);
+    }
+  }
+  for (const source of ['class K { [C] = 1 }', 'class K { C: number = 1 }', 'class K { a: C = 1 }', 'class K { a = 1\n[C.stop] = 2 }', 'class K<C = 1> {}']) {
+    assert.deepEqual(heldMethods(`${source} C.run();`), ['s:C.run', 's:C.stop'], source);
+  }
+  // 필드 초기값·메서드·정적 블록 안의 대입은 대입이다.
+  for (const source of ['class K { a = (C = fake) }', 'class K { a = C = fake }', 'class K { a = 1; b = C = fake }', 'class K { a = b ? c : C = fake }', 'class K { m() { C = fake } }', 'class K { static { C = fake } }',
+    'class K { a = () => { C = fake } }', 'class K { a = x\n+ (C = fake) }', 'const o = { class() { C = fake } };']) {
+    assert.deepEqual(heldMethods(`${source} C.run();`), [], source);
+  }
+});
+
+test('괄호·non-null·단언으로 감싼 대상의 재대입을 읽는다', () => {
+  for (const source of ['for (C! of mocks) {}', 'for ((C) of mocks) {}', 'for ((C as any) of mocks) {}', '(C as any) = fake;', '(C!) = fake;', '((C)) = fake;', '(C satisfies any)++;', '++(C);', 'if (a) (C) = fake;']) {
+    assert.deepEqual(heldMethods(`${source} C.run();`), [], source);
+  }
+  assert.deepEqual(heldMethods('let L; (L as any) = C; L.run = mock; C.run();'), ['s:C.stop']);
+  assert.deepEqual(heldMethods('f(C)\nx = 1; C.run();'), ['s:C.run', 's:C.stop']);
+});
+
+test('문맥 키워드인 이름에서도 문장·타입·멤버 접근의 경계가 같다', () => {
+  for (const name of contextualNames) {
+    const named = (source: string) => source.replace(/\bX\b/g, name);
+    for (const source of ['const X = C\nX.run = mock;', 'type X = any; let t: X\nconst L = C; L.run = mock;', 'type X = any; let t = v as X\nconst L = C; L.run = mock;', 'let t = X\nconst L = C; L.run = mock;',
+      'const X = C; const L = X as X; L.run = mock;', 'const X = C; (X as any).run = mock;',
+      ...['number extends X ? any : never', 'X extends X ? X : X', 'A extends B ? X : X'].flatMap((type) => ['as', 'satisfies'].flatMap((keyword) => [
+        `const L = C ${keyword} Box<${type}, string>; L.run = mock;`, `const L = C ${keyword} ${type}; L.run = mock;`])),
+      'const L = flag ? (): A extends X ? B : D => 1 : C; L.run = mock;', 'const L = v as X ? C : {}; L.run = mock;', 'const L = v as X === w ? C : {}; L.run = mock;']) {
+      assert.deepEqual(heldMethods(`${named(source)} C.run();`), ['s:C.stop'], named(source));
+    }
+    // `이름[C.run] = mock`은 계산 이름의 속성을 쓴다. C를 바꾸지 않는다.
+    for (const source of ['const X: any = {}; X[C.run] = mock;', 'const X: any = {}; X[C] = mock;', 'const X: any = {}; X\n[C.run] = mock;']) {
+      assert.deepEqual(heldMethods(`${named(source)} C.run();`), ['s:C.run', 's:C.stop'], named(source));
+    }
+  }
+  for (const source of ['for (x of [C] = mocks) {}', 'for (const x of [C] = mocks) {}']) assert.deepEqual(heldMethods(`${source} C.run();`), [], source);
+  // 여러 줄 템플릿은 끝난 줄에서 단언이 이어진다.
+  assert.deepEqual(heldMethods('const a = `x\ny` as any, L = C; L.run = mock; C.run();'), ['s:C.stop']);
+});
+
+test('for 머리의 of 뒤에서만 정규식이 시작된다', () => {
+  for (const target of ['x!', 'x', '(x)', '[x]', '{ x }', 'x.y', 'x[0]', 'of', 'get', 'const x', 'const of', 'let of', 'const { x }']) {
+    assert.deepEqual(heldMethods(`for (${target} of /C.run()/.source) {}`), ['s:C.stop'], target);
+  }
+  for (const source of ['const y = of /C.run()/ 2;', 'for (let i = of /C.run()/ 2;;) {}', 'for (; of /C.run()/ 2;) {}', 'for (let of = 1; of /C.run()/ 2;) {}', 'for (const x of of /C.run()/ 2) {}', 'f(x!, of /C.run()/ 2);']) {
+    assert.deepEqual(heldMethods(source), ['s:C.run', 's:C.stop'], source);
+  }
+});
+
+test('괄호 안에 값 식이 있는 `<…>`는 타입 인수가 아니다', () => {
+  for (const value of ['((C = fake), 0)', '(x, (C = fake))', '[C = fake][0]', 'f(C = fake)', 'f(() => { C = fake })', '(`${C = fake}`)', '((C) = fake)', '(C++)', '(([C] = mocks), 0)', '(C &&= fake)', '(a < b, C = fake)']) {
+    for (const high of ['(.5)', '(5)', '(x)']) {
+      const source = `const flags = [lo < ${value}, hi > ${high}]; C.run();`;
+      assert.deepEqual(heldMethods(source), [], source);
+    }
+  }
+  for (const type of ['(a: A, b: B) => R', '{ f(a: A, b: B): R }', '{ f(a: A, b: B); g: 1 }', 'new (a: A, b: B) => R', '{ f<T = any>(x: T): T }', '(x: <T = any>(y: T) => T) => R', '[a: A, b?: B]', '{ -readonly [K in T]+?: B }', '(A | B)', '-1', 'typeof import("x")']) {
+    assert.deepEqual(heldMethods(`const L = flag ? make<${type}, Q>() : C; L.run = mock; C.run();`), ['s:C.stop'], type);
+  }
+  // 반환 타입과 단언의 타입 인수 안에 있는 쉼표는 선언자를 나누지 않는다.
+  for (const source of ['const f = (): Map<A, B> => (C = fake);', 'const f = function (): Map<A, B> { C = fake; };', 'const f = function (): Map<A, B>[] { C = fake; };', 'const f = v as Map<A, B> > (0, (C = fake));']) {
+    assert.deepEqual(heldMethods(`${source} C.run();`), [], source);
+  }
+  assert.deepEqual(heldMethods('const L = a < function (): A { return x; } ? C : {}; L.run = mock; C.run();'), ['s:C.stop']);
+});
+
+test('동적 이름의 원문은 서로게이트 쌍의 가운데에서 잘리지 않는다', () => {
+  for (let length = 190; length <= 200; length++) {
+    const { facts } = extract(`const C = NativeModules.C; cache[C['${'a'.repeat(length)}😀more' + s]()]; C.stop();`);
+    const method = facts.find(({ dynamic }) => dynamic)?.method ?? '';
+    assert.ok(method.endsWith('...') && method.length <= 200 && method.isWellFormed(), `${length}: ${method}`);
+  }
+});
+
+test('닫히지 않은 계산 키와 조회 인자가 겹겹이 있어도 선형 시간에 읽는다', () => {
+  for (const open of ['cache[', 'C[', 'C?.[', 'NativeModules[', 'requireNativeModule(']) {
+    const time = (count: number) => {
+      const start = performance.now();
+      extract(`const C = NativeModules.C; const v = ${open.repeat(count)}x;`);
+      return performance.now() - start;
+    };
+    time(1_000);
+    // 이차 시간이면 40,000겹의 원문 판독은 16억 번이라 수 초가 넘는다.
+    assert.ok(time(40_000) < 2_000, open);
+  }
+});
+
 test('계산 속성의 쉼표 연산자는 첫 식을 이름으로 확정하지 않는다', () => {
   const source = `NativeModules['A', 'B'].run(); const C = NativeModules.A; C['x', 'y']();`;
   assert.deepEqual(staticFacts(source), ['module-import A']);

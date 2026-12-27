@@ -12,7 +12,7 @@
 import type { BridgeFact, BridgeMechanism } from '../exchange/parse.ts';
 import { isSafeNonEmptyString } from '../exchange/parse.ts';
 import type { JsToken } from './lexer.ts';
-import { templateInterpolationCode, tokenEnd, tokenizeJsSource } from './lexer.ts';
+import { endsLoopTarget, templateInterpolationCode, tokenEnd, tokenizeJsSource } from './lexer.ts';
 import type { ScopedDeclarationInput, ScopedResolution, TokenRange } from './js-scopes.ts';
 import { sameBoundName, ScopedBindingTable } from './js-scopes.ts';
 
@@ -187,6 +187,8 @@ interface SuspendedDeclaration {
   readonly depth: number;
   /** `export const …`의 선언인지다. */
   readonly exported: boolean;
+  /** 안의 본문을 먼저 읽으려고 멈춘 선언 패턴의 여는 위치다. 있으면 그 패턴부터 이어 읽는다. */
+  readonly pattern?: number;
 }
 
 /**
@@ -348,6 +350,8 @@ interface ScanContext {
   moduleBindings: ReadonlyMap<string, BoundName>;
   /** 바깥 순회가 본문을 읽는 동안 멈춘 선언문 더미다(닫는 위치가 안쪽일수록 위). */
   readonly suspendedDeclarations: SuspendedDeclaration[];
+  /** 바깥 순회가 선언 패턴 안의 본문만 읽도록 건너뛸 위치다(지금 위치 → 다음에 읽을 위치). */
+  readonly patternJumps: Map<number, number>;
   readonly imports: ScannedImport[];
   /**
    * `imports`를 로컬 이름별로 나눈 색인이다(각 목록은 수집 순서). 식별자마다 import
@@ -616,6 +620,7 @@ function createBoundContext(source: string): ScanContext {
     interpolations: interpolationTokens(tokens),
     moduleBindings: new Map(),
     suspendedDeclarations: [],
+    patternJumps: new Map(),
     imports: [],
     importsByLocalName: new Map(),
     namedExports: new Map(),
@@ -1105,6 +1110,11 @@ function valueTypeArgumentsEnd(tokens: readonly JsToken[], open: number): number
   const next = tokens[close + 1];
   const after = tokens[close + 2]?.text ?? ';';
   const ends = (text: string) => valueSeparators.has(text) || valueTerminators.has(text);
+  // 줄이 바뀌면 `>` 뒤에 피연산자를 새로 시작하는 토큰이 와도 식은 타입 인수에서 끝난다(TypeScript와 같은 규칙).
+  if (next !== undefined && breaksBefore(tokens, close + 1) && !['<', '<<', '>', '+', '-'].includes(next.text)) return close;
+  // 화살표·함수의 반환 타입(`(): Map<A, B> =>`, `function (): Map<A, B> {`)과 배열 타입(`Map<A, B>[]`)이다.
+  if (next !== undefined && (next.text === '=>' || (next.text === '[' && after === ']') ||
+    (next.text === '{' && (returnTypeParamsClose(tokens, close + 1) ?? open) < open))) return close;
   return next === undefined || next.text === '(' || binaryOnlyOperators.has(next.text) ||
     (next.text === '.' && tokens[close + 2]?.kind === 'identifier') || next.kind === 'template' || ends(next.text) ||
     (assertionKeywords.has(next.text) && !ends(after)) ||
@@ -1119,7 +1129,7 @@ const binaryOnlyOperators = new Set([
 /** 값 식의 `<`(위치 `open`)가 여는 타입 인수와 바로 뒤에 붙은 단언(`make<A, B> as Factory`)의 마지막 위치다. 비교 연산이면 undefined다. */
 function valueAnglesEnd(tokens: readonly JsToken[], open: number): number | undefined {
   const close = valueTypeArgumentsEnd(tokens, open);
-  return close !== undefined && assertionKeywords.has(tokens[close + 1]?.text ?? '') ? assertionEnd(tokens, close + 2) - 1 : close;
+  return close !== undefined && assertionKeywords.has(tokens[close + 1]?.text ?? '') && !breaksBefore(tokens, close + 1) ? assertionEnd(tokens, close + 2) - 1 : close;
 }
 
 /** 위치 `from`부터 깊이 0의 값 구분 연산자나 식의 끝까지 건너뛴다. */
@@ -1137,6 +1147,11 @@ function skipToValueSeparator(tokens: readonly JsToken[], start: number, from: n
       continue;
     }
     if (valueSeparators.has(text) || valueTerminators.has(text) || text === '=>' || endsByLineBreak(tokens, start - 2, at, 0)) break;
+    if (tokens[at]!.kind === 'keyword' && (text === 'function' || text === 'class')) {
+      // 함수의 반환 타입 `:`는 값을 나누지 않는다.
+      at = functionBodyEnd(tokens, at) ?? at;
+      continue;
+    }
     const pair = bracketPairs.get(text);
     if (pair !== undefined) at = findMatching(tokens, at, text, pair) ?? tokens.length;
   }
@@ -1167,8 +1182,15 @@ const typePrefixWords = new Set(['as', 'satisfies', 'extends', 'is', 'asserts', 
 function completesType(tokens: readonly JsToken[], at: number): boolean {
   const token = tokens[at];
   if (typePrefixWords.has(token?.text ?? '') && !['.', '?.'].includes(tokens[at - 1]?.text ?? '')) {
-    // `C as is === x`처럼 뒤에 이항 연산자가 오면 그 낱말이 타입의 이름이다.
-    return binaryOnlyOperators.has(tokens[at + 1]?.text ?? '');
+    // 뒤에 타입이 올 수 없는 연산자가 오면 그 낱말이 타입의 이름이다(`C as is === x`).
+    const next = tokens[at + 1]?.text ?? '';
+    if (token!.text === 'extends') return false;
+    if (binaryOnlyOperators.has(next)) return true;
+    if (next !== '?' && (next === '(' || !assertionOperators.has(next))) return false;
+    // 타입에는 `async` 접두어가 없다. 다른 낱말은 타입이 시작될 자리에 있을 때 이름이다(`T extends is ? A : B`). 앞에 이름이
+    // 있으면 접두어다(`x is ?T`).
+    const before = tokens[at - 1];
+    return token!.text === 'async' || !isOperandEnd(before) || typePrefixWords.has(before!.text);
   }
   return isOperandEnd(token) || isBindingIdentifier(token) || plainTypeNames.has(token?.text ?? '') || ['>', '>>', '>>>', '}'].includes(token?.text ?? '');
 }
@@ -1267,10 +1289,46 @@ function arrowBodyEnd(tokens: readonly JsToken[], from: number, ternary: boolean
   return Math.min(at, tokens.length);
 }
 
-/** 위치 `at`이 앞 값에 붙은 `as`·`satisfies` 단언인지 본다. */
+/**
+ * 위치 `at`이 앞 값에 붙은 `as`·`satisfies` 단언인지 본다. 단언은 앞 값과 같은 줄에 있어야 한다 — 줄 첫머리의 `as`는 이름이다.
+ * `as as T`처럼 이어지면 값·단언·타입 이름이 번갈아 온다.
+ */
 function isAssertionKeyword(tokens: readonly JsToken[], at: number): boolean {
-  const before = tokens[at - 1];
-  return assertionKeywords.has(tokens[at]?.text ?? '') && (isOperandEnd(before) || (isBindingIdentifier(before) && before!.text !== 'as') || ['}', '!'].includes(before?.text ?? ''));
+  const word = (index: number) => assertionKeywords.has(tokens[index]?.text ?? '') && !['.', '?.'].includes(tokens[index - 1]?.text ?? '');
+  if (!word(at) || breaksBefore(tokens, at)) return false;
+  let first = at;
+  while (at - first < ASSERTION_RUN_LIMIT && word(first - 1) && !breaksBefore(tokens, first)) first--;
+  const before = tokens[first - 1];
+  const operand = !breaksBefore(tokens, first) && !isLoopSeparator(tokens, first - 1) && before?.text !== 'let' &&
+    !(before?.text === 'static' && ['=', ';', ':', '(', '!', '?', '}'].includes(tokens[first + 1]?.text ?? '')) &&
+    (isOperandEnd(before) || isBindingIdentifier(before) || ['}', '!'].includes(before?.text ?? ''));
+  return (at - first) % 2 === (operand ? 0 : 1);
+}
+
+/** 이어진 `as`·`satisfies`를 거슬러 볼 수 상한이다. */
+const ASSERTION_RUN_LIMIT = 64;
+
+/** 위치 `at`의 토큰과 앞 토큰의 끝 사이에 줄바꿈이 있는지 본다. 여러 줄에 걸친 템플릿·문자열은 끝난 줄로 본다. */
+function breaksBefore(tokens: readonly JsToken[], at: number): boolean {
+  const previous = tokens[at - 1];
+  const token = tokens[at];
+  if (previous === undefined || token === undefined || token.line === previous.line) return false;
+  if (previous.kind !== 'template' && previous.kind !== 'string') return true;
+  return previous.line + (previous.text.match(/\r\n|[\n\r\u2028\u2029]/g)?.length ?? 0) !== token.line;
+}
+
+/** 위치 `at`의 `of`가 for 머리의 구분자인지 본다. 앞에 반복 대상이 없으면 이름이다(`for (of of xs)`의 첫 `of`). */
+function isLoopSeparator(tokens: readonly JsToken[], at: number): boolean {
+  if (tokens[at]?.kind !== 'keyword' || tokens[at]!.text !== 'of') return false;
+  const open = enclosingOpen(tokens, at);
+  if (open === undefined || tokens[open]!.text !== '(' || !isForHeader(tokens, open)) return false;
+  for (let cursor = open + 1; cursor < at; cursor++) {
+    const { kind, text } = tokens[cursor]!;
+    if (text === ';' || (kind === 'keyword' && text === 'of' && endsLoopTarget(tokens[cursor - 1]))) return false;
+    const pair = bracketPairs.get(text);
+    if (pair !== undefined) cursor = findMatching(tokens, cursor, text, pair) ?? at;
+  }
+  return endsLoopTarget(tokens[at - 1]);
 }
 
 /**
@@ -1359,9 +1417,9 @@ function readValuePaths(context: ScanContext, start: number,
         if (['function', 'class'].includes(tokens[keyword]?.text ?? '')) end = functionBodyEnd(tokens, keyword) ?? end;
       }
       // 단언의 타입은 값을 바꾸지 않는다.
-      while (operand !== undefined && assertionKeywords.has(tokens[end + 1]?.text ?? '')) end = assertionEnd(tokens, end + 2) - 1;
+      while (operand !== undefined && assertionKeywords.has(tokens[end + 1]?.text ?? '') && !breaksBefore(tokens, end + 1)) end = assertionEnd(tokens, end + 2) - 1;
       let next = tokens[end + 1];
-      let ended = next === undefined || (operand !== undefined && next.line !== tokens[end]!.line && !expressionContinuations.has(next.text));
+      let ended = next === undefined || (operand !== undefined && breaksBefore(tokens, end + 1) && !expressionContinuations.has(next.text));
       if (!ended && !valueSeparators.has(next!.text) && !valueTerminators.has(next!.text)) {
         // 다른 연산의 피연산자이거나 경로로 시작하지 않는 값이다.
         composite = true;
@@ -1562,7 +1620,9 @@ class ValueFlows {
     const { tokens } = this.#context;
     const assigned: ValueFlow[] = [];
     let after = index + 1;
-    while ([')', '!'].includes(tokens[after]?.text ?? '')) after++;
+    while ([')', '!'].includes(tokens[after]?.text ?? '') || isAssertionKeyword(tokens, after)) {
+      after = isAssertionKeyword(tokens, after) ? assertionEnd(tokens, after + 1) : after + 1;
+    }
     if (valueAssignments.has(tokens[after]?.text ?? '')) assigned.push({ expression: after + 1 });
     let open = enclosingOpen(tokens, index);
     for (let steps = 0; open !== undefined && steps < UNSHADOWED_WALK_LIMIT; steps++) {
@@ -1734,7 +1794,7 @@ function readMemberPath(context: ScanContext, base: number): { start: number; en
     } else if (next === '!' && (['.', '[', ')', '='].includes(member?.text ?? ''))) {
       end++;
     } else if (tokens[start - 1]?.text === '(' && [')', 'as', 'satisfies'].includes(next ?? '') &&
-      !isCallParen(tokens, start - 1)) {
+      !isCallParen(tokens, start - 1) && (next === ')' || !breaksBefore(tokens, end + 1))) {
       const close = findMatching(tokens, start - 1, '(', ')');
       if (close === undefined) break;
       start--;
@@ -2047,6 +2107,8 @@ function eventDeclarations(tokens: readonly JsToken[]) {
 function collectBindings(context: ScanContext): void {
   const { tokens } = context;
   for (let index = 0; index < tokens.length; index++) {
+    // 선언 패턴에서는 기본값·계산 키 안의 본문만 읽고 나머지는 건너뛴다(suspendPattern).
+    for (let next = context.patternJumps.get(index); next !== undefined; next = context.patternJumps.get(index)) index = next;
     const resumed = resumeDeclaration(context, index);
     if (resumed !== undefined) {
       index = resumed;
@@ -2096,7 +2158,8 @@ function collectBindings(context: ScanContext): void {
       if (bound !== undefined && endsExpression(tokens, bound.endIndex)) {
         context.defaultExport = bound.value;
         context.trackedValueStarts.add(index + 4);
-        index = bound.endIndex;
+        // 조회 인자 안의 선언·재대입도 이 순회가 읽게 `=`까지만 지난다.
+        index += 3;
       }
       continue;
     }
@@ -2111,7 +2174,7 @@ function collectBindings(context: ScanContext): void {
       if (bound !== undefined && endsExpression(tokens, bound.endIndex)) {
         context.namedExports.set(tokens[index + 2]!.text, bound.value);
         context.trackedValueStarts.add(index + 4);
-        index = bound.endIndex;
+        index += 3;
       }
     }
   }
@@ -2159,8 +2222,7 @@ function functionBodyEnd(tokens: readonly JsToken[], keyword: number): number | 
     const close = tokens[open]?.text === '(' ? findMatching(tokens, open, '(', ')') : undefined;
     body = close === undefined ? undefined : bodyAfterParameters(tokens, close)?.body;
   } else {
-    body = keyword + 1;
-    while (body < tokens.length && tokens[body]!.text !== '{' && body < keyword + UNSHADOWED_WALK_LIMIT) body++;
+    body = classBodyOpen(tokens, keyword);
   }
   return body !== undefined && tokens[body]?.text === '{' ? findMatching(tokens, body, '{', '}') : undefined;
 }
@@ -2247,19 +2309,120 @@ function noteInterpolationReassignments(context: ScanContext, index: number): vo
  * 대입이 아니다.
  */
 function reassignsName(tokens: readonly JsToken[], index: number): boolean {
-  const after = tokens[index + 1];
-  const before = tokens[index - 1]?.text;
+  // 값을 바꾸지 않는 non-null `!`와 괄호·단언(`(M as any) = x`)은 지난다.
+  let first = index;
+  let last = index;
+  for (;;) {
+    const next = tokens[last + 1]?.text ?? '';
+    const following = tokens[last + 2]?.text ?? '';
+    if (next === '!' && (assignmentOperators.has(following) || [')', 'of', 'in', '++', '--'].includes(following))) {
+      last++;
+      continue;
+    }
+    if (tokens[first - 1]?.text !== '(' || (next !== ')' && !isAssertionKeyword(tokens, last + 1)) ||
+      (isOperandEnd(tokens[first - 2]) && !closesControlHead(tokens, first - 2))) break;
+    const close = findMatching(tokens, first - 1, '(', ')');
+    if (close === undefined || (next !== ')' && assertionEnd(tokens, last + 2) !== close) || isForHeader(tokens, first - 1)) break;
+    first--;
+    last = close;
+  }
+  const after = tokens[last + 1];
+  const before = tokens[first - 1]?.text;
   if (after !== undefined && (assignmentOperators.has(after.text) ||
-    ((after.text === '++' || after.text === '--') && after.line === tokens[index]!.line))) {
-    return !isEnumMemberName(tokens, index);
+    ((after.text === '++' || after.text === '--') && !breaksBefore(tokens, last + 1)))) {
+    return !isEnumMemberName(tokens, index) && !isDeclaredMemberName(tokens, index);
   }
   if (before === '++' || before === '--') return true;
-  if (before === '(' && after?.text === ')' && assignmentOperators.has(tokens[index + 2]?.text ?? '') &&
-    (!isOperandEnd(tokens[index - 2]) || closesControlHead(tokens, index - 2))) {
-    return true;
-  }
-  return before === '(' && isForHeader(tokens, index - 1) && after?.kind === 'keyword' &&
+  return before === '(' && isForHeader(tokens, first - 1) && after?.kind === 'keyword' &&
     (after.text === 'of' || after.text === 'in');
+}
+
+/**
+ * 위치 `index`의 이름이 값의 대입이 아니라 타입 별칭(`type get = C`), 타입 매개변수의 기본값(`class X<T = C>`), 클래스 필드
+ * (`class X { get = C }`)의 선언인지 본다.
+ */
+function isDeclaredMemberName(tokens: readonly JsToken[], index: number): boolean {
+  const before = tokens[index - 1];
+  if (before?.kind === 'identifier' && before.text === 'type' && !breaksBefore(tokens, index) &&
+    !['.', '?.'].includes(tokens[index - 2]?.text ?? '')) return true;
+  return classFieldHeads(tokens).has(index) || (['<', ',', 'const'].includes(before?.text ?? '') && isTypeParameterName(tokens, index));
+}
+
+/** `type X<…>`·`class X<…>`·`interface X<…>`·`function f<…>`의 타입 매개변수 이름인지 거슬러 본다. 상한을 넘으면 아니다. */
+function isTypeParameterName(tokens: readonly JsToken[], index: number): boolean {
+  let depth = 0;
+  for (let at = index - 1; at > 1 && index - at < TYPE_PARAMETER_LOOKBEHIND; at--) {
+    const { text } = tokens[at]!;
+    if (text === ';' || text === '(' || text === '[' || text === '{') return false;
+    if (typeClosers.has(text) && !['>', '>>', '>>>'].includes(text)) {
+      at = openingOf(tokens, at) ?? 0;
+      continue;
+    }
+    if (text !== '=>') depth += typeClosers.get(text) ?? 0;
+    if (text !== '<' || depth-- > 0) continue;
+    return ['type', 'class', 'interface', 'function', '*'].includes(tokens[at - 2]?.text ?? '') || tokens[at - 1]?.text === 'function';
+  }
+  return false;
+}
+
+/** 타입 매개변수 목록의 시작을 거슬러 찾는 토큰 수 상한이다. */
+const TYPE_PARAMETER_LOOKBEHIND = 64;
+
+/** 토큰 열마다 한 번 만든, 클래스 본문에서 필드의 첫 `=` 앞(이름·계산 이름·타입)에 있는 토큰 위치다. */
+const classFieldTables = new WeakMap<readonly JsToken[], ReadonlySet<number>>();
+
+/** 클래스 멤버의 이름과 타입 자리다. 그 뒤의 `=`는 바깥 변수의 대입이 아니라 필드의 초기값이다. */
+function classFieldHeads(tokens: readonly JsToken[]): ReadonlySet<number> {
+  let heads = classFieldTables.get(tokens);
+  if (heads !== undefined) return heads;
+  const found = new Set<number>();
+  tokens.forEach((token, index) => {
+    const open = token.kind === 'keyword' && token.text === 'class' ? classBodyOpen(tokens, index) : undefined;
+    const close = open === undefined ? undefined : findMatching(tokens, open, '{', '}');
+    let head = true;
+    for (let at = open === undefined ? 0 : open + 1; close !== undefined && at < close; at++) {
+      const { text } = tokens[at]!;
+      if (text === ';' || (!head && startsClassMember(tokens, at))) head = true;
+      else if (text === '=') head = false;
+      if (head) found.add(at);
+      const pair = bracketPairs.get(text);
+      if (pair !== undefined) at = findMatching(tokens, at, text, pair) ?? close;
+    }
+  });
+  heads = found;
+  classFieldTables.set(tokens, heads);
+  return heads;
+}
+
+/** 필드 초기값 뒤 위치 `at`에서 줄바꿈으로 새 멤버가 시작되는지 본다. */
+function startsClassMember(tokens: readonly JsToken[], at: number): boolean {
+  const previous = tokens[at - 1];
+  return breaksBefore(tokens, at) && !expressionContinuations.has(tokens[at]!.text) &&
+    (isOperandEnd(previous) || isBindingIdentifier(previous) || typeClosers.has(previous!.text) || ['!', '++', '--'].includes(previous!.text));
+}
+
+/** 위치 `keyword`의 `class`가 여는 본문 `{`다. 타입 인수와 상속절 안의 중괄호는 지난다. 클래스가 아니면 undefined다. */
+function classBodyOpen(tokens: readonly JsToken[], keyword: number): number | undefined {
+  // `class`라는 이름의 멤버·속성·JSX 속성이다.
+  if (['(', ':', ',', '=', '}', ';', '?', '!'].includes(tokens[keyword + 1]?.text ?? '')) return undefined;
+  let angles = 0;
+  // 상속절 안에서 먼저 닫혀야 할 클래스·함수 식의 본문 수다.
+  let inner = 0;
+  for (let at = keyword + 1; at < tokens.length && at < keyword + TYPE_ARGUMENTS_TOKEN_LIMIT; at++) {
+    const { kind, text } = tokens[at]!;
+    if (kind === 'keyword' && (text === 'class' || text === 'function')) inner++;
+    else if (text === '<') angles++;
+    else if (text === '>' || text === '>>' || text === '>>>') angles -= text.length;
+    else if (text === '{' && angles <= 0 && tokens[at - 1]!.text !== 'extends' && inner-- === 0) return at;
+    else if (text === ';' || text === ')' || text === ']' || text === '}') return undefined;
+    const pair = bracketPairs.get(text);
+    if (pair !== undefined) {
+      const close = findMatching(tokens, at, text, pair);
+      if (close === undefined) return undefined;
+      at = close;
+    }
+  }
+  return undefined;
 }
 
 /** 위치 `close`의 `)`가 제어문 머리(`if (…)`·`while (…)`·`for (…)`·`with (…)`)를 닫는지 본다 — 뒤는 문장의 시작이다. */
@@ -2311,6 +2474,9 @@ function decideAssignmentPattern(context: ScanContext, open: number, forHead: bo
   const { tokens } = context;
   const before = tokens[open - 1];
   if (forHead) return before?.text === '(' && isForHeader(tokens, open - 1);
+  // 문맥 키워드인 이름 뒤의 `[`도 멤버 접근이고(`of[C.run] = mock`), 클래스 본문의 `[식] = 값`은 계산 이름의 필드다.
+  if (tokens[open]!.text === '[' && ((before?.kind === 'keyword' && before.text !== 'let' && isBindingIdentifier(before) &&
+    !isLoopSeparator(tokens, open - 1)) || classFieldHeads(tokens).has(open))) return false;
   if (before !== undefined && (['const', 'let', 'var'].includes(before.text) || (tokens[open]!.text === '['
     ? isOperandEnd(before) && !closesControlHead(tokens, open - 1)
     : before.text === ':' || !['(', ',', '=', '[', ';', '{', '}'].includes(before.text)))) {
@@ -2401,7 +2567,7 @@ function resumeDeclaration(context: ScanContext, index: number): number | undefi
 function isDeclarationKeyword(tokens: readonly JsToken[], index: number): boolean {
   const token = tokens[index]!;
   if (token.kind !== 'keyword' || (token.text !== 'const' && token.text !== 'let' && token.text !== 'var')) return false;
-  return !['.', '?.', 'as'].includes(tokens[index - 1]?.text ?? '') && index + 1 < tokens.length &&
+  return !['.', '?.'].includes(tokens[index - 1]?.text ?? '') && !isAssertionKeyword(tokens, index - 1) && index + 1 < tokens.length &&
     declaratorStarts(tokens, index + 1);
 }
 
@@ -2550,7 +2716,7 @@ function collectExport(context: ScanContext, start: number): number {
     if (bound !== undefined && endsExpression(tokens, bound.endIndex)) {
       context.defaultExport = bound.value;
       context.trackedValueStarts.add(start + 2);
-      return bound.endIndex;
+      return start + 1;
     }
     // `export default M` — 로컬 바인딩을 거치는 형태다.
     const ident = tokens[start + 2];
@@ -2560,7 +2726,7 @@ function collectExport(context: ScanContext, start: number): number {
         context.defaultExport = resolved;
         context.trackedValueStarts.add(start + 2);
       }
-      return start + 2;
+      return start + 1;
     }
     return start + 1;
   }
@@ -2635,12 +2801,12 @@ function collectDeclaration(
   const scope = declarationScope(tokens, start);
   // `of`는 for 머리에서만 대상과 값을 나눈다. 그 밖의 자리에서는 이름이다(`let of⏎of = C`).
   const forHead = tokens[start - 1]?.text === '(' && isForHeader(tokens, start - 1);
-  let index = resume === undefined ? start + 1 : resume.close + 1;
+  let index = resume === undefined ? start + 1 : resume.pattern ?? resume.close + 1;
   // 선언자의 `,`는 깊이 0에만 온다 — `f(x, y = z)` 인자 안의 `,`는 무관하다.
   let depth = resume?.depth ?? 0;
   // 지금 위치가 선언자의 대상(이름·패턴) 구간인지다. 깊이 0의 `=`·`of`·`in`에서 끝나고 `,`에서 다시 시작한다.
-  // 멈춘 곳은 항상 초기값 안이다.
-  let target = resume === undefined;
+  // 멈춘 곳은 초기값 안이거나 본문을 먼저 읽은 패턴이다.
+  let target = resume === undefined || resume.pattern !== undefined;
   while (index < tokens.length) {
     const token = tokens[index]!;
     if (token.text === ';' && depth === 0) return index;
@@ -2682,14 +2848,18 @@ function collectDeclaration(
     // 초기값 안의 제네릭 호출·화살표 타입 인수(`useMemo<Record<string, unknown>>(…)`, `<T,>(x) => …`)는 한 덩어리로
     // 건너뛴다 — 그 안의 `,`를 선언자 구분으로 읽으면 대상 구간이 다시 열려 뒤 객체 리터럴이 패턴이 된다.
     if (!target) {
-      const end = valueAnglesEnd(tokens, index);
+      // 단언의 타입도 한 덩어리다 — 뒤의 `<`·`>`는 값의 비교다(`v as Box<A, B> < limit`).
+      const end = isAssertionKeyword(tokens, index) ? assertionEnd(tokens, index + 1) - 1 : valueAnglesEnd(tokens, index);
       if (end !== undefined) {
+        // 타입에는 대입이 없지만 템플릿 보간은 토큰 하나라 여기서 가르지 못한다.
+        for (let at = index; at <= end; at++) if (tokens[at]!.kind === 'template') noteReassignment(context, at);
         index = end + 1;
         continue;
       }
     }
     // 대상 구간의 `[`는 배열 구조 분해 패턴이다 — 그 이름도 선언이다.
     if (target && depth === 0 && token.text === '[') {
+      if (index !== resume?.pattern && suspendPattern(context, { start, depth, exported }, index)) return index;
       const next = collectPattern(context, index, scope, exported);
       if (next === undefined) return index;
       index = next;
@@ -2743,9 +2913,8 @@ function collectDeclaration(
         if (bound !== undefined && endsExpression(tokens, bound.endIndex)) {
           declareName(context, token.text, scope, { value: bound.value, initializerStart: cursor + 1 }, origin, flows);
           if (exported) context.namedExports.set(token.text, bound.value);
-          // 초기값 식 내부의 괄호는 depth에 반영되지 않았으니 마지막 토큰까지
-          // 건너뛴다 — `)`를 다시 처리하면 depth가 음수로 내려간다.
-          index = bound.endIndex + 1;
+          // 호출 순회는 조회 인자·계산 키 안도 읽는다. 그 안의 선언·재대입을 빠뜨리지 않게 다른 초기값처럼 `=`부터 읽는다.
+          index = cursor;
           continue;
         }
         const literal = readLiteralExpression(context, cursor + 1);
@@ -2769,6 +2938,7 @@ function collectDeclaration(
         context.suspendedDeclarations.push({ start, close, depth, exported });
         return index;
       }
+      if (index !== resume?.pattern && suspendPattern(context, { start, depth, exported }, index)) return index;
       const next = collectPattern(context, index, scope, exported);
       if (next === undefined) return index;
       index = next;
@@ -3183,15 +3353,14 @@ function resolveIn(context: ScanContext, table: ScopedBindingTable, name: string
  */
 function endsByLineBreak(tokens: readonly JsToken[], start: number, index: number, depth: number): boolean {
   const previous = tokens[index - 1];
-  if (depth !== 0 || index <= start + 1 || previous === undefined || tokens[index]!.line === previous.line) {
+  if (depth !== 0 || index <= start + 1 || previous === undefined || !breaksBefore(tokens, index)) {
     return false;
   }
   // 피연산자 뒤의 `!`는 TS non-null 후위 연산이고, `as const`의 `const`는 단언의 끝이다.
-  const operandEnd = isOperandEnd(previous) || ['}', '++', '--'].includes(previous.text) ||
+  const operandEnd = isOperandEnd(previous) || isContextualName(tokens, index - 1) || ['}', '++', '--'].includes(previous.text) ||
     (previous.text === '!' && isOperandEnd(tokens[index - 2])) ||
     (previous.text === 'const' && tokens[index - 2]?.text === 'as');
-  return operandEnd && tokens[index]!.text !== ',' &&
-    (!expressionContinuations.has(tokens[index]!.text) || startsWithAssertionName(tokens, index));
+  return operandEnd && tokens[index]!.text !== ',' && !expressionContinuations.has(tokens[index]!.text);
 }
 
 /** Babel·TS의 CommonJS import 변환 도우미와 그 결과의 모양(기본 export를 감싼 객체, 네임스페이스)이다. */
@@ -3238,16 +3407,16 @@ function endsExpression(
   if (next === undefined) return true;
   const sameLineEnd = next.text === ',' || next.text === ';' ||
     next.text === ')' || next.text === ']' || next.text === '}';
-  if (next.line === tokens[endIndex]!.line) return sameLineEnd;
+  if (!breaksBefore(tokens, endIndex + 1)) return sameLineEnd;
   return !expressionContinuations.has(next.text);
 }
 
-/** 줄이 바뀌어도 앞 식을 잇는 토큰이다 — ASI로 끝나지 않는 연속부다. */
+/** 줄이 바뀌어도 앞 식을 잇는 토큰이다 — ASI로 끝나지 않는 연속부다. `as`·`satisfies` 앞에서는 줄을 바꿀 수 없다. */
 const expressionContinuations = new Set([
   '.', '?.', '(', '[', '`', '?', ':',
   '+', '-', '*', '/', '%', '**', '&', '|', '^', '<', '>', '=',
   '&&', '||', '??', '=>', '==', '===', '!=', '!==', '<=', '>=',
-  'instanceof', 'in', 'as',
+  'instanceof', 'in',
 ]);
 
 /**
@@ -3294,10 +3463,10 @@ const typeClosers: ReadonlyMap<string, number> = new Map([
 /** 줄이 바뀌어도 앞 타입을 잇는 토큰이다(유니온·교차·멤버·인수·함수 타입·조건 타입·선언 목록). */
 const typeContinuations = new Set([...expressionContinuations, ',', ';', 'extends']);
 
-/** 줄 첫머리의 `as`·`satisfies`가 단언이 아니라 문장을 시작하는 이름인지 본다(`as = C`, `as.run = mock`). */
-function startsWithAssertionName(tokens: readonly JsToken[], index: number): boolean {
-  const next = tokens[index + 1]?.text ?? '';
-  return assertionKeywords.has(tokens[index]!.text) && (assignmentOperators.has(next) || next === '.' || next === '?.');
+/** 위치 `at`이 이름으로 쓰인 문맥 키워드인지 본다. 단언의 `as`와 for 머리의 `of` 구분자는 아니다. */
+function isContextualName(tokens: readonly JsToken[], at: number): boolean {
+  const token = tokens[at];
+  return token?.kind === 'keyword' && isBindingIdentifier(token) && !isAssertionKeyword(tokens, at) && !isLoopSeparator(tokens, at);
 }
 
 /**
@@ -3307,9 +3476,10 @@ function startsWithAssertionName(tokens: readonly JsToken[], index: number): boo
 function endsTypeByLineBreak(tokens: readonly JsToken[], index: number): boolean {
   const token = tokens[index];
   const previous = tokens[index - 1];
-  if (token === undefined || previous === undefined || token.line === previous.line) return false;
-  const typeEnd = isOperandEnd(previous) || typeClosers.has(previous.text) || previous.text === 'void';
-  return typeEnd && (!typeContinuations.has(token.text) || startsWithAssertionName(tokens, index));
+  if (token === undefined || previous === undefined || !breaksBefore(tokens, index)) return false;
+  const typeEnd = isOperandEnd(previous) || isContextualName(tokens, index - 1) || typeClosers.has(previous.text) || previous.text === 'void' ||
+    (previous.text === 'const' && isAssertionKeyword(tokens, index - 2));
+  return typeEnd && !typeContinuations.has(token.text);
 }
 
 /**
@@ -3357,16 +3527,58 @@ function collectPattern(context: ScanContext, open: number, scope: DeclarationSc
  * `let { [M = 'k']: v } = o`)을 반영한다. 패턴의 바인딩 이름은 선언이라 재대입이 아니다.
  */
 function noteDeclarationPatternReassignments(context: ScanContext, open: number, close: number): void {
-  const bindings = new Set(patternBindingNames(context.tokens, open, close).map(({ index }) => index));
+  const { tokens } = context;
+  const bindings = new Set(patternBindingNames(tokens, open, close).map(({ index }) => index));
+  const bodies = new Map(patternBodies(tokens, open, close).map(({ from, to }) => [from, to]));
   for (let index = open + 1; index < close; index++) {
-    if (!bindings.has(index)) noteReassignment(context, index);
+    const end = bodies.get(index);
+    // 본문은 바깥 순회가 이미 읽었다.
+    if (end !== undefined) index = end;
+    else if (!bindings.has(index)) noteReassignment(context, index);
   }
+}
+
+/** 선언 패턴 안에서 이름을 담지 않은 `{…}`다 — 기본값·계산 키 안의 함수·클래스 본문이나 객체 리터럴이다. */
+function patternBodies(tokens: readonly JsToken[], open: number, close: number): TokenRange[] {
+  const patterns = new Set([open]);
+  for (const { index } of patternBindingNames(tokens, open, close)) {
+    for (let outer = enclosingOpen(tokens, index); outer !== undefined && !patterns.has(outer); outer = enclosingOpen(tokens, outer)) patterns.add(outer);
+  }
+  const bodies: TokenRange[] = [];
+  for (let index = open + 1; index < close; index++) {
+    const end = tokens[index]!.text === '{' && !patterns.has(index) ? findMatching(tokens, index, '{', '}') : undefined;
+    if (end === undefined || end > close) continue;
+    if (end > index + 1) bodies.push({ from: index, to: end });
+    index = end;
+  }
+  return bodies;
+}
+
+/**
+ * 선언 패턴(여는 위치 `open`) 안에 본문이 있으면 선언을 멈추고, 바깥 순회가 그 본문만 최상위 코드처럼 읽은 뒤 패턴 끝에서
+ * 패턴부터 이어 읽게 한다. 호출 순회는 본문 안의 호출도 읽으므로 그 안의 선언이 빠지면 바깥 바인딩의 호출로 읽힌다. 선언은 원문
+ * 순서로 넣어야 하고, 깊은 중첩에서도 호출 스택을 쓰지 않는다.
+ */
+function suspendPattern(context: ScanContext, declaration: Pick<SuspendedDeclaration, 'start' | 'depth' | 'exported'>, open: number): boolean {
+  const { tokens } = context;
+  const text = tokens[open]!.text;
+  const close = findMatching(tokens, open, text, bracketPairs.get(text)!);
+  const bodies = close === undefined ? [] : patternBodies(tokens, open, close);
+  if (close === undefined || bodies.length === 0) return false;
+  let from = open + 1;
+  for (const body of bodies) {
+    if (from !== body.from + 1) context.patternJumps.set(from, body.from + 1);
+    from = body.to;
+  }
+  context.patternJumps.set(from, close);
+  context.suspendedDeclarations.push({ ...declaration, close, pattern: open });
+  return true;
 }
 
 /** 위치 `index`의 레지스트리 이름이 식의 값으로 끝나는지 본다 — 멤버 접근·호출·`&&`가 이어지면 값은 다른 것이다. */
 function registryValueEnds(tokens: readonly JsToken[], index: number): boolean {
   const next = tokens[index + 1]?.text;
-  if (next === '||' || next === '??' || next === 'as' || next === 'satisfies') return true;
+  if (next === '||' || next === '??' || (assertionKeywords.has(next ?? '') && !breaksBefore(tokens, index + 1))) return true;
   return next === '!' ? endsExpression(tokens, index + 1) : endsExpression(tokens, index);
 }
 
@@ -3650,7 +3862,7 @@ const assertionBreakers = new Set(['&&', '||', '??', '?', '==', '===', '!=', '!=
 
 /** `end` 뒤가 `as T`·`satisfies T` 단언뿐이고 거기서 식이 끝나는지 본다. */
 function endsWithAssertion(tokens: readonly JsToken[], end: number): boolean {
-  if (!['as', 'satisfies'].includes(tokens[end + 1]?.text ?? '')) return false;
+  if (!assertionKeywords.has(tokens[end + 1]?.text ?? '') || breaksBefore(tokens, end + 1)) return false;
   const stop = skipTypeAnnotation(tokens, end + 2);
   for (let index = end + 2; index < stop; index++) {
     const text = tokens[index]!.text;
@@ -3894,7 +4106,8 @@ function readArgument(
   // 그 외 표현식은 닫는 `)`나 같은 깊이의 `,`까지 원문을 보존한다.
   let depth = 0;
   let index = start;
-  while (index < tokens.length) {
+  // 원문은 앞부분만 남으므로(sanitizeExpression) 상한 뒤는 읽지 않는다. 닫히지 않은 괄호가 겹겹이 있어도 선형이다.
+  while (index < tokens.length && index - start <= ARGUMENT_TOKEN_LIMIT) {
     const current = tokens[index]!;
     const pair = bracketPairs.get(current.text);
     if (pair !== undefined) {
@@ -3922,6 +4135,9 @@ function readArgument(
   };
 }
 
+/** 동적 인자의 원문으로 읽는 토큰 수 상한이다. 토큰마다 한 글자 이상이라 남기는 원문(200자)보다 길다. */
+const ARGUMENT_TOKEN_LIMIT = 256;
+
 /** 타입 인수 구간을 찾을 때 읽는 토큰 수 상한이다. 넘으면 타입 인수로 보지 않는다(그 호출은 이탈로 센다). */
 const TYPE_ARGUMENTS_TOKEN_LIMIT = 512;
 
@@ -3933,6 +4149,9 @@ const typeArgumentStops = new Set([
   ';', '&&', '||', '??', '==', '===', '!=', '!==', '<=', '>=', '!', '+', '*', '/', '%', '**', '++', '--',
   '<<', '>>', '>>>', '?.', ...assignmentOperatorTexts(),
 ]);
+
+/** 안쪽 괄호 안에 있어도 타입일 수 없는 토큰이다. 객체 타입의 `;`과 mapped 타입의 `+`, 중첩 제네릭의 `>>`는 뺀다. */
+const bracketedTypeStops = new Set([...typeArgumentStops].filter((text) => ![';', '+', '*', '<<', '>>', '>>>'].includes(text)));
 
 /**
  * `<...>` 타입 인수 구간을 건너뛰어 닫는 `>`의 인덱스를 돌려준다. `nestedShifts`가 없으면 `>>`·`>>>`에서 멈춘다
@@ -3952,10 +4171,11 @@ export function skipTypeArguments(
   // 연 `<`마다 앞에 피연산자가 없어 타입 매개변수 목록일 수 있는지와, 그 바로 안에서 기본값 `=`를 지났는지다.
   const lists: { readonly declares: boolean; defaults: boolean }[] = [];
   // 안쪽 괄호마다 닫는 텍스트와 그 괄호를 연 시점의 제네릭 깊이다.
-  const brackets: { readonly close: string; readonly depth: number }[] = [];
+  const brackets: { readonly close: string; readonly depth: number; readonly signature: boolean; listed: boolean }[] = [];
   const limit = Math.min(tokens.length, start + TYPE_ARGUMENTS_TOKEN_LIMIT);
   for (let index = start; index < limit; index++) {
-    const text = tokens[index]!.text;
+    const token = tokens[index]!;
+    const { text } = token;
     if (nestedShifts && text === '<<') {
       // `Map<<T>(x: T) => T, B>`의 `<<`는 타입 인수와 그 첫 인수의 타입 매개변수 목록을 함께 연다.
       depth += 2;
@@ -3975,11 +4195,24 @@ export function skipTypeArguments(
     } else if (depth === 0) {
       return undefined;
     } else if (bracketPairs.has(text)) {
-      brackets.push({ close: bracketPairs.get(text)!, depth });
+      // 객체 타입의 메서드(`{ f(a: A, b: B): R }`)와 `import(…)`은 뒤에 `=>`가 없어도 목록이다.
+      brackets.push({ close: bracketPairs.get(text)!, depth, listed: false,
+        signature: text !== '(' || brackets.at(-1)?.close === '}' || tokens[index - 1]?.text === 'import' });
     } else if (text === ')' || text === ']' || text === '}') {
       // 괄호는 그 안에서 연 제네릭을 모두 닫은 뒤에만 닫힌다.
       const open = brackets.pop();
       if (open?.close !== text || open.depth !== depth) return undefined;
+      // `(A, B)`는 함수 타입의 매개변수 목록일 때만 타입이다. 아니면 쉼표식이다.
+      if (open.listed && !open.signature && tokens[index + 1]?.text !== '=>') return undefined;
+    } else if (token.kind === 'number' && text.startsWith('.')) {
+      // 리터럴 타입은 점으로 시작하지 않는다.
+      return undefined;
+    } else if (brackets.length > 0 && text === ',') {
+      if (brackets.at(-1)!.depth === depth) brackets.at(-1)!.listed = true;
+    } else if (brackets.length > 0 && bracketedTypeStops.has(text)) {
+      // 괄호 안에서도 대입·연산은 값 식이다. 안쪽 타입 매개변수의 기본값(`{ f<T = any>(x: T): T }`)만 지난다.
+      const { close, depth: outer } = brackets.at(-1)!;
+      if (text !== '=' || lists.length <= outer || (close !== '}' && lists.at(-1)!.declares !== true)) return undefined;
     } else if (brackets.length === 0 && typeArgumentStops.has(text)) {
       const list = lists.at(-1);
       if (text !== '=' || list?.declares !== true) return undefined;
@@ -4854,14 +5087,9 @@ function collectBoundMemberCall(context: ScanContext, start: number): number {
   const accessor = tokens[start + 1];
   // `M[expr]()` — 대괄호 접근은 식별자 바로 뒤에 온다.
   if (accessor?.text === '[') {
-    const arg = readArgument(context, start + 2, 'element');
-    if (arg === undefined) return start;
-    const bracketClose = findMatching(tokens, start + 1, '[', ']');
-    const called = bracketClose !== undefined &&
-      isCallAt(tokens, bracketClose + 1);
-    if (bound && called) {
-      record(arg.value ?? arg.expression, arg.value === undefined, accessor);
-    }
+    const bracketClose = bound ? findMatching(tokens, start + 1, '[', ']') : undefined;
+    const arg = bracketClose !== undefined && isCallAt(tokens, bracketClose + 1) ? readArgument(context, start + 2, 'element') : undefined;
+    if (arg !== undefined) record(arg.value ?? arg.expression, arg.value === undefined, accessor);
     // 키 식 안의 호출(`cache[C.run()]`)도 읽게 `[`까지만 지난다.
     return start + 1;
   }
@@ -4877,13 +5105,9 @@ function collectBoundMemberCall(context: ScanContext, start: number): number {
     return start + 1;
   }
   if (method.text === '[') {
-    const arg = readArgument(context, start + 3, 'element');
-    if (arg === undefined) return start;
-    const bracketClose = findMatching(tokens, start + 2, '[', ']');
-    const called = bracketClose !== undefined && isCallAt(tokens, bracketClose + 1);
-    if (bound && called) {
-      record(arg.value ?? arg.expression, arg.value === undefined, method);
-    }
+    const bracketClose = bound ? findMatching(tokens, start + 2, '[', ']') : undefined;
+    const arg = bracketClose !== undefined && isCallAt(tokens, bracketClose + 1) ? readArgument(context, start + 3, 'element') : undefined;
+    if (arg !== undefined) record(arg.value ?? arg.expression, arg.value === undefined, method);
     return start + 2;
   }
   return start;
@@ -5540,7 +5764,7 @@ function isNameOnlyPosition(
 function isEnumMemberName(tokens: readonly JsToken[], index: number): boolean {
   if (!['{', ','].includes(tokens[index - 1]?.text ?? '')) return false;
   const open = enclosingBrace(tokens, index);
-  return open !== undefined && tokens[open - 1]?.kind === 'identifier' && tokens[open - 2]?.text === 'enum' &&
+  return open !== undefined && isBindingIdentifier(tokens[open - 1]) && tokens[open - 2]?.text === 'enum' &&
     enclosingOpen(tokens, index) === open;
 }
 
@@ -5915,6 +6139,11 @@ export function findMatching(
   return undefined;
 }
 
+/** 서로게이트 쌍의 앞 반쪽인지 본다. */
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
 /**
  * 동적 표현식의 원문을 계약 필드가 허용하는 안전한 문자열로 바꾼다.
  *
@@ -5927,7 +6156,8 @@ export function sanitizeExpression(expression: string): string {
       .replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
-    if (cleaned.length > 200) return `${cleaned.slice(0, 197)}...`;
+    // 서로게이트 쌍의 가운데에서 자르지 않는다. 짝 없는 반쪽은 계약이 거부한다.
+    if (cleaned.length > 200) return `${cleaned.slice(0, isHighSurrogate(cleaned.charCodeAt(196)) ? 196 : 197)}...`;
     if (length >= expression.length) return cleaned;
   }
 }
