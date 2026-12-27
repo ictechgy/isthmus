@@ -1209,3 +1209,84 @@ test('거부한 매개변수 목록 안의 대입 패턴 반복은 토큰을 선
     assert.ok(large < small * 5, `${input(1)}: ${small} -> ${large}`);
   }
 });
+
+test('제어문 머리와 반복문의 of 뒤 증감은 전위 연산이다', () => {
+  const guarded = "if (typeof C.run === 'function') C.run();";
+  for (const head of ['if (true) ', 'if (true) !', 'while (a) ', 'for (;;) ', 'for (const v of b) ', 'do {} while (a) ', 'with (a) ', 'if (a) {} else ']) {
+    for (const operator of ['++', '--']) assert.deepEqual(heldMethods(`const L = C; ${head}${operator}L.run; ${guarded}`), ['s:C.stop'], head + operator);
+  }
+  assert.deepEqual(heldMethods('const L = C; for (const v of ++L.run || []) {} C.run();'), ['s:C.stop']);
+  assert.deepEqual(heldMethods('if (true) ++C; C.run();'), []);
+  for (const value of ['a++', 'f(a)++', 'o.if(a)++', 'of++', 'a!++']) assert.deepEqual(heldMethods(`${value}\nC.run()\n`), ['s:C.run', 's:C.stop'], value);
+});
+
+test('클래스 필드의 비교는 JSX 태그가 아니고 열린 요소가 있을 때만 닫는 태그가 온다', () => {
+  for (const value of ['1 < 2 ? <Card /> : null', '(1 < 2) ? <Card /> : null', 'a << 2 ? <Card>x</Card> : null', 'a < b && <A><B>x</B><D>y</D></A>', '1 < 2 ? <Card\n a={1}\n b\n /> : null', 'a < b ? <A>x</A> : <B />',
+    'a ? <A>x</A> : b < 3', 'a ? <A>x</A> : b << 3', '<A><B>x</B><D x={() => {}}><B x={a > 1} /></D></A>', '<A><B>x</B><D x="a > b" y={a > 1}\n z\n >y</D></A>', 'a ? <A>x</A> : 0 < /></.source', 'a ? <A>x</A> : 0 < /><div/.source.length', '0 < /><div/.source.length', '<A><B>x</B><D\n a={2}\n /></A>', '<A><B>x</B><D\n a={2}\n >\n text\n </D></A>', '<A>\n <A\n x={2}\n >x</A>\n </A>', '<Foo<T> a={1}\n b />']) {
+    assert.deepEqual(heldInTsx(`const Card = () => null; class K { p = ${value}\n C = {} } new K(); C.run();`), ['C.run', 'C.stop'], value);
+    assert.deepEqual(heldInTsx(`class K { p = ${value}\n m?(C: any): void { C.run(); } }`), ['C.stop'], value);
+  }
+  for (const value of ['0 < /><div/.source.length', '0 < /a><b/.source.length', '0 < /></', '1 < 2 ? 0 < /><div/.source : 1']) {
+    assert.deepEqual(heldMethods(`class K { p = ${value}\n C = {} } new K(); C.run();`), ['s:C.run', 's:C.stop'], value);
+  }
+});
+
+test('타입 매개변수의 기본값이 붙은 >=도 꺾쇠를 닫는다', () => {
+  for (const list of ['T extends Array<<U>() => U>=[]', 'T extends Array<<U>() => U> =[]', 'T extends A<B>={}', 'T extends A<B<D>>=X', 'T extends A<B<D<E>>>=[]', 'T extends Array<<U extends Array<string>=[]>() => U>=[]', 'T extends A<B>={}, U = T']) {
+    assert.deepEqual(heldMethods(`class K<${list}> { C = {} } new K(); C.run();`), ['s:C.run', 's:C.stop'], list);
+    for (const shadowed of [`function f<${list}>(C: any): void { C.run(); } f({ run: mock });`, `const f = <${list}>(C: any): void => { C.run(); };`, `const o = { f<${list}>(C: any) { C.run(); } };`, `class K { f<${list}>(C: any): void { C.run(); } }`]) {
+      assert.deepEqual(heldMethods(shadowed), ['s:C.stop'], shadowed);
+    }
+  }
+});
+
+test('단언의 타입 asserts는 줄 끝에서 완결된 이름이다', () => {
+  for (const operator of ['as', 'satisfies']) {
+    for (const type of ['asserts', 'T', 'A | asserts', '() => asserts']) {
+      assert.deepEqual(heldMethods(`type asserts = number; class K { p = 1 ${operator} ${type}\n C = {} } new K(); C.run();`), ['s:C.run', 's:C.stop'], `${operator} ${type}`);
+      assert.deepEqual(heldMethods(`class K { p = 1 ${operator} ${type}\n m?(C: any): void { C.run(); } }`), ['s:C.stop'], `${operator} ${type}`);
+    }
+  }
+});
+
+test('자기 함수의 yield·await를 담은 괄호는 매개변수 목록이 아니다', () => {
+  const branch = (list: string) => `const v = false ? (${list}) : x => { C.run(); }; v(1);`;
+  const kept = ['s:C.run', 's:C.stop'];
+  for (const list of ['C, yield', 'yield, C', 'C, (yield)', 'C, y = yield 1', 'C, [yield]']) {
+    for (const [head, tail] of [['function* g() {', '}'], ['function* g(): Generator<number, { a: 1 }> { if (a) { f(1); {', '} } }'], ['async function* g<T>() {', '}'], ['class K { *g() {', '} }'], ['class K { @D() static async *[g](): A<B> {', '} }'], ['const o = { a, *g() {', '} };']]) {
+      assert.deepEqual(heldMethods(`${head} ${branch(list)} ${tail}`), kept, `${head} ${list}`);
+    }
+  }
+  for (const [head, tail] of [['async function g() {', '}'], ['const g = async (): Promise<A> => {', '};'], ['class K { async g() {', '} }']]) {
+    for (const list of ['C, await', 'C, await x', 'C, y = await x']) assert.deepEqual(heldMethods(`${head} ${branch(list)} ${tail}`), kept, `${head} ${list}`);
+  }
+  assert.deepEqual(heldMethods(`export ${branch('C, y = await x')}`), kept);
+  // 이름으로 쓴 자리와 안쪽 함수의 것은 그대로 매개변수 목록이다.
+  for (const list of ['C, await: number', 'C, yield: number', 'C: any, y = async () => await x', 'C: any, y = async () => (await x)', 'C: any, y = function* () { yield 1; }', 'C: any, y = { async m() { await x; } }',
+    'C: any, y = class { *m() { yield; } }', 'C: any, { yield: y }: any', 'C: any, y: { await: number }']) {
+    assert.deepEqual(heldMethods(`const f = (${list}): void => { C.run(); };`), ['s:C.stop'], list);
+    assert.deepEqual(heldInTsx(`const f = (${list}): void => { C.run(); };`), ['C.stop'], list);
+    if (!/^C, /.test(list)) assert.deepEqual(heldMethods(`async function* g() { const f = (${list}): void => { C.run(); }; await f; yield f; }`), ['s:C.stop'], list);
+  }
+});
+
+test('비공개 이름의 호출과 쓰기는 철자가 같은 공개 문자열 키와 관계없다', () => {
+  const held = (body: string) => retained(`let C = NativeModules.C; class B { constructor() { return C; } } class K extends B { #run = mock; static f() { ${body} } } new K(); K.f();`, 'C', ['run', '#run']);
+  for (const body of ['C.#run();', 'C?.#run();', 'NativeModules.C.#run();', 'const L = C; L.#run();', "C['#run'] = mock; C['#run']();"]) assert.deepEqual(held(body), [], body);
+  for (const body of ["C['#run']();", "C?.['#run']();", "C.#run = mock; C['#run']();", "const L = C; ++L.#run; C['#run']();", "[C.#run] = [mock]; C['#run']();", "C.#run(); C['#run']();"]) assert.deepEqual(held(body), ['s:C.#run'], body);
+  assert.deepEqual(held('C.#run = mock; C.run();'), ['s:C.run']);
+});
+
+test('제너레이터·JSX·증감 판정은 토큰을 선형으로 읽는다', { timeout: 30_000 }, () => {
+  const inputs = [
+    (size: number) => `const L = C; ${'if (a) ++L.run; '.repeat(size)}`,
+    (size: number) => `function* g() { x = ${'(yield, '.repeat(size)}1${')'.repeat(size)}; }`,
+    (size: number) => `function* g() { ${'const v = a ? (C, yield) : x => { C.run(); }; '.repeat(size)} }`,
+    (size: number) => `class K { p = ${'a < b ? <A>x</A> : '.repeat(size)}1\n C = 1 }`,
+    (size: number) => `class K<${'T extends A<B>=[], '.repeat(size)}U> { C = 1 }`,
+  ];
+  for (const input of inputs) {
+    const [small, large] = [64, 256].map((size) => tokenReads(`let C = NativeModules.C; ${input(size)}`)) as [number, number];
+    assert.ok(large < small * 5, `${input(1)}: ${small} -> ${large}`);
+  }
+});
