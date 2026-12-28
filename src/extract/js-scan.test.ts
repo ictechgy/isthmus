@@ -819,7 +819,7 @@ test('모듈 값이 바인딩 추적을 벗어난 위치만 범위 밖 참조로
     'let Cam = NativeModules.Cam;\nCam = other;',
     'new NativeEventEmitter(NativeModules.Cam);',
     'if ((cached = NativeModules.Cam)) {}',
-    "const Cam = TurboModuleRegistry.get<Spec>('Cam') as Spec | null;",
+    "const Cam = TurboModuleRegistry.get<Spec>('Cam') as Spec || mock;",
     "const Cam = await requireNativeModule('Cam');",
     "import { NativeModules as NM } from 'react-native';\nconst { Cam } = NM;",
     'const registry = TurboModuleRegistry;',

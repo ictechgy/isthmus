@@ -250,9 +250,9 @@ isthmus check js-bridges.json ios-bridges.json android-bridges.json
 명령이 그대로 받는다.
 
 디렉터리 입력에서 `node_modules`·VCS·도구 캐시 디렉터리는 어디서나, `dist`·`build`·`coverage`·`out`과
-숨김 디렉터리는 프로젝트 루트 바로 아래에서만 조용히 건너뛴다. 더 깊은 곳의 같은 이름은 소스 폴더일 수
-있으므로, 건너뛰면 심볼릭 링크와 함께 `skipped-js-sources:` 한계로 알리고 `check`는 쓰이지 않은 네이티브
-핸들러·export·이벤트를 `-unverified`로 낸다. 읽게 하려면 그 디렉터리를 입력으로 함께 넘긴다. 파일
+숨김 디렉터리는 `--project`로 넘긴 루트 바로 아래에서만 조용히 건너뛴다. 더 깊은 곳이나 `--project`를
+생략했을 때의 같은 이름은 소스 폴더일 수 있으므로, 건너뛰면 심볼릭 링크와 함께 `skipped-js-sources:`
+한계로 알리고 `check`는 쓰이지 않은 네이티브 핸들러·export·이벤트를 `-unverified`로 낸다. 읽게 하려면 그 디렉터리를 입력으로 함께 넘긴다. 파일
 10,000개, 디렉터리 항목 200,000개, 깊이 64, 사실 100,000개를 넘으면 종료 코드 2다.
 
 ### SARIF 출력

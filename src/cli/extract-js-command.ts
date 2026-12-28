@@ -58,8 +58,8 @@ const EXCLUDED_DIRECTORIES = new Set([
 ]);
 
 /**
- * 빌드 산출물의 관례적 이름이다. 프로젝트 루트 바로 아래에서는 조용히 건너뛰고, 더 깊은 곳에서는 소스 폴더일 수도 있어
- * 건너뛴 수를 한계로 알린다. 점으로 시작하는 디렉터리도 같다.
+ * 빌드 산출물의 관례적 이름이다. `--project`로 받은 루트 바로 아래에서는 조용히 건너뛰고, 그 밖의 곳에서는 소스 폴더일 수도
+ * 있어 건너뛴 수를 한계로 알린다. 점으로 시작하는 디렉터리도 같다.
  */
 const BUILD_DIRECTORIES = new Set(['dist', 'build', 'coverage', 'out']);
 
@@ -122,7 +122,7 @@ export async function runExtractJsCommand(
 
   const discovered: { path: string; text: string }[] = [];
   const walk: WalkState = {
-    projectRoot, roots: new Set((roots as string[]).map(normalizeSeparators)), entries: 0,
+    ...(projectFlag === undefined ? {} : { projectRoot }), roots: new Set((roots as string[]).map(normalizeSeparators)), entries: 0,
     skippedDirectories: new Set(), skippedLinks: new Set(),
   };
   for (const [index, absolute] of (roots as string[]).entries()) {
@@ -257,7 +257,8 @@ export async function runExtractJsCommand(
 
 /** 모든 입력의 탐색이 함께 쓰는 상태다. */
 interface WalkState {
-  readonly projectRoot: string;
+  /** `--project`로 받은 루트다. 생략하면 실제 루트를 모르므로 없다 — 건너뛴 디렉터리를 모두 센다. */
+  readonly projectRoot?: string;
   /** 사용자가 직접 넘긴 입력의 실제 경로다. */
   readonly roots: ReadonlySet<string>;
   /** 지금까지 열거한 디렉터리 항목 수다. */

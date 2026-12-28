@@ -388,7 +388,7 @@ test('루트 아래의 빌드·숨김 디렉터리와 링크를 건너뛰면 v1�
     '/proj/src/linked': 'directory', '/proj/src/linked.ts': 'file', '/proj/src/notes.md': 'file',
   });
   const run = (...flags: string[]) => runExtractJsCommand(
-    ['extract-js', '/proj', ...flags], fileSystem, reader, fixedNow, '1.0.0');
+    ['extract-js', '/proj', '--project', '/proj', ...flags], fileSystem, reader, fixedNow, '1.0.0');
 
   const v1 = parseBridgeFactsDocument(JSON.parse((await run()).standardOutput));
   assert.deepEqual(v1.facts.map(({ channel }) => channel), ['Cam']);
@@ -397,6 +397,27 @@ test('루트 아래의 빌드·숨김 디렉터리와 링크를 건너뛰면 v1�
 
   const events = parseMessageBridgeDocument(JSON.parse((await run('--events')).standardOutput));
   assert.deepEqual(skippedOf(events), skippedOf(v1));
+});
+
+test('--project를 생략하면 입력 바로 아래의 빌드·숨김 디렉터리도 신고한다', async () => {
+  const { fileSystem, reader } = tree({
+    '/proj/src/a/b.js': "requireNativeModule('Cam').start();",
+    '/proj/src/build/a.js': "requireNativeModule('Cam').take();",
+    '/proj/src/.hidden/x.js': "requireNativeModule('Cam').hide();",
+    '/proj/src/node_modules/dep/index.js': "requireNativeModule('Dep');",
+  });
+  const run = async (...arguments_: string[]) => {
+    const { standardOutput, exitCode } = await runExtractJsCommand(['extract-js', ...arguments_], fileSystem, reader, fixedNow, '1.0.0');
+    assert.equal(exitCode, 0);
+    return skippedOf(JSON.parse(standardOutput))[0];
+  };
+  // 실제 루트를 모르므로 `src`를 루트로 보고 조용히 건너뛰지 않는다.
+  for (const flags of [[], ['--events'], ['--project', '/proj']]) assert.match(await run('/proj/src', ...flags) ?? '', /^skipped-js-sources: 2 nested /, flags.join(' '));
+  assert.match(await run('/proj/src/a', '/proj/src') ?? '', /^skipped-js-sources: 2 nested /);
+  // 루트를 밝혔거나, 건너뛴 디렉터리를 입력으로 넘겼거나, 종속성만 건너뛰었으면 신고하지 않는다.
+  assert.equal(await run('/proj/src', '--project', '/proj/src'), undefined);
+  assert.equal(await run('/proj/src', '/proj/src/build', '/proj/src/.hidden'), undefined);
+  assert.equal(await run('/proj/src/a'), undefined);
 });
 
 test('대상을 확인하지 못한 링크는 이름과 무관하게 v1·--events 문서 모두 신고한다', async () => {
