@@ -278,11 +278,11 @@ The output is the same `bridge-facts` version 1 document the sister tools
 produce, so every consuming command accepts it unchanged.
 
 Directory inputs skip `node_modules`, VCS and tool-cache directories anywhere, and
-`dist`/`build`/`coverage`/`out` and hidden directories directly under the project root. The same
-names deeper in the tree may hold sources, so skipping them, like skipping a symbolic link, is
-reported as `skipped-js-sources:`, and `check` then reports unused native handlers, exports and
-events as `-unverified`. Pass such a directory as an extra input to have it read. More than
-10,000 files, 200,000 directory entries, 64 levels, or 100,000 facts exits 2.
+`dist`/`build`/`coverage`/`out` and hidden directories directly under the root given with
+`--project`. The same names deeper in the tree, or anywhere when `--project` is omitted, may hold
+sources, so skipping them, like skipping a symbolic link, is reported as `skipped-js-sources:`, and
+`check` then reports unused native handlers, exports and events as `-unverified`. Pass such a
+directory as an extra input to have it read. More than 10,000 files, 200,000 directory entries, 64 levels, or 100,000 facts exits 2.
 
 ### SARIF output
 

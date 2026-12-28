@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import ts from 'typescript';
 import { templateInterpolationCode, tokenizeJsSource } from './lexer.ts';
 
 /**
@@ -426,4 +427,59 @@ test('이름으로 쓴 문맥 키워드 뒤의 `/`는 나눗셈이고, for 머�
   }
   const texts = tokenizeJsSource('for (const x of /a[/]b/g.exec(y)) z').map(({ text }) => text);
   assert.ok(texts.includes('y') && texts.includes('exec') && !texts.includes('b'));
+});
+
+/** TypeScript 파서가 읽은 식별자의 원문 위치다. 보간이 있는 템플릿은 토큰 하나라 그 안은 뺀다. */
+function parsedIdentifiers(source: string): number[] {
+  const file = ts.createSourceFile('a.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  assert.deepEqual((file as unknown as { parseDiagnostics: unknown[] }).parseDiagnostics, [], source);
+  const found: number[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isTemplateExpression(node)) return;
+    if (ts.isIdentifier(node)) found.push(node.getStart(file));
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return found.sort((left, right) => left - right);
+}
+
+test('JSX의 식별자 위치가 TypeScript 파서와 같고 글자는 토큰이 아니다', () => {
+  const texts = ['', 'word', "it's", '`', '"', 'http://a.b', '/* x', '/ 2', 'a; b, c = (1', '\n line\n'];
+  const elements = texts.flatMap((text) => [
+    `<A>${text}</A>`, `<><B>${text}</B>${text}{x.one()}</>`, `<A.B c="${text.replaceAll('"', '')}" d={x.two()}>${text}<C/>${text}</A.B>`,
+    `<A b={<B>${text}</B>} {...rest}>{y ? <C>${text}</C> : undefined}${text}</A>`,
+  ]);
+  elements.push('<Fade in />', '<A for="x" class=\'y\'>z</A>', '<my-el aria-label="a\\" />', '<svg:path xlink:href="b" />', '<List<Item<A>, () => void> data={d}>x</List>', '<A /* > */ b // >\n>c</A>',
+    '<A b="1\n2">{/* } */}{`${x}`}</A>', '<A>{{ a: "}" }.a}</A>', '< A >x</ A >', '<A b=<B>it\'s</B> />', '<A>\n<A>x</A>\n</A>', '<A b={{ c: 1 }}>&nbsp;</A>');
+  for (const element of elements) {
+    for (const source of [`const e = ${element}; after();`, `f(${element}, after)`, `const g = () => { return ${element}; }\nafter()`, `a < b && ${element} / after`, `[${element}, ${element}, after]`]) {
+      const tokens = tokenizeJsSource(source);
+      // `aria-label`은 파서에게 이름 하나, 토큰으로는 셋이다. 첫 조각만 견준다.
+      assert.deepEqual(tokens.filter(({ kind }, at) => kind === 'identifier' && tokens[at - 1]?.text !== '-').map(({ offset }) => offset), parsedIdentifiers(source), source);
+      for (const token of tokens) assert.equal(source.slice(token.offset, token.offset + token.text.length), token.text, source);
+    }
+  }
+});
+
+test('비교·타입 인수·제네릭 화살표의 <는 JSX 태그가 아니다', () => {
+  const words = (source: string) => tokenizeJsSource(source).map(({ text }) => text).join(' ');
+  // 뒤에 같은 이름의 닫는 태그가 있어도 값 뒤의 `<`는 비교다.
+  assert.equal(words("a < T > it's; <T>x</T>").slice(0, 10), "a < T > it");
+  for (const head of ['<T,>(x: T) => x', '<T extends A>(x: T) => x', '<T extends A = {}>(x: T) => x', "<const T = 'a'>(x: T) => x", '<any>x', '<T>(x: T) => x', '<Foo<Bar>>x']) {
+    const tokens = tokenizeJsSource(`const f = ${head};\nconst s = 'q'; after()`);
+    assert.deepEqual(tokens.slice(-6).map(({ text }) => text), ['=', "'q'", ';', 'after', '(', ')'], head);
+  }
+});
+
+test('닫히지 않는 JSX 후보는 뒤 코드를 글자로 삼키지 않는다', () => {
+  for (const source of ['const a = <A>x; const b = <A>y</A>; after()', 'x = <A b="1" (</A>; after()', 'x = <A><B></A>; after()', 'x = <A></B></A>; after()', 'x = <A><br>y</A>; after()', 'x = <A>1 < 2</A>; after()']) {
+    assert.ok(tokenizeJsSource(source).some(({ text }) => text === 'after'), source);
+  }
+  // 짝이 맞지 않아 JSX로 읽지 못해도 닫는 태그의 `/`는 정규식이 아니다.
+  assert.ok(tokenizeJsSource('</A>; after()').some(({ text }) => text === 'after'));
+  // 태그 후보가 많아도 다시 읽는 횟수는 정해져 있고 깊은 중첩에서도 재귀하지 않는다.
+  const size = 5_000;
+  for (const source of [`x=${'<A>'.repeat(size)}</A>`, `x=${'<A b={'.repeat(size)}`, 'x=<A b="1" (</A>;'.repeat(size), `x=${'<A b={'.repeat(size)}1${'}/>'.repeat(size)}`]) {
+    assert.ok(tokenizeJsSource(source).length > size);
+  }
 });

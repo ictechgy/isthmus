@@ -12,7 +12,7 @@
 import type { BridgeFact, BridgeMechanism } from '../exchange/parse.ts';
 import { isSafeNonEmptyString } from '../exchange/parse.ts';
 import type { JsToken } from './lexer.ts';
-import { loopSeparators, plainTypeNames, templateInterpolationCode, tokenEnd, tokenizeJsSource } from './lexer.ts';
+import { isJsxContainer, jsxElementEnd, loopSeparators, plainTypeNames, templateInterpolationCode, tokenEnd, tokenizeJsSource } from './lexer.ts';
 import type { ScopedDeclarationInput, ScopedResolution, TokenRange } from './js-scopes.ts';
 import { sameBoundName, ScopedBindingTable } from './js-scopes.ts';
 
@@ -2943,7 +2943,6 @@ function classFieldHeads(tokens: readonly JsToken[]): ReadonlySet<number> {
   let heads = classFieldTables.get(tokens);
   if (heads !== undefined) return heads;
   const found = new Set<number>();
-  let closings: ReadonlySet<string> | undefined;
   tokens.forEach((token, index) => {
     const open = token.kind === 'keyword' && token.text === 'class' ? classBodyOpen(tokens, index) : undefined;
     const close = open === undefined ? undefined : findMatching(tokens, open, '{', '}');
@@ -2952,10 +2951,8 @@ function classFieldHeads(tokens: readonly JsToken[]): ReadonlySet<number> {
     let asserted: { readonly from: number; conditions: number; branches: number } | undefined;
     let angles: { readonly at: number; readonly tag: boolean }[] = [];
     let closed = -1;
-    // 그중 피연산자 자리에서 연 JSX 태그나 타입 목록(`<Card⏎a={1}⏎/>`)의 수다. 그 안의 줄바꿈은 필드를 끝내지 않는다. 비교의 `<`는 세지 않는다.
+    // 그중 피연산자 자리에서 연 타입 목록(`<T⏎extends A⏎>(…)`)의 수다. 그 안의 줄바꿈은 필드를 끝내지 않는다. 비교의 `<`는 세지 않는다.
     let tags = 0;
-    // 이 초기값에서 열려 닫는 태그를 기다리는 JSX 요소의 이름이다. 이름공간·멤버 이름은 첫 낱말만 담는다.
-    let elements: string[] = [];
     // 마지막으로 닫힌 JSX 요소의 끝이다.
     let element = -1;
     for (let at = open === undefined ? 0 : open + 1; close !== undefined && at < close; at++) {
@@ -2967,7 +2964,6 @@ function classFieldHeads(tokens: readonly JsToken[]): ReadonlySet<number> {
         asserted = undefined;
         angles = [];
         tags = 0;
-        if (head) elements = [];
       } else if (at !== asserted?.from && assertionKeywords.has(text) && !breaksBefore(tokens, at) && endsInitializer(tokens, at - 1, asserted !== undefined, closed)) {
         // 단언의 타입은 `as` 다음 줄에서 시작할 수도 있다.
         asserted = { from: at + 1, conditions: 0, branches: 0 };
@@ -2980,55 +2976,29 @@ function classFieldHeads(tokens: readonly JsToken[]): ReadonlySet<number> {
         } else if (text === ':' && asserted.branches > 0) asserted.branches--;
         else if (valueSeparators.has(text) || (assertionOperators.has(text) && text !== '(' && completesType(tokens, at - 1))) asserted = undefined;
       }
+      const jsx = head ? undefined : jsxElementEnd(tokens[at]!);
+      if (jsx !== undefined) {
+        // JSX 요소는 한 덩어리다. 그 안의 줄바꿈은 필드를 끝내지 않는다.
+        asserted = undefined;
+        at = closed = element = jsx;
+        continue;
+      }
       if (!head && typeOpeners.has(text)) {
         const angle = asserted === undefined ? undefined : balancedTypeArguments(tokens, at);
         if (angle !== undefined && angle < close) {
           at = closed = angle;
           continue;
         }
-        // 열린 요소의 자식 자리에는 비교가 없다(`<A>⏎<B⏎a={1}⏎/>`).
-        const tag = elements.length > 0 || !endsInitializer(tokens, at - 1, asserted !== undefined, closed);
+        const tag = !endsInitializer(tokens, at - 1, asserted !== undefined, closed);
         asserted = undefined;
         for (let count = text.length; count > 0; count--) angles.push({ at, tag });
         if (tag) tags += text.length;
       } else if (!head && /^>+=?$/.test(text)) {
-        // 줄 끝의 `>`는 짝인 `<`부터 타입 인수로 읽히거나(`f<A>⏎`) JSX 요소를 닫을 때만(`<Card />⏎`) 식을 끝낸다. 아니면 비교다.
+        // 줄 끝의 `>`는 짝인 `<`부터 타입 인수로 읽힐 때만(`f<A>⏎`) 식을 끝낸다. 아니면 비교다.
         const popped = angles.splice(-text.replace('=', '').length);
         const opened = popped[0]?.at;
-        // `<`가 정규식으로 읽힌 닫는 태그 안에 있으면(`/B><C`, `/B></`) 그 토큰의 나머지가 태그의 앞부분이다.
-        const embedded = opened !== undefined && tokens[opened]!.kind === 'other' ? unfinishedTag(tokens[opened]!.text) : undefined;
-        const selfClosing = tokens[at - 1]!.text === '/' || (at - 1 === opened && embedded?.closing === false && tokens[opened]!.text.endsWith('/'));
-        if (embedded?.closing === true) closeElement(elements, opened! + 1 === at ? '' : tokens[opened! + 1]!.text);
-        else if (popped[0]?.tag === true && !selfClosing) {
-          // 닫는 태그가 없으면 타입 단언(`<T>x`)이나 제네릭 화살표다.
-          const name = embedded?.name ?? (opened! + 1 === at ? '' : tokens[opened! + 1]!.text);
-          if ((closings ??= closingTagNames(tokens)).has(name)) elements.push(name);
-        }
-        if (opened !== undefined && !text.endsWith('=') && breaksBefore(tokens, at + 1) &&
-          (selfClosing || embedded?.closing === true || balancedTypeArguments(tokens, opened) === at)) {
-          closed = at;
-          if (selfClosing || embedded?.closing === true) element = at;
-        }
+        if (opened !== undefined && !text.endsWith('=') && breaksBefore(tokens, at + 1) && balancedTypeArguments(tokens, opened) === at) closed = at;
         for (const { tag } of popped) if (tag) tags--;
-      } else if (!head && tokens[at]!.kind === 'other' && tokens[at - 1]!.text === '<' && elements.includes(closingTagName(text))) {
-        // 어휘 분석은 닫는 태그(`</Card>`)의 `/`부터를 정규식으로 읽는다. 같은 줄에 닫는 태그가 이어지면(`</B></A>`) 다음 `/`에서 끊긴다.
-        // 그 이름의 요소가 열려 있지 않으면 비교 뒤의 정규식이다(`0 < /><div/.source`).
-        if (angles.pop()?.tag) tags--;
-        closeElement(elements, closingTagName(text));
-        if (continuesTag(text, elements, closings ??= closingTagNames(tokens))) {
-          angles.push({ at, tag: true });
-          tags++;
-        } else {
-          // 태그가 아닌 `/`에서 끝나면 그 뒤는 잘못 끊긴 정규식이다(`/A> : 0 < /></.source`). 그 줄의 끝까지 한 값으로 지난다.
-          if (text.endsWith('/')) {
-            while (at + 1 < close && !breaksBefore(tokens, at + 1)) {
-              at++;
-              const pair = bracketPairs.get(tokens[at]!.text);
-              if (pair !== undefined) at = findMatching(tokens, at, tokens[at]!.text, pair) ?? at;
-            }
-          }
-          element = at;
-        }
       }
       // 메서드의 타입 매개변수와 필드 타입의 인수는 한 덩어리다. 그 안의 기본값 `=`는 초기값이 아니다.
       const end = head && text === '<' ? typeParametersEnd(tokens, at) : undefined;
@@ -3046,81 +3016,6 @@ function classFieldHeads(tokens: readonly JsToken[]): ReadonlySet<number> {
   heads = found;
   classFieldTables.set(tokens, heads);
   return heads;
-}
-
-/** 정규식으로 읽힌 닫는 태그(`/Card>…`)의 첫 이름이다. `</>`면 빈 문자열이다. */
-function closingTagName(text: string): string {
-  return /^\/\s*([^\s.:\-<>/]*)[^<>]*>/.exec(text)?.[1] ?? '/';
-}
-
-/** 정규식으로 읽힌 닫는 태그 안에서 이어진 태그 하나다. `from`은 `<`의 위치, `complete`는 `>`까지 있는지다. */
-interface EmbeddedTag { readonly from: number; readonly name: string; readonly closing: boolean; readonly complete: boolean }
-
-/** 정규식으로 읽힌 닫는 태그(`/A><B x={a > 1}>…`) 안의 `<`마다 태그를 읽는다. 속성의 중괄호와 따옴표 안의 `>`는 태그를 끝내지 않는다. */
-function embeddedTags(text: string): EmbeddedTag[] {
-  const tags: EmbeddedTag[] = [];
-  let tag: { from: number; name: string; closing: boolean } | undefined;
-  let braces = 0;
-  let quote = '';
-  for (let at = 0; at < text.length; at++) {
-    const char = text[at]!;
-    if (quote !== '') {
-      if (char === quote) quote = '';
-    } else if (char === '{') braces++;
-    else if (char === '}') braces = Math.max(0, braces - 1);
-    else if (braces > 0) continue;
-    else if (char === '<' && text[at + 1] === '<') {
-      // 시프트 연산이다.
-      at++;
-      tag = undefined;
-    } else if (char === '<') {
-      const [, slash, name] = /^\s*(\/?)([^\s.:\-<>/{}]*)/.exec(text.slice(at + 1, at + 129))!;
-      tag = { from: at, name: name!, closing: slash === '/' };
-    } else if (tag !== undefined && char === '>') {
-      tags.push({ ...tag, complete: true });
-      tag = undefined;
-    } else if (tag !== undefined && (char === '"' || char === "'")) quote = char;
-  }
-  if (tag !== undefined) tags.push({ ...tag, complete: false });
-  return tags;
-}
-
-/**
- * 정규식으로 읽힌 닫는 태그 뒤의 나머지에서 연 요소를 `elements`에 담고, 토큰이 끝나지 않은 태그에서 끝나는지 돌려준다. 바깥 요소가 열려
- * 있거나 앞이 연산자일 때만 태그다(`/A> : <B /`). 아니면 비교다(`/A> : 0 < /`).
- */
-function continuesTag(text: string, elements: string[], closings: ReadonlySet<string>): boolean {
-  for (const { from, name, closing, complete } of embeddedTags(text)) {
-    let before = from - 1;
-    while (/\s/.test(text[before]!)) before--;
-    const opens = elements.length > 0 || (!closing && !/[\w$)\]}"'`]/.test(text[before]!));
-    if (!complete) return opens;
-    if (opens && closings.has(name)) elements.push(name);
-  }
-  return false;
-}
-
-/** 정규식으로 읽힌 닫는 태그 뒤에 같은 토큰 안에서 열리고 끝나지 않은 태그(`/B><C a`, `/B></`)다. */
-function unfinishedTag(text: string): EmbeddedTag | undefined {
-  const last = embeddedTags(text).at(-1);
-  return last?.complete === false ? last : undefined;
-}
-
-/** 파일에 있는 닫는 태그의 첫 이름들이다. 정규식으로 읽힌 토큰 안에서 이어진 것(`/B></`)도 담는다. */
-function closingTagNames(tokens: readonly JsToken[]): ReadonlySet<string> {
-  const names = new Set<string>();
-  tokens.forEach(({ kind, text }, at) => {
-    if (kind !== 'other') return;
-    if (tokens[at - 1]?.text === '<') names.add(closingTagName(text));
-    if (unfinishedTag(text)?.closing === true) names.add(tokens[at + 1]?.text === '>' ? '' : tokens[at + 1]?.text ?? '');
-  });
-  return names;
-}
-
-/** 이름이 `name`인 가장 안쪽 JSX 요소를 그 안에서 연 것과 함께 닫는다. */
-function closeElement(elements: string[], name: string): void {
-  const last = elements.lastIndexOf(name);
-  if (last !== -1) elements.length = last;
 }
 
 /**
@@ -3690,7 +3585,7 @@ function collectDeclaration(
         const interop = recordInteropRequire(context, token.text, cursor + 1);
         if (interop !== undefined) origin = { ...origin, ...interop };
         const bound = readModuleExpression(context, cursor + 1);
-        if (bound !== undefined && endsExpression(tokens, bound.endIndex)) {
+        if (bound !== undefined && endsAssertedExpression(tokens, bound.endIndex)) {
           declareName(context, token.text, scope, { value: bound.value, initializerStart: cursor + 1 }, origin, flows);
           if (exported) context.namedExports.set(token.text, bound.value);
           // 호출 순회는 조회 인자·계산 키 안도 읽는다. 그 안의 선언·재대입을 빠뜨리지 않게 다른 초기값처럼 `=`부터 읽는다.
@@ -3930,6 +3825,7 @@ const statementKeywords = new Set([
 function classifyBrace(tokens: readonly JsToken[], open: number): 'function' | 'block' | 'other' {
   const before = tokens[open - 1];
   if (before === undefined) return 'block';
+  if (isJsxContainer(tokens[open]!)) return 'other';
   if (before.text === '=>' || before.text === 'static') return 'function';
   if (blockOpeners.has(before.text)) return 'block';
   if (before.text === ':' && endsClause(tokens, open - 1)) return 'block';
@@ -4161,6 +4057,17 @@ function endsExpression(
     next.text === ')' || next.text === ']' || next.text === '}';
   if (!breaksBefore(tokens, endIndex + 1)) return sameLineEnd;
   return !expressionContinuations.has(next.text);
+}
+
+/**
+ * `endIndex`에서 끝난 값 뒤에 완결된 non-null `!`와 `as T`·`satisfies T`만 붙고 거기서 식이 끝나는지 본다. 단언은 값을 바꾸지
+ * 않는다. 타입 뒤에 값 연산자가 이어지면(`X as T || mock`, `X as T > 1`) 다른 값이다.
+ */
+function endsAssertedExpression(tokens: readonly JsToken[], endIndex: number): boolean {
+  let end = endIndex;
+  while (tokens[end + 1]?.text === '!' && !breaksBefore(tokens, end + 1)) end++;
+  if (isAssertionKeyword(tokens, end + 1)) end = assertionEnd(tokens, end + 2) - 1;
+  return endsExpression(tokens, end);
 }
 
 /** 줄이 바뀌어도 앞 식을 잇는 토큰이다 — ASI로 끝나지 않는 연속부다. `as`·`satisfies` 앞에서는 줄을 바꿀 수 없다. */
@@ -6525,6 +6432,8 @@ function isDiscardedStatement(tokens: readonly JsToken[], start: number, end: nu
 /** 위치 `open`의 `{`가 블록(함수·제어문 본문, 블록 문)을 여는지 본다. 앞 토큰으로만 판정한다. */
 function opensBlock(tokens: readonly JsToken[], open: number): boolean {
   const before = tokens[open - 1];
+  // JSX 글자는 토큰이 아니어서 이어진 자식 `{a} 글자 {b}`의 `{`도 `}` 뒤에 온다.
+  if (isJsxContainer(tokens[open]!)) return false;
   return before === undefined || [')', ';', '{', '}', '=>', 'else', 'do', 'try', 'finally'].includes(before.text);
 }
 

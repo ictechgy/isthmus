@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseMessageBridgeDocument } from '../exchange/messages.ts';
 import { createJsEventFactsDocument } from './js-events.ts';
+import { scanJsEvents } from './js-scan.ts';
 
 function scan(text: string) {
   return parseMessageBridgeDocument(createJsEventFactsDocument([{ path: 'src/events.ts', text }], 'test',
@@ -161,4 +162,9 @@ e.addListener('outside', cb);`);
     assert.deepEqual(scan(`var RN = require('react-native'); ${mutation}
 var e = new RN.NativeEventEmitter(); e.addListener('wrong', cb);`).facts, []);
   }
+});
+
+test('닫는 JSX 태그와 글자의 아포스트로피 뒤 구독을 읽는다', () => {
+  const { facts } = scanJsEvents("import { DeviceEventEmitter } from 'react-native';\nconst A = () => <View><Text>it's</Text><B on={() => DeviceEventEmitter.addListener('ready', f)} /></View>;");
+  assert.equal(facts.length, 1);
 });

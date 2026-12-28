@@ -368,11 +368,12 @@ test('타입 주석만 있는 선언 뒤의 모듈 선언은 앞 이름이 아�
 
 test('import 문이 아닌 import 낱말과 템플릿 보간은 사실을 삼키지 않고, 읽지 못한 부분은 범위 한계로 센다', () => {
   const camera = [['module-import', 'Camera', null], ['method-invoke', 'Camera', 'open']];
-  // import.meta·객체 키·JSX 낱말의 `import`가 import 문처럼 문자열까지 이어져 뒤의 NativeModules 사실을 삼켰다(리뷰 S3a).
+  // JSX 글자는 코드가 아니므로 그 안의 `import`는 세지도 않는다. import.meta·객체 키·JSX 낱말의 `import`가 import 문처럼 문자열까지 이어져 뒤의 NativeModules 사실을 삼켰다(리뷰 S3a).
   for (const [source, untraced] of [
     ['const env = import.meta.env\nNativeModules.Camera.open()\n', 0],
     ['const x = { import: X }\nNativeModules.Camera.open()\n', 0],
-    ['const v = <Text>import</Text>\nNativeModules.Camera.open()\n', 1],
+    ['const v = <Text>import</Text>\nNativeModules.Camera.open()\n', 0],
+    ['import\nNativeModules.Camera.open()\n', 1],
   ] as const) {
     const document = assemble({ 'src/a.tsx': source });
     assert.deepEqual(document.facts.map(({ kind, channel, method }) => [kind, channel, method ?? null]), camera, source);
@@ -1071,7 +1072,8 @@ test('뒤 `{`로만 추론한 매개변수 목록은 재대입을 막지 않고 
     ].join('\n'),
   });
   assert.deepEqual(factLines(document).filter((line) => line.startsWith('method-invoke')), []);
-  assert.ok(bindingScope(document)?.startsWith('js-binding-scope: 6 native module references '), bindingScope(document));
+  // JSX 글자 `setup(Q)`의 Q는 쓰임이 아니고, `{Q = …}`는 매개변수에 가리지 않은 재대입이라 Q.go는 모듈 호출이 아니다.
+  assert.ok(bindingScope(document)?.startsWith('js-binding-scope: 4 native module references '), bindingScope(document));
   // 같은 오인이 쓰임도 조용히 가렸다(상속절 안 메서드의 N.go는 모든 트리에서, 추상 시그니처 뒤 메서드의 N.stop은 7d663be부터).
   const uses = assemble({
     'src/b.ts': [
@@ -1844,4 +1846,52 @@ test('속성 자리의 function·이름 뒤 다음 줄 블록은 함수 본문�
     'src/c.js': "import { NativeModules } from 'react-native';\nconst M = NativeModules.Camera;\nclass K {\n  function(M) {\n    M.take();\n  }\n}",
   });
   assert.deepEqual(factLines(method), ['module-import Camera@2']);
+});
+
+/** react-native의 import를 앞에 둔 TSX 파일 하나의 문서다. */
+const tsx = (body: string) => assemble({ 'src/a.tsx': `import { NativeModules, Text, View } from 'react-native';\n${body}` });
+
+test('닫는 JSX 태그 뒤의 호출을 삼키지 않고 닫는 중괄호를 잃지 않는다', () => {
+  const siblings = tsx('export const Login = () => <View><Text>Sign in</Text><Text onPress={() => NativeModules.Auth.signUp()}>Go</Text></View>;');
+  assert.deepEqual(factLines(siblings), ['module-import Auth@2', 'method-invoke Auth.signUp@2']);
+  // `</View>; }`의 `}`까지 삼키면 첫 함수의 cam이 다음 함수의 import를 가려 거짓 호출이 생겼다.
+  for (const [element, line] of [['<View></View>', 4], ['<></>', 4], ['<View />', 4], ['<View>\n</View>', 5]] as const) {
+    const scoped = tsx(`import { cam } from './web';\nexport function Native() { const cam = NativeModules.Cam; return ${element}; }\nexport function Web() { cam.nativeOnly(); }`);
+    assert.deepEqual(factLines(scoped), ['module-import Cam@3'], element);
+    const live = tsx(`const cam = NativeModules.Cam;\nexport function Native() { return ${element}; }\ncam.take();`);
+    assert.deepEqual(factLines(live), ['module-import Cam@2', `method-invoke Cam.take@${line}`], element);
+  }
+});
+
+test('JSX 글자의 따옴표·백틱·주석 표기는 뒤 호출을 삼키지 않는다', () => {
+  for (const text of ["it's", "Don't have an account?", 'Press ` to open', 'say "hi', 'http://a.b', 'path /* x', '// note', 'a > b', '${', 'let Cam: know', 'Cam = 1']) {
+    const document = tsx(`const Cam = NativeModules.Cam;\nconst A = () => <Text>${text.replace('${', '$')} {Cam.count()}</Text>;\nfunction f() { Cam.go(); }`);
+    assert.deepEqual(factLines(document), ['module-import Cam@2', 'method-invoke Cam.count@3', 'method-invoke Cam.go@4'], text);
+  }
+  // 코드 자리의 같은 표기는 그대로 문자열·주석이다.
+  const code = tsx("const Cam = NativeModules.Cam;\nconst A = () => <Text a='Cam.a()' /* Cam.b() */>{'Cam.c()'}{/* Cam.d() */}{`Cam.e()`}</Text>; // Cam.f()");
+  assert.deepEqual(factLines(code), ['module-import Cam@2']);
+});
+
+test('글자를 사이에 둔 JSX 자식의 멤버 읽기는 버려진 식 문장이 아니다', () => {
+  for (const between of ['', ', it is ']) {
+    const document = tsx(`const A = () => <Text>{a}${between}{NativeModules.Info.version}</Text>;`);
+    assert.ok(bindingScope(document)?.startsWith('js-binding-scope: 1 native module references '), between);
+  }
+});
+
+test('단언만 붙은 모듈 초기값의 바인딩을 유지하고 값 연산이 이어지면 센다', () => {
+  for (const value of ['NativeModules.Auth as Spec', 'NativeModules.Auth!', 'NativeModules.Auth satisfies Spec', 'NativeModules.Auth! as unknown as Spec<A, B>', 'NativeModules.Auth as Spec | null',
+    'NativeModules.Auth as { signUp(): void }', "NativeModules['Auth'] as Spec", "TurboModuleRegistry.get<Spec>('Auth')!", "TurboModuleRegistry.get<Spec>('Auth') as Spec | null", "requireNativeModule('Auth') as Spec"]) {
+    for (const end of [';', '\n', ', other = 1;']) {
+      const document = tsx(`const Auth = ${value}${end}Auth.signUp();`);
+      assert.deepEqual(document.facts.filter(({ kind }) => kind === 'method-invoke').map(({ channel, method, dynamic }) => [channel, method, dynamic]), [['Auth', 'signUp', false]], value + end);
+      assert.ok(!bindingScope(document)?.startsWith('js-binding-scope: 1 '), value + end);
+    }
+  }
+  for (const value of ['NativeModules.Auth as Spec || mock', 'NativeModules.Auth as Spec ?? mock', 'NativeModules.Auth as Spec ? a : b', 'NativeModules.Auth as number > 1', 'NativeModules.Auth! + 1', 'NativeModules.Auth!.sub', 'NativeModules.Auth! == other']) {
+    const document = tsx(`const Auth = ${value};\nAuth.signUp();`);
+    assert.deepEqual(document.facts.filter(({ kind }) => kind === 'method-invoke'), [], value);
+    assert.ok(bindingScope(document)?.startsWith('js-binding-scope: 1 native module references '), value);
+  }
 });

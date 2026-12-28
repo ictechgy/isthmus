@@ -4,6 +4,27 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `extract-js` (and `--events`) follows JSX while it tokenizes. The `/` of a closing tag such as `</Text>`
+  no longer starts a regular expression that swallows the rest of the line, so calls in one-line
+  sibling elements are found, and a swallowed `}` no longer attributes another object's call to a native
+  module (a false `unhandled-invocation` error). Text between tags is not code: an apostrophe, a backtick,
+  `//` or `/*` in it no longer hides the calls that follow, and words in it are no longer read as
+  declarations, reassignments or `import` statements, so `js-binding-scope:` counts can drop. A member
+  read in a later sibling child (`{a} text {NativeModules.Info.version}`) is counted instead of being
+  treated as a discarded statement. Elements whose tags never balance (broken sources) are read as before,
+  except that the `/` right after `<` still closes a tag. JSX text inside a template interpolation is unchanged.
+- `extract-js` keeps the binding of a module initializer followed only by complete assertions:
+  `NativeModules.X as Spec`, `NativeModules.X!`, `… satisfies Spec` and
+  `TurboModuleRegistry.get<Spec>('X')!`. Calls through it are attributed instead of being reported as unused
+  handlers. An initializer that continues with a value operator (`X as Spec || mock`) is still counted
+  in `js-binding-scope:`.
+- `extract-js` without `--project` reports every skipped build-output or hidden directory in
+  `skipped-js-sources:`, including those directly under the input. The project root is unknown then, so
+  `src/build` was skipped silently and unused-handler diagnostics stayed definite. Pass `--project` to
+  keep skipping root-level build output quietly.
+
 ## [0.15.0] - 2026-12-27
 
 - `extract-js` measures the `js-binding-scope:` limitation instead of always emitting a fixed

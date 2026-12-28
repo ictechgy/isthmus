@@ -523,7 +523,7 @@ module-import 사실은 내지만 바인딩으로 추적하지 않으므로, 그
 뒤 절의 수는 스캔이 네이티브 모듈 바인딩까지 따라가지 못하는 입구다 — 모듈 바인딩으로
 해석되지 않은 import 이름(스캔이 이름으로 읽는 `NativeModules`·`TurboModuleRegistry`·
 조회·컴포넌트 API는 제외), 네임스페이스 import, 값을 쓰는 `require()` 호출, 동적
-`import()` 호출, specifier에 닿지 못한 `import` 낱말(JSX 글자, 깨진 문), 보간이 브리지
+`import()` 호출, specifier에 닿지 못한 `import` 낱말(깨진 문), 보간이 브리지
 API 이름을 언급하는 템플릿 리터럴. 템플릿 보간(`${…}`) 안은 이름을 찾는 데만 다시 토큰화한다 — 그
 안의 사실은 나오지 않고, 브리지 API 이름은 이 수로, 모듈 바인딩·상대 import 이름의 쓰임은 첫 수로
 드러난다(레지스트리 별칭 `import { NativeModules as NM }`의 쓰임도 첫 수다 — 브리지 API 낱말이 아니다). 대입·증감 연산자나
@@ -541,7 +541,7 @@ API(전역 객체 등)와 스캔하지 않은 파일의 사용은 이 계수 밖
 않는다. 매개변수나 지역 선언이 가린 범위의 `require`도 같다. 그런 결과에서 꺼낸 API(`TurboModuleRegistry` 등)는 괄호·대괄호
 접근·별칭·나중 대입·구조 분해 기본값을 거쳐도 읽지 않되, 그 바인딩이 덮는 범위에만 적용한다 — 다른 함수의 같은 이름은 그대로 읽는다.
 함수 안의 `function require() {}` 선언도 그 함수(함수식이면 자기 본문)만 가린다. `return` 뒤에서 줄이 바뀌면(주석 안의 줄바꿈 포함) 문장이 끝나므로 함수식이 아니라 선언이다.
-하위의 빌드·숨김 디렉터리나 심볼릭 링크(이름과 무관하게 대상을 확인하지 못한 링크 포함)를 읽지 않았으면 그 수를 `skipped-js-sources:`로 신고한다(`--events` 문서도 같다).
+하위의 빌드·숨김 디렉터리(`--project`로 받은 루트 바로 아래는 제외하고, `--project`를 생략하면 모두)나 심볼릭 링크(이름과 무관하게 대상을 확인하지 못한 링크 포함)를 읽지 않았으면 그 수를 `skipped-js-sources:`로 신고한다(`--events` 문서도 같다).
 읽지 않은 파일은 어떤 호출이든 담을 수 있으므로 소비자는 react-native target의 `handler-without-invocation`·
 `module-export-without-import`·`component-export-without-require`·`event-emit-without-listen`을 `-unverified`로 낸다.
 `js-binding-scope:`는 거의 모든 앱에 있어 이 판정을 바꾸지 않는다.
