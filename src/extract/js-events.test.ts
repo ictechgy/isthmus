@@ -168,3 +168,10 @@ test('닫는 JSX 태그와 글자의 아포스트로피 뒤 구독을 읽는다'
   const { facts } = scanJsEvents("import { DeviceEventEmitter } from 'react-native';\nconst A = () => <View><Text>it's</Text><B on={() => DeviceEventEmitter.addListener('ready', f)} /></View>;");
   assert.equal(facts.length, 1);
 });
+
+test('.ts의 제네릭·타입 단언과 문자열의 닫는 태그 사이에 있는 구독을 지우지 않는다', () => {
+  for (const [head, tail] of [['const id = <T>(x: T) => x;', '</T>'], ['const x = <string>v;', '</string>']]) {
+    const document = scan(`import { DeviceEventEmitter } from 'react-native';\n${head} DeviceEventEmitter.addListener('ready', f); const xml = '${tail}';`);
+    assert.deepEqual(document.facts.map(({ channel, dynamic }) => [channel, dynamic]), [['ready', false]], head);
+  }
+});

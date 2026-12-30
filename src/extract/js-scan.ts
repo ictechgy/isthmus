@@ -12,7 +12,7 @@
 import type { BridgeFact, BridgeMechanism } from '../exchange/parse.ts';
 import { isSafeNonEmptyString } from '../exchange/parse.ts';
 import type { JsToken } from './lexer.ts';
-import { isJsxContainer, jsxElementEnd, loopSeparators, plainTypeNames, templateInterpolationCode, tokenEnd, tokenizeJsSource } from './lexer.ts';
+import { isJsxAttributeName, isJsxContainer, jsxElementEnd, loopSeparators, plainTypeNames, templateInterpolationCode, tokenEnd, tokenizeJsSource } from './lexer.ts';
 import type { ScopedDeclarationInput, ScopedResolution, TokenRange } from './js-scopes.ts';
 import { sameBoundName, ScopedBindingTable } from './js-scopes.ts';
 
@@ -287,6 +287,8 @@ interface RegistryRead {
   patternEntries: number;
   /** 레지스트리 구조 분해의 중첩 패턴 항목으로 센 범위 밖 참조 수다(레지스트리가 아닌 것이 확실하면 거둔다). */
   nestedEscapes: number;
+  /** 레지스트리 구조 분해로 모듈 값을 묶은 이름의 위치다. 재대입으로 값을 잃은 이름을 세는 데 쓴다. */
+  readonly targets: { readonly at: number; readonly value: BoundName }[];
 }
 
 /** 레지스트리 출처 표에서 react-native 레지스트리를 담은 선언의 값이다. 이 표 밖으로 나가지 않는다. */
@@ -642,7 +644,7 @@ function createBoundContext(source: string, tokenize = tokenizeJsSource): ScanCo
     registryCandidates: registryCandidateNames(tokens),
     registryReads: new Map(),
     registryEvents: [],
-    interpolations: interpolationTokens(tokens),
+    interpolations: interpolationTokens(tokens, tokenize),
     moduleBindings: new Map(),
     suspendedDeclarations: [],
     patternJumps: new Map(),
@@ -701,8 +703,9 @@ function createBoundContext(source: string, tokenize = tokenizeJsSource): ScanCo
   const writes = withAliasWrites(context, flows, propertyWrites(context));
   const bindingWrites = writes.filter((write) => !noteRegistryWrite(context, write));
   const withdrawn = new Map<BoundName, boolean>();
+  const survivors = new Set(context.scopes.trackedInitializerStarts());
   validateConstantNames(context, withdrawn);
-  validateRegistryReads(context, withdrawn);
+  validateRegistryReads(context, withdrawn, survivors);
   validateApiReads(context, withdrawn);
   for (const write of bindingWrites) noteBindingWrite(context, write);
   withdrawExports(context, withdrawn);
@@ -712,11 +715,11 @@ function createBoundContext(source: string, tokenize = tokenizeJsSource): ScanCo
 }
 
 /** 보간이 있는 템플릿 토큰마다 보간 본문 조각을 다시 토큰화한다(조각은 원문 글자를 겹치지 않아 길이에 선형이다). */
-function interpolationTokens(tokens: readonly JsToken[]): Map<number, JsToken[][]> {
+function interpolationTokens(tokens: readonly JsToken[], tokenize: (source: string) => JsToken[]): Map<number, JsToken[][]> {
   const result = new Map<number, JsToken[][]>();
   tokens.forEach((token, index) => {
     if (token.kind !== 'template' || token.value !== undefined) return;
-    const segments = templateInterpolationCode(token.text).map(tokenizeJsSource).filter((segment) => segment.length > 0);
+    const segments = templateInterpolationCode(token.text).map((code) => tokenize(code)).filter((segment) => segment.length > 0);
     if (segments.length > 0) result.set(index, segments);
   });
   return result;
@@ -926,7 +929,7 @@ function resolveRegistry(context: ScanContext, name: string, index: number): Sco
 function registryRead(context: ScanContext, start: number): RegistryRead {
   let read = context.registryReads.get(start);
   if (read === undefined) {
-    read = { values: [], facts: [], patternEntries: 0, nestedEscapes: 0 };
+    read = { values: [], facts: [], patternEntries: 0, nestedEscapes: 0, targets: [] };
     context.registryReads.set(start, read);
   }
   return read;
@@ -948,11 +951,17 @@ function recordRegistryValue(read: RegistryRead, value: BoundName): BoundName {
  * 오는 것을 모른다 — 같은 함수에서 뒤에 끌어올린 `var NativeModules = mock`, 다른 함수의 재대입, 뒤에 온 다른 모듈·
  * react-native import나 `function NativeModules`. 그 자리가 레지스트리가 아니면 그 자리에서 만든 바인딩(별칭 포함)·export·
  * 사실을 거둔다. 레지스트리일 수도 있으면(정하지 못한 관여) 거둔 바인딩의 쓰임을 센다 — 자리 자체는 두 번째 순회가 센다.
+ * `survivors`는 거두기 전에 자기 값을 지킨 선언의 초기값 시작 위치다.
  */
-function validateRegistryReads(context: ScanContext, withdrawnValues: Map<BoundName, boolean>): void {
+function validateRegistryReads(context: ScanContext, withdrawnValues: Map<BoundName, boolean>, survivors: ReadonlySet<number>): void {
   const withdrawnFacts = new Set<ScannedFact>();
   for (const [start, read] of context.registryReads) {
     if (isNativeModulesRegistry(context, 'NativeModules', start)) {
+      // 재대입이나 다른 값의 재선언으로 값을 잃은 구조 분해 이름은 그 이름을 거친 호출이 귀속되지 않는다. 직접 초기화한 바인딩의
+      // 초기값을 세는 것처럼 하나씩 센다. 항목을 대역으로 바꾼 이름은 아래에서 쓰임마다 센다.
+      for (const { at, value } of read.targets) {
+        if (!survivors.has(at) && !registryEntryOverwritten(context, value)) context.counts.escapedModuleReferences++;
+      }
       // 레지스트리는 맞지만 파일이 항목을 대역으로 바꿨으면 거기서 꺼낸 값은 네이티브 모듈이 아닐 수 있다.
       for (const value of read.values) {
         if (registryEntryOverwritten(context, value)) context.scopes.withdraw(value, true, withdrawnValues);
@@ -2262,7 +2271,7 @@ function registryEntryOverwritten(context: ScanContext, bound: BoundName): boole
   return context.overwritten.registry || ('name' in bound && context.overwritten.entries.has(bound.name));
 }
 
-/** 한 소스 텍스트를 스캔해 사실 후보·바인딩·계수를 모은다. `tokenize`는 검사에서 토큰을 읽은 수를 셀 때 바꿔 넣는다. */
+/** 한 소스 텍스트를 스캔해 사실 후보·바인딩·계수를 모은다. `tokenize`는 파일 확장자에 맞는 토크나이저다(jsTokenizerFor). */
 export function scanJsSource(source: string, tokenize = tokenizeJsSource): JsFileScan {
   const context = createBoundContext(source, tokenize);
   const importPositions = importStatementPositions(context.tokens);
@@ -2299,8 +2308,8 @@ export interface ScannedJsEvent {
 }
 
 /** 확인된 RN import와 직접 생성한 emitter에서만 구독을 읽는다. */
-export function scanJsEvents(source: string): { facts: ScannedJsEvent[]; unsupported: number } {
-  const context = createBoundContext(source);
+export function scanJsEvents(source: string, tokenize = tokenizeJsSource): { facts: ScannedJsEvent[]; unsupported: number } {
+  const context = createBoundContext(source, tokenize);
   const { tokens } = context;
   const references = new Map<string, number[]>();
   tokens.forEach((token, index) => {
@@ -2756,7 +2765,7 @@ function isAmbientRequire(tokens: readonly JsToken[], keyword: number, name: JsT
  * — 선언 수집이 읽고 바깥 순회는 건너뛴다), 선언 패턴의 기본값·계산 키에서 부른다.
  *
  * 모듈 객체의 재대입은 그 위치에서 이름을 차지한 선언의 바인딩을 무효화한다 — 해석 이름이 바뀌었을 수 있다. 대입·
- * 복합 대입(`&&=`·`+=` 등)·증감과 for-of/in의 선언 없는 대상이다. `obj.prop = v`의 prop은 로컬 바인딩이 아니라 속성명이다.
+ * 복합 대입(`&&=`·`+=` 등)·증감과 for-of/in의 선언 없는 대상이다. `obj.prop = v`의 prop과 JSX 속성 이름은 로컬 바인딩이 아니라 속성명이다.
  * 구조 분해 대입(`({ M } = mocks)`·`[a, M] = pair`·`if (c) [M, N] = [N, M]`·`for ([k, M] of pairs)`)의 대상 이름도
  * 재대입이다. 감싼 대입 패턴의 직접 대상인 안쪽 패턴(`[[M] = x] = y`의 `[M]`)은 바깥 패턴이 함께 무효로 한다 — 패턴마다
  * 다시 훑으면 깊게 중첩된 대입에서 이차 시간이 든다.
@@ -2768,7 +2777,7 @@ function noteReassignment(context: ScanContext, index: number): void {
     noteInterpolationReassignments(context, index);
     return;
   }
-  if (isBindingIdentifier(token) && !['.', '?.'].includes(tokens[index - 1]?.text ?? '') &&
+  if (isBindingIdentifier(token) && !['.', '?.'].includes(tokens[index - 1]?.text ?? '') && !isJsxAttributeName(token) &&
     reassignsName(context, index)) {
     invalidateBinding(context, token.text, index);
   }
@@ -3392,8 +3401,9 @@ function collectExport(context: ScanContext, start: number): number {
       return start + 1;
     }
     // `export default M` — 로컬 바인딩을 거치는 형태다.
+    // `M && {…}`·`M || mock`처럼 식이 이어지면 내보낸 값은 M이 아닐 수 있다.
     const ident = tokens[start + 2];
-    if (ident?.kind === 'identifier') {
+    if (ident?.kind === 'identifier' && endsAssertedExpression(tokens, start + 2)) {
       const resolved = boundValueAt(context, ident.text, start + 2);
       if (resolved !== undefined) {
         context.defaultExport = resolved;
@@ -4073,7 +4083,7 @@ function endsAssertedExpression(tokens: readonly JsToken[], endIndex: number): b
 /** 줄이 바뀌어도 앞 식을 잇는 토큰이다 — ASI로 끝나지 않는 연속부다. `as`·`satisfies` 앞에서는 줄을 바꿀 수 없다. */
 const expressionContinuations = new Set([
   '.', '?.', '(', '[', '`', '?', ':',
-  '+', '-', '*', '/', '%', '**', '&', '|', '^', '<', '>', '=',
+  '+', '-', '*', '/', '%', '**', '&', '|', '^', '<', '>', '<<', '>>', '>>>', '=',
   '&&', '||', '??', '=>', '==', '===', '!=', '!==', '<=', '>=',
   'instanceof', 'in',
 ]);
@@ -4449,7 +4459,7 @@ function collectDestructuredBindings(
         context.source.slice(tokens[from + 1]!.offset, tokenEnd(tokens[to - 1]!)));
       context.facts.push({ kind: 'module-import', channel: expression, dynamic: true, token: tokens[from]! });
       context.counts.dynamicModuleNames++;
-      bindPatternTarget(context, entry, scope, exported, recordRegistryValue(read, { dynamicExpression: expression }), open);
+      bindPatternTarget(context, entry, scope, exported, recordRegistryValue(read, { dynamicExpression: expression }), open, read);
       continue;
     }
     const keyToken = entry.key === undefined ? undefined : tokens[entry.key];
@@ -4459,7 +4469,7 @@ function collectDestructuredBindings(
       continue;
     }
     context.facts.push({ kind: 'module-import', channel: name, dynamic: false, token: keyToken! });
-    bindPatternTarget(context, entry, scope, exported, recordRegistryValue(read, { name }), open);
+    bindPatternTarget(context, entry, scope, exported, recordRegistryValue(read, { name }), open, read);
   }
   return entries.length;
 }
@@ -4475,10 +4485,12 @@ function bindPatternTarget(
   exported: boolean,
   value: BoundName,
   open: number,
+  read: RegistryRead,
 ): void {
   if (entry.target !== undefined) {
     const localName = context.tokens[entry.target]!.text;
-    declareName(context, localName, scope, { value }, undefined, patternDefaults(context.tokens, open, entry.target));
+    read.targets.push({ at: entry.target, value });
+    declareName(context, localName, scope, { value, initializerStart: entry.target }, undefined, patternDefaults(context.tokens, open, entry.target));
     if (exported) context.namedExports.set(localName, value);
     context.localNames.add(localName);
     return;
@@ -6531,7 +6543,7 @@ function isNameOnlyPosition(
   const { tokens } = context;
   const before = tokens[index - 1]?.text ?? '';
   const after = tokens[index + 1]?.text ?? '';
-  if (importPositions.has(index) || context.declaratorNames.has(index)) return true;
+  if (importPositions.has(index) || context.declaratorNames.has(index) || isJsxAttributeName(tokens[index]!)) return true;
   if (['const', 'let', 'var', 'function', 'class'].includes(before) ||
     (before === '*' && tokens[index - 2]?.text === 'function')) {
     return true;

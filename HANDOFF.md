@@ -141,7 +141,7 @@ _Last updated: 2026-11-28_
   f의 참 호출도 전처럼 센다 — 위치만 보려면 먼저 가림 공백(아래)을 메워야 한다. 정하지 못한 위치(라벨 블록·분류하지 못한 블록의
   `var`, 블록 밖 `var`, 넓게 잡힌 for 머리 뒤, 재대입)의 참 호출은 사실 대신 센다. 원천이 이름으로도 모듈 객체가 아닌 구조 분해
   (`const { NativeModules } = mock`, 확실한 매개변수 원천 포함)는 전처럼 세지 않는다 — `mock.NativeModules.X` 속성 접근은 세는 것과
-  비대칭이다(기존 동작). 같은 이름의 클래스 필드(`class K { RN = 1 }`)·JSX 속성(`<View RN={1} />`)을 재대입으로 읽어(`reassignsName`)
+  비대칭이다(기존 동작). 같은 이름의 클래스 필드(`class K { RN = 1 }`)를 재대입으로 읽어(`reassignsName`)
   그 바인딩의 참 호출도 센다. 구조 분해 이름 판정의 이름 단위 잔여(PR #169 리뷰가 기록만 하라고 함, 기존 동작): 원천이 무엇이든
   `const { TurboModuleRegistry } = mock`·`const { requireNativeComponent } = mock`·Expo `const { requireNativeModule } = Core`(대역 `Core`)
   뒤 호출은 이름으로 API로 읽어 거짓 사실을 낸다. Babel 기본 import 변환의 `const { NativeModules } = _rn.default` 구조 분해는
@@ -149,7 +149,7 @@ _Last updated: 2026-11-28_
 - extract-js 가림 공백(기존 동작): 블록 범위 표에 넣지 않는 이름 — `catch (M)` 매개변수, 함수·클래스 선언 이름, 식 본문
   화살표 매개변수(`M => M.x()`, `(M) => M.x()`) — 은 같은 이름의 바깥 모듈 바인딩을 가리지 않아 그 안의 호출이 바깥 모듈로 귀속될 수
   있다. 레지스트리 이름도 같다(전역 `NativeModules`, import 별칭, `= RN` 별칭 — `(NativeModules) => NativeModules.Camera.take()`가 거짓
-  사실). PR #167이 새로 연 `require('react-native')` 별칭 출처만 그 이름이 이런 자리에 쓰이면 사실 대신 센다. JSX 속성 `name={…}`은 재대입으로 읽혀 같은 이름 바인딩을 지운다(사실이 줄 뿐이다).
+  사실). PR #167이 새로 연 `require('react-native')` 별칭 출처만 그 이름이 이런 자리에 쓰이면 사실 대신 센다. JSX 속성 `name={…}`을 재대입으로 읽던 것은 2026-12-30에 고쳤다(`if (…) <A name={…}/>`처럼 JSX로 읽지 못한 요소는 남고, 그때도 바인딩을 센다).
   속성 자리 API로 만든 초기값(`var M = _reactNative.NativeModules.A`)은 바인딩이 아니어서 Babel 출력의 `M.x()`는 귀속되지
   않는다(초기값을 js-binding-scope로 센다).
 - extract-js 4차 리뷰가 기록만 하라고 한 기존 결함 중 B2(레지스트리 출처가 이름 단위)·S2(템플릿 보간)·`b07`(`foo.function(M)` 뒤

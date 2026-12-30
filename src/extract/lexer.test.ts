@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import ts from 'typescript';
-import { templateInterpolationCode, tokenizeJsSource } from './lexer.ts';
+import { jsTokenizerFor, templateInterpolationCode, tokenizeJsSource } from './lexer.ts';
 
 /**
  * 렉서가 쓰는 문자열 연산(첨자·length·slice·codePointAt·startsWith·indexOf)만 흉내 내는 대역이다 — 토큰화 작업량을
@@ -481,5 +481,74 @@ test('닫히지 않는 JSX 후보는 뒤 코드를 글자로 삼키지 않는다
   const size = 5_000;
   for (const source of [`x=${'<A>'.repeat(size)}</A>`, `x=${'<A b={'.repeat(size)}`, 'x=<A b="1" (</A>;'.repeat(size), `x=${'<A b={'.repeat(size)}1${'}/>'.repeat(size)}`]) {
     assert.ok(tokenizeJsSource(source).length > size);
+  }
+});
+
+test('실패한 JSX 후보가 많아도 앞에서 짝이 맞은 요소의 글자는 코드가 아니다', () => {
+  for (const broken of ['x = <A b="1" (</A>;\n', "x = <A b='1'></B>;\n"]) {
+    for (const count of [0, 1, 8, 9, 20]) {
+      const words = tokenizeJsSource(`const v = <T>inside ${"it's"}</T>;\n${broken.repeat(count)}after();`).map(({ text }) => text);
+      assert.ok(!words.includes('inside') && words.includes('after'), `${broken}${count}`);
+    }
+  }
+  // Flow의 타입 매개변수(`<T: Bound = {}>`)는 태그 후보가 아니어서 뒤 요소의 재시도 횟수를 쓰지 않는다.
+  const flow = tokenizeJsSource(`${'f = <T: Foo = {}>(x: T) => x;\n'.repeat(20)}const e = <A>inside</A>; after();`).map(({ text }) => text);
+  assert.ok(!flow.includes('inside') && flow.includes('after'));
+});
+
+test('닫는 태그 안의 공백과 주석은 길이와 관계없이 지난다', () => {
+  for (const close of ['</A>', '</A /* title */>', `</A${' '.repeat(40)}>`, '</A // x\n>', '</ A\n>']) {
+    const words = tokenizeJsSource(`const x = <A>it's {one()}${close}; after();`).map(({ text }) => text);
+    assert.ok(!words.includes('it') && words.includes('one') && words.includes('after'), close);
+  }
+});
+
+test('비교 뒤의 정규식은 닫는 태그가 아니고, JSX로 읽지 못한 요소의 닫는 태그는 정규식이 아니다', () => {
+  for (const space of ['', ' ']) {
+    for (const pattern of ['/a+/', '/a>/', '/Fake.open()/', '/>/', '/[>]a/']) {
+      const tokens = tokenizeJsSource(`const e = <a>x</a>; const b = 0<${space}${pattern}.source.length; after();`);
+      assert.ok(tokens.some(({ kind, text }) => kind === 'other' && text === pattern), space + pattern);
+      assert.equal(tokens.at(-4)?.text, 'after', space + pattern);
+    }
+  }
+  for (const source of ['if (ready) <A>x {one()}</A>; after();', 'if (ready) <>x</>; after();', 'if (ready) <A b="1">x <B>y</B></A >; after();', '</A>; after();']) {
+    assert.equal(tokenizeJsSource(source).at(-4)?.text, 'after', source);
+  }
+});
+
+test('짝 없는 닫는 태그, 주석 표기가 되풀이되는 글자, 이름 뒤의 긴 주석을 이차 시간에 읽지 않는다', () => {
+  // 스택과 주석을 되풀이해 읽으면 입력마다 십 초 넘게 걸렸다. 선형이면 0.5초 안이라 기계 속도와 무관하게 갈린다.
+  const inputs = {
+    'unmatched closing tags': `x=${'<a>'.repeat(20_000)}${'</b>'.repeat(20_000)}</a>; after()`,
+    'line comments in text': `x=<a>${'<//'.repeat(200_000)}\n</a>; after()`,
+    'block comments in text': `x=<a>${'</*'.repeat(200_000)}*/ </a>; after()`,
+    'chained comments in text': `x=<a>${'// <//\n'.repeat(50_000)}</a>; after()`,
+    'comment after a tag name': `x=<Card /*${'*'.repeat(400_000)}*/ ${'a=<A/> '.repeat(20_000)}/>; after()`,
+  };
+  for (const [name, source] of Object.entries(inputs)) {
+    const start = performance.now();
+    const tokens = tokenizeJsSource(source);
+    const elapsed = performance.now() - start;
+    assert.equal(tokens.at(-3)?.text, 'after', name);
+    assert.ok(elapsed < 5_000, `${name}: ${elapsed}ms`);
+  }
+});
+
+test('.ts·.mts·.cts에서는 <T>를 JSX로 보지 않고, 다른 확장자에서도 제네릭 화살표는 요소가 아니다', () => {
+  const after = (path: string, source: string) => jsTokenizerFor(path)(source).some(({ text }) => text === 'after');
+  for (const [name, head] of [['T', '<T>(x: T) => x'], ['T', '<T>(x: T): T => x'], ['T', '<T>(x: (y: T) => void): Promise<T> => x'], ['string', '<string>value']] as const) {
+    for (const tail of [`const s = '</${name}>';`, `// </${name}>`, `/* </${name}> */`]) {
+      const source = `const f = ${head}; after(); ${tail}`;
+      for (const extension of ['ts', 'mts', 'cts', 'd.ts']) assert.ok(after(`src/a.${extension}`, source), `${extension} ${source}`);
+      // 타입 단언은 JSX를 쓰는 파일에 올 수 없다.
+      if (name === 'T') for (const extension of ['js', 'jsx', 'tsx', 'mjs', 'cjs']) assert.ok(after(`src/a.${extension}`, source), `${extension} ${source}`);
+    }
+  }
+  // 대조: 괄호로 시작하는 글자는 그대로 글자다.
+  for (const text of ['(optional)', '(a): b', "(it's)"]) {
+    for (const extension of ['js', 'jsx', 'tsx', 'mjs', 'cjs']) {
+      const words = jsTokenizerFor(`a.${extension}`)(`const e = <T>${text}</T>; after();`).map(({ text: word }) => word);
+      assert.deepEqual(words, ['const', 'e', '=', '<', 'T', '>', '<', '/', 'T', '>', ';', 'after', '(', ')', ';'], `${extension} ${text}`);
+    }
   }
 });

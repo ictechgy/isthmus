@@ -1895,3 +1895,74 @@ test('단언만 붙은 모듈 초기값의 바인딩을 유지하고 값 연산�
     assert.ok(bindingScope(document)?.startsWith('js-binding-scope: 1 native module references '), value);
   }
 });
+
+test('JSX 속성 이름은 같은 이름의 모듈 바인딩을 재대입하지 않는다', () => {
+  for (const [declaration, name] of [
+    ['const { Camera: camera } = NativeModules;', 'camera'],
+    ['const { Camera } = NativeModules;', 'Camera'],
+    ['const camera = NativeModules.Camera;', 'camera'],
+    ['const direct = NativeModules.Camera; const camera = direct;', 'camera'],
+  ] as const) {
+    for (const attribute of [`${name}={1}`, `${name}={${name}}`, `${name}="x"`, `${name}=<Text/>`, `{...rest} ${name}`, `device={${name}}`]) {
+      const document = tsx(`${declaration}\nexport const take = () => ${name}.takePhoto();\nexport const App = () => <Preview ${attribute} />;`);
+      assert.deepEqual(factLines(document), ['module-import Camera@2', 'method-invoke Camera.takePhoto@3'], declaration + attribute);
+      // 값으로 넘긴 모듈은 그대로 범위 밖 참조다.
+      const passed = attribute.endsWith(`{${name}}`);
+      assert.equal(bindingScope(document)?.startsWith('js-binding-scope: 1 ') ?? false, passed, declaration + attribute);
+    }
+  }
+  // 속성 값 식 안의 대입은 재대입이다.
+  const assigned = tsx('let camera = NativeModules.Camera;\nconst App = () => <Preview onPress={() => { camera = other; }} />;\ncamera.takePhoto();');
+  assert.deepEqual(factLines(assigned), ['module-import Camera@2']);
+});
+
+test('값을 잃은 구조 분해 모듈 바인딩은 호출이 사라진 채 조용히 남지 않는다', () => {
+  for (const body of [
+    'let { Camera } = NativeModules; Camera.a(); Camera = other;',
+    'let { Camera: C } = NativeModules; C.a(); [C] = others;',
+    'var { Camera } = NativeModules; Camera.a(); var Camera = mock;',
+    // JSX로 읽지 못한 요소의 속성은 여전히 대입으로 보인다.
+    'const { Camera } = NativeModules; Camera.a(); if (ready) <Preview Camera={1} />;',
+  ]) {
+    const document = tsx(body);
+    assert.deepEqual(factLines(document), ['module-import Camera@2'], body);
+    assert.ok(bindingScope(document)?.startsWith('js-binding-scope: 1 '), body);
+  }
+  // 대조: 값을 지킨 이름과, 레지스트리가 아닌 대역에서 꺼낸 이름은 세지 않는다.
+  const kept = tsx('let { Camera } = NativeModules; Camera.a(); function f(Camera) { Camera = other; }');
+  assert.deepEqual(factLines(kept), ['module-import Camera@2', 'method-invoke Camera.a@2']);
+  assert.ok(!bindingScope(kept)?.startsWith('js-binding-scope: 1 '));
+  const mocked = assemble({ 'src/a.js': 'function f(NativeModules) { let { Camera } = NativeModules; Camera = other; }' });
+  assert.deepEqual([mocked.facts, mocked.limitations], [[], []]);
+});
+
+test('식이 이어지는 default export는 첫 식별자의 모듈로 귀속하지 않는다', () => {
+  const calls = (value: string, end = ';') => {
+    const document = assemble({
+      'src/api.ts': `const Cam = NativeModules.Cam as Spec; export default ${value}${end}`,
+      'src/main.ts': "import Api from './api'; Api.open();",
+    });
+    const invoked = document.facts.some(({ kind }) => kind === 'method-invoke');
+    assert.equal(document.limitations.some((limitation) => limitation.startsWith('unattributed-js-relative-calls: 1 ')), !invoked, value);
+    return invoked;
+  };
+  for (const value of ['Cam && {open(){}}', 'Cam || mock', 'Cam ?? mock', 'Cam ? Cam : mock', 'Cam.sub', 'Cam as Spec && mock', 'Cam\n  && mock']) assert.equal(calls(value), false, value);
+  for (const value of ['Cam', 'Cam!', 'Cam as Spec', 'Cam satisfies Spec']) {
+    for (const end of [';', '', '\nconst other = 1;']) assert.equal(calls(value, end), true, value + end);
+  }
+});
+
+test('줄을 바꾼 시프트 연산은 모듈 초기값을 끝내지 않는다', () => {
+  for (const assertion of ['', ' as number', ' as Flags', '!']) {
+    for (const operator of ['<<', '>>', '>>>']) {
+      for (const gap of [' ', '\n  ']) {
+        const value = `NativeModules.Bits${assertion}${gap}${operator} 1`;
+        const document = assemble({ 'src/a.ts': `const out = ${value}; out.toString();` });
+        assert.deepEqual(factLines(document), ['module-import Bits@1'], value);
+        assert.ok(bindingScope(document)?.startsWith('js-binding-scope: 1 '), value);
+      }
+    }
+    const ended = assemble({ 'src/a.ts': `const out = NativeModules.Bits${assertion}\nout.toString();` });
+    assert.deepEqual(factLines(ended), ['module-import Bits@1', 'method-invoke Bits.toString@2'], assertion);
+  }
+});

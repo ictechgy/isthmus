@@ -1,5 +1,6 @@
 import type { BridgeMessageDocument, BridgeMessageFact } from '../exchange/messages.ts';
 import { scanJsEvents } from './js-scan.ts';
+import { jsTokenizerFor } from './lexer.ts';
 import { skippedSourceLimitations } from './js-document.ts';
 import { FactBudget } from './fact-budget.ts';
 import type { FactLimits } from './fact-budget.ts';
@@ -19,7 +20,7 @@ export function createJsEventFactsDocument(
   const facts: BridgeMessageFact[] = [];
   let unsupported = 0;
   for (const file of files) {
-    const scan = scanJsEvents(file.text);
+    const scan = scanJsEvents(file.text, jsTokenizerFor(file.path));
     unsupported += scan.unsupported;
     for (const { channel, dynamic, token } of scan.facts) {
       const fact = { kind: 'event-listen' as const, channel, dynamic,
