@@ -571,3 +571,39 @@ test('소비자가 받을 수 없는 수의 사실은 성공으로 내지 않는
   assert.equal(result.standardOutput, '');
   assert.match(result.standardError, /facts or the document size limit/);
 });
+
+test('추출한 호출이 사라지거나 바뀌어 check --strict의 종료 코드가 뒤집히지 않는다', async () => {
+  const strict = async (sources: Record<string, string>, native: readonly string[]) => {
+    const { fileSystem, reader } = tree(sources);
+    const js = (await runExtractJsCommand(['extract-js', '/proj'], fileSystem, reader, fixedNow, '1.0.0')).standardOutput;
+    const swift = JSON.stringify({
+      format: 'bridge-facts', version: 1, tool: { name: 'swift', version: '1' }, platform: 'swift',
+      target: 'react-native', generatedAt: '2026-01-01T00:00:00.000Z', project: '/proj', limitations: [],
+      facts: native.map((name, index) => {
+        const [channel, method] = name.split('.');
+        return { kind: method === undefined ? 'module-export' : 'method-handle', channel, ...(method === undefined ? {} : { method }),
+          dynamic: false, location: { path: 'ios/A.swift', line: index + 1, column: 1 } };
+      }),
+    });
+    const result = await runCheckCommand(['check', '--strict', 'js.json', 'swift.json'], async (path) => path === 'js.json' ? js : swift);
+    assert.equal(result.standardError, '');
+    return [result.exitCode, JSON.parse(result.standardOutput).issues.map((issue: { code: string }) => issue.code)];
+  };
+  // 처리기가 없는 호출은 오류로 남는다.
+  const generic = "const id = <T>(x: T) => x; NativeModules.Cam.snap(); const xml = '</T>';";
+  const regex = 'const b = 0</a+/.source.length; NativeModules.Cam.snap();';
+  for (const [path, source] of [['a.ts', generic], ['a.js', regex], ['a.ts', regex]] as const) {
+    assert.deepEqual(await strict({ [`/proj/${path}`]: source }, ['Cam']), [1, ['unhandled-invocation']], source);
+    assert.deepEqual(await strict({ [`/proj/${path}`]: source }, ['Cam', 'Cam.snap']), [0, []], source);
+  }
+  // 정규식 본문과 대역 객체의 메서드는 네이티브 호출이 아니다.
+  assert.deepEqual(await strict({ '/proj/a.js': 'const b = 0</NativeModules.Fake.open()/.source.length; NativeModules.Cam.snap();' }, ['Cam', 'Cam.snap']), [0, []]);
+  assert.equal((await strict({
+    '/proj/api.ts': 'const Cam = NativeModules.Cam as Spec; export default Cam && {open(){}};',
+    '/proj/main.ts': "import Api from './api'; Api.open();",
+  }, ['Cam']))[0], 0);
+  // JSX 속성과 이름이 같은 바인딩의 호출이 처리기를 살린다.
+  assert.deepEqual(await strict({
+    '/proj/a.jsx': 'const { Camera: camera } = NativeModules;\nconst take = () => camera.takePhoto();\nconst App = () => <Preview camera={camera} />;',
+  }, ['Camera', 'Camera.takePhoto']), [0, []]);
+});

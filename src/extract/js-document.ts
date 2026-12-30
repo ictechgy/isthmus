@@ -13,6 +13,7 @@ import type { FactLimits } from './fact-budget.ts';
 import type { BoundName, ScannedImport } from './js-scan.ts';
 import { isScannedApiImport, overwritesMethod, scanJsSource } from './js-scan.ts';
 import type { JsFileScan } from './js-scan.ts';
+import { jsTokenizerFor } from './lexer.ts';
 
 /** 스캔 대상이 되는 JS/TS 확장자다. */
 export const JS_SOURCE_EXTENSIONS = [
@@ -59,7 +60,7 @@ export function createJsFactsDocument(
   limits?: FactLimits,
 ): BridgeFactsDocument {
   const scans = new Map<string, JsFileScan>();
-  for (const file of files) scans.set(file.path, scanJsSource(file.text));
+  for (const file of files) scans.set(file.path, scanJsSource(file.text, jsTokenizerFor(file.path)));
 
   const document = {
     format: 'bridge-facts' as const,

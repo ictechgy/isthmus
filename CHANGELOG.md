@@ -14,7 +14,25 @@
   declarations, reassignments or `import` statements, so `js-binding-scope:` counts can drop. A member
   read in a later sibling child (`{a} text {NativeModules.Info.version}`) is counted instead of being
   treated as a discarded statement. Elements whose tags never balance (broken sources) are read as before,
-  except that the `/` right after `<` still closes a tag. JSX text inside a template interpolation is unchanged.
+  except that their closing tags still do not start a regular expression. After eight such elements the
+  scan stops recognizing JSX from there on; text of elements already closed stays text. JSX text inside a template interpolation is unchanged.
+- `.ts`, `.mts` and `.cts` files (also with `--events`) are read without JSX, and a generic arrow such as
+  `<T>(x: T) => x` is not an element in any file, so a `</T>` in a later string or comment cannot turn the
+  code in between into text and drop its calls and subscriptions.
+- A regular expression right after a comparison (`n</a+/.source`) is read as one. It neither hides the
+  calls after it nor turns its own body into a call.
+- The JSX scan takes linear time on closing tags without an opener, on text that repeats `<//` or `</*`,
+  and on tags with a long comment after the name.
+- `extract-js` no longer reads a JSX attribute name as a reassignment of the variable with the same name.
+  `<Preview camera={camera} />` dropped every `camera.…()` call in the file, which reported live handlers
+  as unused and removed their retention evidence.
+- A name destructured from `NativeModules` that is reassigned or redeclared with another value is counted
+  in `js-binding-scope:`, as a directly initialized binding already was. Its calls were dropped without a limitation.
+- `export default Cam && {…}`, `Cam || mock`, `Cam ? a : b` and `Cam.sub` no longer export the module `Cam`.
+  Calls through the import are counted in `unattributed-js-relative-calls:` instead of becoming static
+  native calls. `export default Cam`, `Cam!` and `Cam as Spec` are still attributed.
+- A shift operator on the line after a module initializer (`NativeModules.Bits as number⏎ >> 1`) continues
+  the expression, so methods of the shifted number are not attributed to the module.
 - `extract-js` keeps the binding of a module initializer followed only by complete assertions:
   `NativeModules.X as Spec`, `NativeModules.X!`, `… satisfies Spec` and
   `TurboModuleRegistry.get<Spec>('X')!`. Calls through it are attributed instead of being reported as unused

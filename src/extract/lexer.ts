@@ -86,27 +86,38 @@ export function tokenEnd(token: JsToken): number {
   return token.end ?? token.offset + token.text.length;
 }
 
-/** 닫히지 않는 JSX 후보를 빼고 처음부터 다시 읽는 횟수 상한이다. 넘으면 JSX를 구분하지 않고 읽는다. */
+/** 닫히지 않는 JSX 후보를 하나씩 빼고 처음부터 다시 읽는 횟수 상한이다. 넘으면 그 뒤로는 JSX를 구분하지 않고 읽는다. */
 const JSX_RETRY_LIMIT = 8;
+
+/**
+ * 파일 경로에 맞는 토크나이저다. `.ts`·`.mts`·`.cts`에는 JSX가 올 수 없으므로 `<T>`를 태그로 보지 않는다. 뒤쪽 문자열이나 주석의
+ * `</T>`와 짝지으면 그 사이 코드가 글자로 사라진다.
+ */
+export function jsTokenizerFor(path: string): (source: string) => JsToken[] {
+  return /\.[mc]?ts$/.test(path) ? (source) => tokenizeOnce(source, undefined) : tokenizeJsSource;
+}
 
 /**
  * 소스를 토큰 열로 바꾼다. 해석 불가 구간도 위치를 보존한 채 other로 남긴다.
  *
  * JSX의 글자는 코드가 아니므로 토큰으로 내지 않는다. 그 안의 따옴표·백틱·`//`·`/*`가 뒤 코드를 삼키지 않는다. 태그가 끝까지 짝이 맞지
- * 않으면(깨진 코드, 태그처럼 보인 타입) 그 `<`를 태그로 보지 않고 다시 읽는다.
+ * 않으면(깨진 코드, 태그처럼 보인 타입) 그 `<`를 태그로 보지 않고 다시 읽는다. 다시 읽는 횟수가 상한에 닿으면 실패한 요소부터
+ * JSX를 구분하지 않는다. 그 앞에서 이미 짝이 맞은 요소의 글자는 여전히 코드가 아니다.
  */
 export function tokenizeJsSource(source: string): JsToken[] {
   const closers = new ClosingTags(source);
   const rejected = new Set<number>();
-  for (let attempt = 0; ; attempt++) {
-    const jsx = attempt < JSX_RETRY_LIMIT ? new JsxScan(source, closers, rejected) : undefined;
+  let limit = Infinity;
+  for (;;) {
+    const jsx = new JsxScan(source, closers, rejected, limit);
     const tokens = tokenizeOnce(source, jsx);
-    if (jsx?.failedAt === undefined) return tokens;
-    rejected.add(jsx.failedAt);
+    if (jsx.failedAt === undefined) return tokens;
+    if (rejected.size < JSX_RETRY_LIMIT) rejected.add(jsx.failedAt);
+    else limit = jsx.outermostStart(jsx.failedAt);
   }
 }
 
-/** JSX 문맥 하나로 소스를 끝까지 읽는다. 문맥이 실패하면(`jsx.failedAt`) 거기서 멈춘다. */
+/** JSX 문맥 하나로 소스를 끝까지 읽는다. 문맥이 실패하면(`jsx.failedAt`) 거기서 멈춘다. `jsx`가 없으면 JSX가 없는 소스로 읽는다. */
 function tokenizeOnce(source: string, jsx: JsxScan | undefined): JsToken[] {
   const tokens: JsToken[] = [];
   // 템플릿 보간 안 정규식 후보의 실패 경로를 원문 전체에서 함께 기억한다(템플릿이 많은 긴 한 줄도 선형이다).
@@ -169,7 +180,7 @@ function tokenizeOnce(source: string, jsx: JsxScan | undefined): JsToken[] {
       advance(close === -1 ? source.length : close + 2);
       continue;
     }
-    if (char === '/' && !isJsxEnd(tokens.at(-1)) && !closesTag(source, index, tokens.at(-1)) &&
+    if (char === '/' && !isJsxEnd(tokens.at(-1)) && jsx?.closesTag(tokens, index) !== true &&
       isRegexPosition(tokens.at(-1), loops.found.has(tokens.length - 1))) {
       // 정규식 본문을 훑는다. 문자 클래스 안의 `/`는 종료가 아니다.
       let cursor = index + 1;
@@ -247,6 +258,7 @@ function tokenizeOnce(source: string, jsx: JsxScan | undefined): JsToken[] {
       continue;
     }
     if (isPunct(char)) {
+      if (char === '<') jsx?.noteAngle(index);
       index++;
       push('punct', start, startLine, startColumn);
       loops.note(tokens, tokens.length - 1);
@@ -259,10 +271,10 @@ function tokenizeOnce(source: string, jsx: JsxScan | undefined): JsToken[] {
   return tokens;
 }
 
-/** 파일에 있는 닫는 태그다. 이름마다 마지막 위치를 모아, 닫히지 않는 `<T>`를 태그로 읽지 않는다. */
-const closingTag = /<\s{0,16}\/\s{0,16}([^\s<>{}/]*)\s{0,16}>/g;
-
-/** 이름마다 마지막 닫는 태그의 위치다. 태그 후보가 처음 나올 때 한 번만 모은다. */
+/**
+ * 이름마다 마지막 닫는 태그의 위치다. 닫히지 않는 `<T>`를 태그로 읽지 않는 데 쓴다. 태그 후보가 처음 나올 때 한 번만 모은다. 공백과
+ * 주석은 태그를 읽을 때와 같은 규칙으로 지난다.
+ */
 class ClosingTags {
   readonly #source: string;
   #last: Map<string, number> | undefined;
@@ -274,8 +286,22 @@ class ClosingTags {
 
   /** 위치 `at` 뒤에 `name`의 닫는 태그가 있는지 본다. */
   follows(name: string, at: number): boolean {
-    this.#last ??= new Map(Array.from(this.#source.matchAll(closingTag), ({ 1: closed, index }) => [closed!, index]));
+    this.#last ??= this.#collect();
     return (this.#last.get(name) ?? -1) > at;
+  }
+
+  #collect(): Map<string, number> {
+    const source = this.#source;
+    const trivia = new TagTrivia(source);
+    const last = new Map<string, number>();
+    for (let start = source.indexOf('<'); start !== -1; start = source.indexOf('<', start + 1)) {
+      const slash = trivia.end(start + 1);
+      if (source[slash] !== '/') continue;
+      const from = trivia.end(slash + 1);
+      const name = readAt(tagName, source, from) ?? '';
+      if (source[trivia.end(from + name.length)] === '>') last.set(name, start);
+    }
+    return last;
   }
 }
 
@@ -285,8 +311,11 @@ const tagName = /[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}.:-]*/uy;
 /** 속성 이름이다(`onPress`, `aria-label`, `xlink:href`). */
 const attributeName = /[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}:-]*/uy;
 
-/** 태그 안의 공백과 주석이다. */
-const tagTrivia = /(?:\s|\/\/[^\n\r\u2028\u2029]*|\/\*(?:[^*]|\*(?!\/))*\*\/)*/y;
+/** 여는 태그의 이름 뒤에 올 수 있는 글자다(`>`, `/>`, 타입 인수, `{...rest}`, 속성 이름). */
+const afterTagName = /[>/<{$_\p{ID_Start}]/uy;
+
+/** 제네릭 화살표의 매개변수 목록과 반환 타입(`<T>(x: T): T => …`)을 앞에서 읽는 글자 수 상한이다. */
+const GENERIC_ARROW_LIMIT = 512;
 
 /** 태그가 시작되는지 앞을 볼 때 타입 인수(`<List<Item> …`)를 읽는 글자 수 상한이다. */
 const TAG_TYPE_LIMIT = 512;
@@ -299,6 +328,14 @@ const jsxElements = new WeakMap<JsToken, number>();
 
 /** JSX 자식과 속성에서 식을 담는 `{` 토큰이다. */
 const jsxContainers = new WeakSet<JsToken>();
+
+/** JSX 속성 이름 토큰이다. */
+const jsxAttributeNames = new WeakSet<JsToken>();
+
+/** 토큰이 JSX 속성 이름인지 본다. `<Preview camera={…} />`의 `camera`는 같은 이름의 변수를 읽지도 바꾸지도 않는다. */
+export function isJsxAttributeName(token: JsToken): boolean {
+  return jsxAttributeNames.has(token);
+}
 
 /** 토큰이 JSX 요소를 끝내는 `>`인지 본다. 뒤의 `/`는 나눗셈이다. */
 function isJsxEnd(token: JsToken | undefined): boolean {
@@ -315,29 +352,93 @@ export function isJsxContainer(token: JsToken): boolean {
   return jsxContainers.has(token);
 }
 
-/** 위치 `at`의 `/`가 `<` 바로 뒤에서 닫는 태그(`</Text>`, `</>`)를 여는지 본다. 짝이 맞지 않아 JSX로 읽지 못한 태그에도 쓴다. */
-function closesTag(source: string, at: number, previous: JsToken | undefined): boolean {
-  return previous?.text === '<' && tokenEnd(previous) === at && /[A-Za-z_$>]/.test(source[at + 1] ?? '');
-}
-
 /** 고정 위치 정규식 `pattern`이 `at`에서 읽은 글자다. 맞지 않으면 undefined다. */
 function readAt(pattern: RegExp, source: string, at: number): string | undefined {
   pattern.lastIndex = at;
   return pattern.exec(source)?.[0];
 }
 
-/** 공백과 주석을 지난 위치다. */
-function skipTrivia(source: string, at: number): number {
-  return at + (readAt(tagTrivia, source, at)?.length ?? 0);
+/** `at`에서 시작하는 주석의 끝(배타적)이다. 주석이 아니거나 닫히지 않은 `/*`면 undefined다. */
+function commentEnd(source: string, at: number): number | undefined {
+  if (source[at] !== '/') return undefined;
+  if (source[at + 1] === '/') {
+    let end = at + 2;
+    while (end < source.length && !isLineTerminator(source[end])) end++;
+    return end;
+  }
+  const close = source[at + 1] === '*' ? source.indexOf('*/', at + 2) : -1;
+  return close === -1 ? undefined : close + 2;
+}
+
+/** 공백만 지난 위치다. */
+function skipWhitespace(source: string, at: number): number {
+  while (at < source.length && isWhitespace(source[at]!)) at++;
+  return at;
+}
+
+/**
+ * 태그 안의 공백과 주석을 지난다. `<//`나 `</*`가 되풀이되는 글자에서는 여러 `<`가 같은 주석 안을 가리킨다. `<`마다 주석 끝까지 다시
+ * 읽으면 이차 시간이 들므로, 마지막으로 읽은 줄 주석과 블록 주석의 구간, 주석 끝마다 이어지는 공백과 주석이 끝나는 위치를 기억한다.
+ */
+class TagTrivia {
+  readonly #source: string;
+  /** 마지막으로 읽은 줄 주석과 블록 주석이다. `from`부터 `until`까지에서 시작하는 같은 종류의 주석은 같은 곳(`end`)에서 끝난다. */
+  readonly #comments = { line: { from: 0, until: -1, end: undefined as number | undefined }, block: { from: 0, until: -1, end: undefined as number | undefined } };
+  /** 주석이 끝난 위치마다 이어지는 공백과 주석까지 지난 위치다. */
+  readonly #rests = new Map<number, number>();
+
+  /** @param source 읽을 원문이다. */
+  constructor(source: string) {
+    this.#source = source;
+  }
+
+  /** 위치 `at`부터 공백과 주석을 지난 위치다. */
+  end(at: number): number {
+    const from = skipWhitespace(this.#source, at);
+    const end = this.#commentEnd(from);
+    return end === undefined ? from : this.#rest(end);
+  }
+
+  /** `at`에서 시작하는 주석의 끝이다. */
+  #commentEnd(at: number): number | undefined {
+    const source = this.#source;
+    if (source[at] !== '/' || !['/', '*'].includes(source[at + 1] ?? '')) return undefined;
+    const line = source[at + 1] === '/';
+    const known = line ? this.#comments.line : this.#comments.block;
+    if (at < known.from || at > known.until) {
+      known.end = commentEnd(source, at);
+      known.from = at;
+      // 줄 주석은 줄 끝 앞 두 글자, 블록 주석은 닫는 `*/` 앞 두 글자까지다. 닫히지 않은 블록 주석은 뒤의 어느 `/*`도 닫히지 않는다.
+      known.until = known.end === undefined ? source.length : known.end - (line ? 2 : 4);
+    }
+    return known.end;
+  }
+
+  /** 주석이 끝난 위치 `from`부터 이어지는 공백과 주석까지 지난 위치다. 지나온 주석 끝마다 결과를 남긴다. */
+  #rest(from: number): number {
+    const passed: number[] = [];
+    let at = from;
+    let end = this.#rests.get(at);
+    while (end === undefined) {
+      passed.push(at);
+      const next = skipWhitespace(this.#source, at);
+      const comment = commentEnd(this.#source, next);
+      if (comment === undefined) end = next;
+      else end = this.#rests.get(at = comment);
+    }
+    for (const boundary of passed) this.#rests.set(boundary, end);
+    return end;
+  }
 }
 
 /**
  * JSX 문맥 하나다. `tag`는 `<`부터 `>`까지, `children`은 여는 태그 뒤부터 닫는 태그까지, `code`는 `{…}` 안의 식이다. `start`는 그 태그나
- * 요소의 `<` 오프셋, `at`은 그 토큰 위치다.
+ * 요소의 `<` 오프셋, `at`은 그 토큰 위치다. `nameEnd`는 태그 이름의 끝, `bodyStart`는 그 뒤 공백과 주석을 지난 위치다. `floor`는 이어진
+ * `children`들을 감싼 다른 문맥의 스택 위치(없으면 -1)다.
  */
 type JsxFrame =
-  | { readonly kind: 'tag'; readonly name: string; readonly closing: boolean; readonly start: number; readonly at: number; angles: number; readonly nameEnd: number }
-  | { readonly kind: 'children'; readonly name: string; readonly start: number; readonly at: number }
+  | { readonly kind: 'tag'; readonly name: string; readonly closing: boolean; readonly start: number; readonly at: number; angles: number; readonly nameEnd: number; readonly bodyStart: number }
+  | { readonly kind: 'children'; readonly name: string; readonly start: number; readonly at: number; readonly floor: number }
   | { readonly kind: 'code'; depth: number };
 
 /** JSX 문맥이 직접 읽은 한 단위다. `kind`가 없으면 토큰 없이 지나는 글자다. */
@@ -350,13 +451,55 @@ class JsxScan {
   readonly #source: string;
   readonly #closers: ClosingTags;
   readonly #rejected: ReadonlySet<number>;
+  readonly #limit: number;
+  readonly #trivia: TagTrivia;
   readonly #frames: JsxFrame[] = [];
+  /** 열린 요소의 스택 위치를 이름마다 안쪽 순으로 쌓은 것이다. 짝이 없는 닫는 태그가 스택을 훑지 않게 한다. */
+  readonly #open = new Map<string, number[]>();
+  /** JSX로 읽지 않은 여는 태그 모양의 이름이다. */
+  readonly #plainTags = new Set<string>();
 
-  /** @param closers 원문의 닫는 태그다. @param rejected 태그로 보지 않을 `<`의 오프셋이다. */
-  constructor(source: string, closers: ClosingTags, rejected: ReadonlySet<number>) {
+  /**
+   * @param closers 원문의 닫는 태그다. @param rejected 태그로 보지 않을 `<`의 오프셋이다. @param limit 이 오프셋부터는 어떤 `<`도
+   * 태그로 보지 않는다.
+   */
+  constructor(source: string, closers: ClosingTags, rejected: ReadonlySet<number>, limit: number) {
     this.#source = source;
     this.#closers = closers;
     this.#rejected = rejected;
+    this.#limit = limit;
+    this.#trivia = new TagTrivia(source);
+  }
+
+  /** 실패했을 때 열려 있던 가장 바깥 요소의 오프셋이다. 그 앞의 코드는 이 실패와 관계없이 읽혔다. */
+  outermostStart(failedAt: number): number {
+    const outer = this.#frames[0];
+    return outer === undefined || outer.kind === 'code' ? failedAt : Math.min(outer.start, failedAt);
+  }
+
+  /** 일반 코드로 읽은 `<`(오프셋 `at`)가 여는 태그 모양이면 그 이름을 남긴다. 뒤의 닫는 태그를 알아보는 데 쓴다. */
+  noteAngle(at: number): void {
+    const name = readAt(tagName, this.#source, at + 1) ?? '';
+    const after = skipWhitespace(this.#source, at + 1 + name.length);
+    if (name === '' ? this.#source[at + 1] === '>' : readAt(afterTagName, this.#source, after) !== undefined) this.#plainTags.add(name);
+  }
+
+  /**
+   * 일반 코드에서 위치 `at`의 `/`가 앞 토큰 `<`에 붙어 닫는 태그(`</Text>`, `</>`)를 여는지 본다. 짝이 맞지 않거나 `if (…)` 뒤라 JSX로
+   * 읽지 못한 요소의 것이다. 값 뒤의 `<`이고 그런 여는 태그가 앞에 없으면 `n</a+/.source.length`처럼 비교 뒤의 정규식이다.
+   */
+  closesTag(tokens: readonly JsToken[], at: number): boolean {
+    const previous = tokens.at(-1);
+    if (previous?.text !== '<' || tokenEnd(previous) !== at) return false;
+    // 피연산자 자리의 `<`는 비교가 아니다.
+    if (isRegexPosition(tokens.at(-2), false)) return true;
+    const name = readAt(tagName, this.#source, at + 1) ?? '';
+    return this.#plainTags.has(name) && this.#source[this.#trivia.end(at + 1 + name.length)] === '>';
+  }
+
+  /** 위치 `at`의 `<`를 태그로 읽어 볼 수 있는지다. 앞선 읽기에서 실패한 자리면 아니다. */
+  #mayOpen(at: number): boolean {
+    return at < this.#limit && !this.#rejected.has(at);
   }
 
   /** 위치 `at`에서 JSX 규칙으로 읽을 단위를 돌려준다. 일반 코드로 읽을 자리면 undefined다. `loopOf`는 앞 토큰이 for 머리의 `of`인지다. */
@@ -365,14 +508,14 @@ class JsxScan {
     const char = this.#source[at]!;
     if (frame?.kind === 'children') {
       if (char === '{') return { end: at + 1, kind: 'punct' };
-      if (char === '<' && !this.#rejected.has(at) && this.#opensChild(at)) return { end: at + 1, kind: 'punct' };
+      if (char === '<' && this.#mayOpen(at) && this.#opensChild(at)) return { end: at + 1, kind: 'punct' };
       let end = at + 1;
       while (end < this.#source.length && this.#source[end] !== '{' && this.#source[end] !== '<') end++;
       return { end };
     }
     if (frame?.kind === 'tag') return this.#nextInTag(frame, tokens, at);
     if (char === '{' || char === '}') return frame === undefined ? undefined : { end: at + 1, kind: 'punct' };
-    if (char !== '<' || this.#rejected.has(at) || !isRegexPosition(tokens.at(-1), loopOf) || !this.#opensElement(at)) return undefined;
+    if (char !== '<' || !this.#mayOpen(at) || !isRegexPosition(tokens.at(-1), loopOf) || !this.#opensElement(at)) return undefined;
     return { end: at + 1, kind: 'punct' };
   }
 
@@ -384,6 +527,8 @@ class JsxScan {
     if (frame?.kind === 'code' && token.text !== '<') {
       if (token.text === '{') frame.depth++;
       else if (--frame.depth === 0) this.#frames.pop();
+    } else if (token.kind === 'identifier') {
+      if (frame?.kind === 'tag' && start >= frame.nameEnd) jsxAttributeNames.add(token);
     } else if (token.text === '{') {
       jsxContainers.add(token);
       this.#frames.push({ kind: 'code', depth: 1 });
@@ -407,8 +552,8 @@ class JsxScan {
     const source = this.#source;
     const char = source[at]!;
     if (char === '<' || char === '>' || char === '{') {
-      const opens = char !== '<' || frame.angles > 0 || skipTrivia(source, frame.nameEnd) === at ||
-        (tokens.at(-1)?.text === '=' && !this.#rejected.has(at) && this.#opensChild(at));
+      const opens = char !== '<' || frame.angles > 0 || frame.bodyStart === at ||
+        (tokens.at(-1)?.text === '=' && this.#mayOpen(at) && this.#opensChild(at));
       return opens ? { end: at + 1, kind: 'punct' } : this.#fail(frame);
     }
     if (isWhitespace(char) || (char === '/' && ['/', '*'].includes(source[at + 1] ?? '')) || frame.angles > 0) return undefined;
@@ -433,11 +578,12 @@ class JsxScan {
 
   /** `<`(오프셋 `start`, 토큰 위치 `at`)가 연 태그를 쌓는다. */
   #openTag(start: number, at: number): void {
-    const from = skipTrivia(this.#source, start + 1);
+    const from = this.#trivia.end(start + 1);
     const closing = this.#source[from] === '/';
-    const nameFrom = closing ? skipTrivia(this.#source, from + 1) : from;
+    const nameFrom = closing ? this.#trivia.end(from + 1) : from;
     const name = readAt(tagName, this.#source, nameFrom) ?? '';
-    this.#frames.push({ kind: 'tag', name, closing, start, at, angles: 0, nameEnd: nameFrom + name.length });
+    const nameEnd = nameFrom + name.length;
+    this.#frames.push({ kind: 'tag', name, closing, start, at, angles: 0, nameEnd, bodyStart: this.#trivia.end(nameEnd) });
   }
 
   /** 태그를 닫는 `>`(토큰 위치 `at`)를 반영한다. */
@@ -445,16 +591,21 @@ class JsxScan {
     this.#frames.pop();
     let element: { readonly at: number } = tag;
     if (tag.closing) {
-      let open = this.#frames.length - 1;
-      while (this.#frames[open]?.kind === 'children' && (this.#frames[open] as { name: string }).name !== tag.name) open--;
-      const opened = this.#frames[open];
+      const parent = this.#frames.at(-1);
+      const open = this.#open.get(tag.name)?.at(-1);
       // 짝이 없는 닫는 태그는 지나친다. 짝이 있으면 그 안에서 닫히지 않은 요소도 함께 닫는다.
-      if (opened?.kind !== 'children') return;
+      if (parent?.kind !== 'children' || open === undefined || open <= parent.floor) return;
+      element = this.#frames[open] as JsxFrame & { kind: 'children' };
+      for (let index = this.#frames.length - 1; index >= open; index--) this.#open.get((this.#frames[index] as { name: string }).name)!.pop();
       this.#frames.length = open;
-      element = opened;
     } else if (tokens[at - 1]!.text !== '/') {
       if (this.#closers.follows(tag.name, tokens[at]!.offset)) {
-        this.#frames.push({ kind: 'children', name: tag.name, start: tag.start, at: tag.at });
+        const parent = this.#frames.at(-1);
+        const index = this.#frames.push({ kind: 'children', name: tag.name, start: tag.start, at: tag.at,
+          floor: parent?.kind === 'children' ? parent.floor : this.#frames.length - 1 }) - 1;
+        const same = this.#open.get(tag.name);
+        if (same === undefined) this.#open.set(tag.name, [index]);
+        else same.push(index);
         return;
       }
       // 다른 요소 안의 닫히지 않는 태그(`<br>`)는 혼자 끝난 요소로 본다.
@@ -469,7 +620,7 @@ class JsxScan {
 
   /** 글자나 속성 값 자리의 `<`가 태그를 여는지 본다. 그 자리에는 비교가 없다. */
   #opensChild(at: number): boolean {
-    const from = skipTrivia(this.#source, at + 1);
+    const from = this.#trivia.end(at + 1);
     return ['/', '>'].includes(this.#source[from] ?? '') || readAt(tagName, this.#source, from) !== undefined;
   }
 
@@ -479,11 +630,11 @@ class JsxScan {
    */
   #opensElement(start: number): boolean {
     const source = this.#source;
-    let at = skipTrivia(source, start + 1);
+    let at = this.#trivia.end(start + 1);
     const name = readAt(tagName, source, at) ?? '';
-    // `<const T = 'a'>(…)`는 상수 타입 매개변수다.
-    if (name === 'const' || (name === '' && source[at] !== '>')) return false;
-    at = skipTrivia(source, at + name.length);
+    // `<const T = 'a'>(…)`는 상수 타입 매개변수, `<T: Bound>(…)`는 Flow의 타입 매개변수다.
+    if (name === 'const' || name.endsWith(':') || (name === '' && source[at] !== '>')) return false;
+    at = this.#trivia.end(at + name.length);
     if (name !== '' && source[at] === '<') {
       const limit = Math.min(source.length, at + TAG_TYPE_LIMIT);
       let depth = 0;
@@ -492,19 +643,40 @@ class JsxScan {
         else if (source[at] === '>' && source[at - 1] !== '=' && --depth === 0) break;
       }
       if (at >= limit) return false;
-      at = skipTrivia(source, at + 1);
+      at = this.#trivia.end(at + 1);
     }
     for (let first = true; ; first = false) {
       const char = source[at];
-      if (char === '>') return this.#closers.follows(name, at);
-      if (char === '/') return source[skipTrivia(source, at + 1)] === '>';
-      if (char === '{') return source.startsWith('...', skipTrivia(source, at + 1));
+      if (char === '>') return this.#closers.follows(name, at) && !(first && name !== '' && this.#startsGenericArrow(at + 1));
+      if (char === '/') return source[this.#trivia.end(at + 1)] === '>';
+      if (char === '{') return source.startsWith('...', this.#trivia.end(at + 1));
       const attribute = readAt(attributeName, source, at);
       if (attribute === undefined) return false;
-      at = skipTrivia(source, at + attribute.length);
-      if (source[at] === '=') return ['{', '"', "'", '<'].includes(source[skipTrivia(source, at + 1)] ?? '');
+      at = this.#trivia.end(at + attribute.length);
+      if (source[at] === '=') return ['{', '"', "'", '<'].includes(source[this.#trivia.end(at + 1)] ?? '');
       if (first && attribute === 'extends' && !['>', '/'].includes(source[at] ?? '')) return false;
     }
+  }
+
+  /**
+   * `<T>` 뒤(위치 `from`)가 화살표 함수나 함수 타입의 매개변수 목록(`(x: T) => x`, `(x: T): T => x`)인지 본다. 뒤쪽 문자열이나 주석에
+   * `</T>`가 있어도 요소가 아니다. JSX 글자에는 `>`를 그대로 쓸 수 없으므로 `=>`로 가른다.
+   */
+  #startsGenericArrow(from: number): boolean {
+    const source = this.#source;
+    let at = this.#trivia.end(from);
+    if (source[at] !== '(') return false;
+    const limit = Math.min(source.length, at + GENERIC_ARROW_LIMIT);
+    let depth = 0;
+    for (; at < limit; at++) {
+      if (source[at] === '(') depth++;
+      else if (source[at] === ')' && --depth === 0) break;
+    }
+    if (at >= limit) return false;
+    at = this.#trivia.end(at + 1);
+    if (source[at] !== ':') return source.startsWith('=>', at);
+    const arrow = source.slice(at, limit).search(/=>|<\/|;/);
+    return arrow !== -1 && source.startsWith('=>', at + arrow);
   }
 }
 
