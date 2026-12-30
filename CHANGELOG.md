@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-30
+
 ### Fixed
 
 - `extract-js` (and `--events`) follows JSX while it tokenizes. The `/` of a closing tag such as `</Text>`
