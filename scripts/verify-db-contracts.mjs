@@ -7,9 +7,10 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { runChild } from './run-child.mjs';
 
-// 실제 scan → facts → 계약 diff를 검사한다. 호출 측은 추출 정확도를 주장하지 않는 명시 fixture다.
-const usage = 'Usage: node scripts/verify-db-contracts.mjs <schemagraph-executable> [isthmus-dist-cli]\n';
-if (process.argv.length < 3 || process.argv.length > 4) {
+// 실제 scan → facts → 계약 diff를 검사한다. 이 diff의 호출 측은 추출 정확도를 주장하지 않는 명시 fixture다.
+// tsograph CLI를 주면 실제 TS 추출 → 실제 SQLite 카탈로그 선언 → strict 조인도 세 사례로 검사한다.
+const usage = 'Usage: node scripts/verify-db-contracts.mjs <schemagraph-executable> [isthmus-dist-cli] [tsograph-cli]\n';
+if (process.argv.length < 3 || process.argv.length > 5) {
   process.stderr.write(usage);
   process.exit(64);
 }
@@ -20,9 +21,11 @@ const executable = (path, label) => {
 };
 const producer = executable(process.argv[2], 'schemagraph executable');
 const consumer = executable(process.argv[3] ?? join(dirname(fileURLToPath(import.meta.url)), '../dist/cli/main.js'), 'Isthmus CLI');
+const extractor = process.argv[4] === undefined ? undefined : executable(process.argv[4], 'tsograph CLI');
 const python = process.env.PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3');
 const digest = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
-const tools = { schemagraph: digest(producer), isthmusCli: digest(consumer) };
+const tools = { schemagraph: digest(producer), isthmusCli: digest(consumer),
+  ...(extractor === undefined ? {} : { tsographCli: digest(extractor) }) };
 const temporaryRoot = realpathSync(tmpdir());
 const project = realpathSync(mkdtempSync(join(temporaryRoot, 'isthmus-db-contracts-')));
 const start = performance.now();
@@ -78,6 +81,46 @@ with closing(sqlite3.connect(database)) as connection:
                       'foreignKeys': connection.execute('PRAGMA foreign_key_list("Users")').fetchall(),
                       'rows': connection.execute('SELECT "Id", "Email" FROM "Users"').fetchall()}))
 `;
+
+// 같은 SQL 리터럴을 SQLite가 직접 실행한 결과다. 정적 조인이 가리킨 관계의 행(Users 1, Accounts 7)인지 대조한다.
+const sqliteQuery = String.raw`
+from contextlib import closing
+from pathlib import Path
+import json, sqlite3, sys
+with closing(sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True)) as connection:
+    try:
+        print(json.dumps({'rows': connection.execute(sys.argv[2]).fetchall()}))
+    except sqlite3.OperationalError as error:
+        print(json.dumps({'error': str(error)}))
+`;
+const joinCases = [
+  { id: 'cte-shadows-table', sql: 'WITH Accounts AS (SELECT Id FROM Users) SELECT Id FROM Accounts',
+    observed: { rows: [[1]] }, relation: 'main.Users' },
+  { id: 'plain-table', sql: 'SELECT Id FROM Accounts', observed: { rows: [[7]] }, relation: 'main.Accounts' },
+  { id: 'missing-table', sql: 'SELECT Id FROM missing_table', observed: { error: 'no such table: missing_table' }, relation: null },
+];
+
+/** 한 사례를 SQLite로 실행하고, 같은 SQL의 TS 호출을 추출해 카탈로그 선언과 strict로 조인한다. */
+const verifyJoin = ({ id, sql, observed, relation }, database, declarations) => {
+  assert.deepEqual(JSON.parse(execute(python, ['-c', sqliteQuery, database, sql])), observed, `${id}: SQLite oracle`);
+  writeFileSync(join(project, 'app.ts'), "import Database from 'better-sqlite3';\n"
+    + `const db = new Database('isolated.sqlite');\nexport const row = db.prepare('${sql}').get();\n`);
+  const use = JSON.parse(execute(process.execPath, [extractor, 'schema', '--project', project]));
+  assert.equal(use.project, project, `${id}: both producers must report the same project`);
+  assert.equal(use.facts.filter((fact) => fact.kind === 'relation-use').length, 1, `${id}: one extracted relation use`);
+  const report = JSON.parse(execute(process.execPath, [consumer, 'check', save('use.facts.json', use), declarations, '--pairs', '--strict'],
+    relation === null ? 1 : 0));
+  const errors = report.issues.filter((issue) => issue.severity === 'error').map(({ code, channel }) => ({ code, channel }));
+  assert.deepEqual(errors, relation === null ? [{ code: 'relation-use-without-decl', channel: 'missing_table' }] : [], `${id}: errors`);
+  assert.deepEqual(report.matches.map((match) => match.key), relation === null ? [] : [{ relation }], `${id}: joined relation`);
+  for (const match of report.matches) {
+    assert.equal(match.uses.length, 1, `${id}: uses`);
+    assert.equal(match.decls.length, 1, `${id}: decls`);
+    assert.deepEqual([match.uses[0].location.path, match.uses[0].location.line], ['app.ts', 3], `${id}: use location`);
+    assert.equal(match.decls[0].symbol.usr, relation, `${id}: declaration`);
+  }
+  return { id, sqlite: observed, pairs: report.matches.length, relation, errors, exit: relation === null ? 1 : 0 };
+};
 
 try {
   chmodSync(project, 0o700);
@@ -180,15 +223,19 @@ try {
     assert.ok(report.limitations[side].includes(note));
   }
   assert.equal(report.provenance.inputTextSha256.length, 3);
+  const compared = performance.now();
+  const persistenceJoin = extractor === undefined ? undefined
+    : joinCases.map((testCase) => verifyJoin(testCase, database, after.facts));
   assert.equal(digest(producer), tools.schemagraph, 'Producer binary changed during verification');
   assert.equal(digest(consumer), tools.isthmusCli, 'Consumer CLI changed during verification');
+  if (extractor !== undefined) assert.equal(digest(extractor), tools.tsographCli, 'Extractor CLI changed during verification');
   console.log(JSON.stringify({ status: 'verified', fixture: 'sqlite-same-relation-type-nullability-fk',
     producerVersion, consumerVersion, toolsSha256: tools, sqliteVersion: after.oracle.sqliteVersion,
     clientEvidence: 'declared-fixture', factsSha256: { before: digest(before.facts), after: digest(after.facts), clients: digest(clients) },
     changes: report.summary, evidence: { column: column.changes, relation: relation.changes },
-    reviewCallers: { relation: relation.reviewCallers, column: column.reviewCallers }, complete: report.complete,
+    reviewCallers: { relation: relation.reviewCallers, column: column.reviewCallers }, persistenceJoin, complete: report.complete,
     freshness: report.scope.freshness, limitations: report.limitations,
-    preparationMs: prepared - start, comparisonMs: performance.now() - prepared, totalMs: performance.now() - start }));
+    preparationMs: prepared - start, comparisonMs: compared - prepared, totalMs: performance.now() - start }));
 } finally {
   // 직접 만든 실제 임시 디렉터리만 정리한다. 실행 입력/설치 디렉터리는 건드리지 않는다.
   const checked = resolve(project);

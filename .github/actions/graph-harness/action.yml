@@ -1,0 +1,25 @@
+name: Graph harness
+description: Check the PR spec card, loop breakers and vendored conformance vectors, then upload evidence.json.
+
+# 9개 그래프 저장소가 40자 commit SHA로 고정해 쓴다. 규칙은 docs/HARNESS.md가 정본이다.
+# 호출자는 pull_request 이벤트에서 fetch-depth: 0으로 checkout한다. PR 본문은 이벤트 파일에서 데이터로만 읽는다.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      with:
+        node-version: '22.18.0'
+    - name: Judge the pull request
+      shell: bash
+      env:
+        GRAPH_HARNESS_ACTION_REF: ${{ github.action_ref }}
+      run: node "$GITHUB_ACTION_PATH/../../../scripts/graph-harness.mjs"
+    - name: Upload evidence
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: graph-harness-evidence
+        path: ${{ runner.temp }}/evidence.json
+        if-no-files-found: error
+        retention-days: 7
+        overwrite: true

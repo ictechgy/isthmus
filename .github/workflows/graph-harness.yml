@@ -1,0 +1,27 @@
+name: Graph harness
+
+# PR 본문을 고칠 때도 다시 판정한다(edited). push에는 PR 본문이 없으므로 돌리지 않는다.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: graph-harness-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  graph-harness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/graph-harness
+      - name: Test the harness
+        if: ${{ !cancelled() }}
+        run: node --test scripts/graph-harness.test.mjs

@@ -51,6 +51,14 @@
   하네스 검증을 Flutter 앱 전체 빌드나 모든 플랫폼 정확도로 과장하지 않는다.
 - 발행 요청 시 버전·CHANGELOG·사용법과 CI를 확인하고 registry/설치본까지 검증한다.
 
+## Lean Harness와 루프 차단
+
+- PR 규칙의 정본은 [docs/HARNESS.md](docs/HARNESS.md), 작업 순서는 [graph-harness 스킬](.agents/skills/graph-harness/SKILL.md)이다.
+- 코드보다 먼저 Tier(0/1/2)를 정하고 PR 본문 맨 위에 스펙 카드를 쓴다. Tier 2는 `docs/specs/*.md`(80줄 이하)가 필요하다.
+- AI 리뷰는 Soft Gate이고 PR당 최대 2라운드다. merge-base는 통과하고 PR head만 실패하는 회귀만 막고, 기존 결함은 이슈로 나눈다.
+- 30일에 fix가 3건 쌓인 파일의 다음 수정은 Tier 2다. 반례 하나에 제품 코드가 40줄 넘게 늘면 근본 수정이나 측정된 한계를 고른다.
+- 완료 근거는 CI의 `evidence.json`과 검사 결과다. 증거 파일은 커밋하지 않는다.
+
 ## Scoped Guidance Index
 
 하위 지침은 해당 폴더에 적용된다. 루트에서 시작한 세션도 그 폴더를 수정하기 전에 읽는다.
