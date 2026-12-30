@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "repo": "isthmus",
+  "conformanceRepo": "isthmus",
+  "tiers": {
+    "2": [
+      "conformance/**",
+      "conformance.lock",
+      "docs/GRAPH-EXCHANGE.md",
+      "scripts/graph-harness.mjs",
+      "scripts/conformance-drift.mjs",
+      ".github/actions/graph-harness/**"
+    ],
+    "0": ["**/*.md", "docs/**", "LICENSE"]
+  }
+}
