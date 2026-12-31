@@ -1,5 +1,58 @@
 # isthmus
 
+<img src="https://raw.githubusercontent.com/ictechgy/isthmus/main/icon.png" alt="isthmus의 왜가리 마스코트" width="112" height="112" align="right">
+
+**에이전트는 `grep`합니다. `isthmus`는 `grep`에 안 보이는 경계 파손(앱 ↔ API ↔ DB)을 커밋 전에 잡습니다.**
+
+[English](README.md)
+
+서버 라우트를 `DELETE /api/v1/orders/:id`에서 `POST /api/v1/orders/:id/cancel`로 바꿨는데 웹(`fetch(\`/api/v1/orders/${id}\`)`)이나 iOS/Android 앱이 옛 경로를 그대로 부르고 있어도 타입체커와 `grep`은 통과합니다. `isthmus`는 문자열 경계(HTTP 라우트, 모바일 네이티브 브리지, SQL/ORM 테이블)를 넘어 각 언어 그래프를 조인해 이런 런타임 파손을 커밋 전에 잡아냅니다.
+
+## 30초 빠른 시작
+
+> **주의:** 패키지 이름은 `isthmus-cli`입니다. (`npx isthmus`는 다른 패키지가 실행되므로 사용하지 마세요.)
+
+```bash
+# 1. 설정 파일 없이 서버·클라이언트 디렉터리 간 HTTP 계약 즉시 점검
+npx isthmus-cli try ./server ./web
+
+# 2. 편집 직후 계약 파손 자동 가드 (일반 편집엔 0바이트 침묵, 깨질 때만 5줄 경고)
+npx isthmus-cli guard --claude-hook   # Claude Code PostToolUse 훅 JSON 바로 출력
+```
+
+계약이 깨지는 편집이 발생하면 `isthmus guard`가 150토큰 미만의 압축 경고를 자동으로 띄웁니다 (일반 파일·안전한 편집에는 **0바이트 침묵**):
+
+```text
+[isthmus-guard] BREAKS 2 client call(s) (2 proven)
+  ✗ [js] DELETE /api/v1/orders/{} (method-mismatch) <- src/ordersApi.ts:5  | return fetch(`/api/v1/orders/${id}`, { method: 'DELETE' });
+  ✗ [swift] DELETE /api/v1/orders/{} (method-mismatch) <- ios/Orders/OrdersEndpoint.swift:44  (OrdersEndpoint.cancel)
+unknown: 1 coverage gap(s) (run isthmus diff --http for full evidence)
+Action: update the broken caller(s) above or restore the previous route.
+```
+
+## 언제 `grep`을 쓰고, 언제 `isthmus`를 쓰나요?
+
+| 작업 | 추천 도구 | 이유 |
+| --- | --- | --- |
+| 단일 레포 심볼 검색 · 1단계 호출자 찾기 | **`grep` / LSP** | 더 빠르고(`~10ms`) 준비가 필요 없으며 유일 이름에는 충분히 정확함 |
+| 서버 API 경로·메서드 변경 시 웹·iOS·Android 호출부 파손 방지 | **`isthmus try` / `isthmus guard`** | 언어·레포마다 URL 템플릿 표기가 달라 `grep`은 조용히 놓침 |
+| Flutter/RN 네이티브 브리지 누락 & 미사용 코드 오탐 방지 | **`isthmus check` / `retentions`** | 컴파일러가 문자열 브리지 호출을 보지 못함 |
+| DB 컬럼·뷰 변경 → 백엔드 ORM/SQL → API → 앱 역추적 | **`isthmus trace` / `diff --contracts`** | SQL·서버·클라이언트 경계를 한 번에 조인 |
+
+## 정문 1개, 언어 엔진 8개
+
+사용자는 `isthmus` 하나만 진입점으로 쓰고, 8개 언어 프로듀서가 표준 `bridge-facts` v1을 공급합니다:
+[tsograph](https://github.com/ictechgy/tsograph)(TS/JS) ·
+[pythograph](https://github.com/ictechgy/pythograph)(Python) ·
+[gartograph](https://github.com/ictechgy/gartograph)(Go) ·
+[rustograph](https://github.com/ictechgy/rustograph)(Rust) ·
+[dartograph](https://github.com/ictechgy/dartograph)(Dart/Flutter) ·
+[cartograph](https://github.com/ictechgy/cartograph)(Swift/iOS) ·
+[kartograph](https://github.com/ictechgy/kartograph)(Kotlin/Java) ·
+[schemagraph](https://github.com/ictechgy/schemagraph)(SQL/DB).
+
+---
+
 이 checkout의 대상은 **isthmus-cli 0.15.1**이다. 같은 버전의 npm 발행과 producer 호환성은 따로 검증한다. 설치할 버전은 [npm](https://www.npmjs.com/package/isthmus-cli)에서 확인한다.
 
 같은 HTTP route/DB relation의 명시 필드 변경은 새 [`diff --contracts`](docs/CONTRACT-DIFF.md)로
@@ -13,16 +66,6 @@ isthmus-cli 0.14.0부터 제공하는 실험적 [`task` 조회·선택적 eviden
 기존 trace 경로와 check 규칙을 재사용하고, 명시적으로 연결된 검증 결과의 테스트 우선순위와
 unknown을 제한된 목록으로 묶는다. 파일 바이트가 같아도 수동 입력 선언은 `unverified`이며
 컴파일·실행 증명이 아니다.
-
-<img src="https://raw.githubusercontent.com/ictechgy/isthmus/main/icon.png" alt="isthmus의 왜가리 마스코트" width="112" height="112" align="right">
-
-크로스플랫폼 앱에서 **언어 경계를 넘는 호출**을 그래프로 잇는 도구.
-[cartograph](https://github.com/ictechgy/cartograph)(Swift) · [kartograph](https://github.com/ictechgy/kartograph)(Kotlin) ·
-[dartograph](https://github.com/ictechgy/dartograph)(Dart)가 각자 그린 지도를 하나로 붙인다.
-
-[English](README.md)
-
-이름은 지협(isthmus) — 두 땅덩어리를 잇는 좁은 땅다리. 지도에서 다리를 뜻하는 말이다.
 
 ## 무엇을 하려는가
 
