@@ -13,6 +13,7 @@
   `--extra-clients`, `--cache`, `--edited`, `--init`, `--strict`, `--format agent|json`, `--claude-hook`).
   Stays silent (0 bytes) on non-boundary or safe edits and emits a compact 5–12 line warning packet when
   a server route change breaks client callers.
+- `isthmus try` and `isthmus guard` pick the producer for a directory from its manifest: gartograph, rustograph, pythograph, dartograph (client only), cartograph (client only), kartograph or tsograph; a directory without a supported manifest exits 2.
 
 ## [0.15.1] - 2026-12-30
 
