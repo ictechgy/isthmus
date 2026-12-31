@@ -29,6 +29,13 @@ import {
 } from './retentions-command.ts';
 import { runServeCommand, serveUsage } from './serve-command.ts';
 import { runSurfaceCommand, surfaceUsage } from './surface-command.ts';
+import {
+  createDefaultGuardDependencies,
+  guardUsage,
+  runGuardCommand,
+  runTryCommand,
+  tryUsage,
+} from './guard-command.ts';
 
 process.stdout.on('error', handleStreamError);
 process.stderr.on('error', handleStreamError);
@@ -47,6 +54,8 @@ const commandUsages = new Map([
   ['verify-runtime', runtimeUsage],
   ['retentions', retentionUsage],
   ['serve', serveUsage],
+  ['guard', guardUsage],
+  ['try', tryUsage],
   ['extract-js', extractJsUsage],
   ['doctor', doctorUsage],
   ['init', initUsage],
@@ -66,6 +75,8 @@ Commands:
   verify-runtime  Verify recorded calls against scenario expectations
   graph        Render matched boundary edges
   diff         Compare bridge observations (or --http route surfaces) before and after a change
+  guard        Fast post-edit HTTP contract breakage hook with file-hash cache
+  try          Zero-config HTTP contract check between server and client directories or facts
   retentions   Produce external retention evidence
   extract-js   Extract React Native caller-side bridge facts from JS/TS
   doctor       Validate a capture config and its executable paths
@@ -184,6 +195,16 @@ async function dispatchCommand(
       return runGraphCommand(commandArguments, readTextFile);
     case 'diff':
       return runDiffCommand(commandArguments, readTextFile);
+    case 'guard':
+      return runGuardCommand(
+        commandArguments,
+        createDefaultGuardDependencies(readTextFile, writeTextFile),
+      );
+    case 'try':
+      return runTryCommand(
+        commandArguments,
+        createDefaultGuardDependencies(readTextFile, writeTextFile),
+      );
     case 'query':
       return runQueryCommand(commandArguments, readTextFile);
     case 'impact':

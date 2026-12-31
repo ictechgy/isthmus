@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- `isthmus try <server> <client> [more-clients...]`: zero-config HTTP contract check across separate
+  server/client directories or `bridge-facts` JSON files without writing a workspace manifest, emitting a
+  compact agent/human summary by default (`--format agent|json`, `--strict`).
+- `isthmus guard`: no-daemon file-hash post-edit HTTP contract breakage hook (`--server`, `--client`,
+  `--extra-clients`, `--cache`, `--edited`, `--init`, `--strict`, `--format agent|json`, `--claude-hook`).
+  Stays silent (0 bytes) on non-boundary or safe edits and emits a compact 5–12 line warning packet when
+  a server route change breaks client callers.
+
 ## [0.15.1] - 2026-12-30
 
 ### Fixed
