@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { stat } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
 import {
@@ -88,29 +88,96 @@ const DEFAULT_MAX_DISPLAY_CALLS = 8;
 const MAX_LINE_PREVIEW = 72;
 const MAX_PRODUCER_BUFFER = 20 * 1024 * 1024;
 
+/** `routes` 문서를 내는 자매 프로듀서다. schemagraph는 `routes`가 없어 빠진다. */
+export type RouteProducer =
+  | 'gartograph' | 'rustograph' | 'pythograph' | 'dartograph' | 'cartograph' | 'kartograph' | 'tsograph';
+
+/**
+ * 매니페스트와 프로듀서의 우선순위 표다. 여러 개가 있으면 먼저 적힌 쪽이 이긴다.
+ * `package.json`은 다른 언어 저장소에도 도구용으로 흔히 놓이므로 마지막이다.
+ */
+const PRODUCER_MANIFESTS: ReadonlyArray<readonly [manifest: string, producer: RouteProducer]> = [
+  ['go.mod', 'gartograph'],
+  ['Cargo.toml', 'rustograph'],
+  ['pyproject.toml', 'pythograph'],
+  ['requirements.txt', 'pythograph'],
+  ['manage.py', 'pythograph'],
+  ['pubspec.yaml', 'dartograph'],
+  ['Package.swift', 'cartograph'],
+  ['build.gradle.kts', 'kartograph'],
+  ['build.gradle', 'kartograph'],
+  ['package.json', 'tsograph'],
+];
+
+/** 디렉터리 바로 아래의 매니페스트로 프로듀서를 고른다. 없으면 추측하지 않고 실패한다. */
+export async function detectProjectProducer(
+  dir: string,
+  statPath: GuardDependencies['statPath'],
+): Promise<RouteProducer> {
+  for (const [manifest, producer] of PRODUCER_MANIFESTS) {
+    if (await statPath(join(dir, manifest)) === 'file') return producer;
+  }
+  throw new Error(
+    `No supported project manifest in ${dir} (looked for ${PRODUCER_MANIFESTS.map(([name]) => name).join(', ')}); `
+    + 'pass the project root or a bridge-facts JSON file.\n',
+  );
+}
+
+/** 프로듀서마다 다른 `routes` 인자를 만든다. `--tsograph`는 tsograph에만 적용한다. */
+export function buildProducerCommand(
+  producer: RouteProducer,
+  projectDir: string,
+  role: 'server' | 'client',
+  tsographBin: string,
+): { readonly command: string; readonly args: readonly string[] } {
+  switch (producer) {
+    case 'gartograph':
+    case 'rustograph':
+      return { command: producer, args: ['routes', '--role', role, '--dir', projectDir] };
+    case 'cartograph':
+    case 'dartograph':
+      if (role === 'server') {
+        throw new Error(
+          `${producer} extracts client route calls only, so ${projectDir} cannot be the server; `
+          + 'pass a server bridge-facts JSON file instead.\n',
+        );
+      }
+      // cartograph에는 --role이 없다. dartograph는 --project를 줘야 pub workspace에서도 경로가 이 디렉터리 기준이다.
+      return producer === 'cartograph'
+        ? { command: producer, args: ['routes', '--project', projectDir] }
+        : { command: producer, args: ['routes', '--role', role, '--project', projectDir, projectDir] };
+    case 'pythograph':
+    case 'kartograph':
+      return { command: producer, args: ['routes', '--role', role, '--project', projectDir] };
+    case 'tsograph': {
+      const args = ['routes', '--role', role, '--project', projectDir];
+      return tsographBin.endsWith('.js') || tsographBin.endsWith('.mjs')
+        ? { command: process.execPath, args: [tsographBin, ...args] }
+        : { command: tsographBin, args };
+    }
+  }
+}
+
 /** 프로덕션 CLI가 사용하는 기본 의존성 구현이다. */
 export function createDefaultGuardDependencies(
   readTextFile: ReadTextFile,
   writeTextFile: WriteTextFile,
 ): GuardDependencies {
+  const statPath: GuardDependencies['statPath'] = async (target) => {
+    try {
+      const entry = await stat(target);
+      return entry.isDirectory() ? 'directory' : 'file';
+    } catch {
+      return 'missing';
+    }
+  };
   return {
     readTextFile,
     writeTextFile,
-    statPath: async (target) => {
-      try {
-        const entry = await stat(target);
-        return entry.isDirectory() ? 'directory' : 'file';
-      } catch {
-        return 'missing';
-      }
-    },
+    statPath,
     extractRoutes: async (projectDir, role, tsographBin) => {
-      const command = tsographBin.endsWith('.js') || tsographBin.endsWith('.mjs')
-        ? process.execPath
-        : tsographBin;
-      const args = command === process.execPath
-        ? [tsographBin, 'routes', '--role', role, '--project', projectDir]
-        : ['routes', '--role', role, '--project', projectDir];
+      const producer = await detectProjectProducer(projectDir, statPath);
+      const { command, args } = buildProducerCommand(producer, projectDir, role, tsographBin);
       const { stdout } = await execFileAsync(command, args, {
         encoding: 'utf8',
         maxBuffer: MAX_PRODUCER_BUFFER,

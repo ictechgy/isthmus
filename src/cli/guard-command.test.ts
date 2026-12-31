@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
-import { resolve } from 'node:path';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 
 import type { BridgeFactsDocument } from '../exchange/parse.ts';
 import {
+  buildProducerCommand,
+  createDefaultGuardDependencies,
+  detectProjectProducer,
   parseGuardArguments,
   parseTryArguments,
   runGuardCommand,
@@ -239,5 +244,93 @@ describe('isthmus try workflow', () => {
     const data = JSON.parse(jsonRes.standardOutput) as { summary: { matchedCalls: number; methodMismatches: number } };
     assert.equal(data.summary.matchedCalls, 1);
     assert.equal(data.summary.methodMismatches, 1);
+  });
+});
+
+describe('project producer detection', () => {
+  const statOf = (...names: string[]) => async (path: string) =>
+    (names.some((name) => path === join('/work/app', name)) ? 'file' as const : 'missing' as const);
+
+  it('maps every supported manifest to its producer', async () => {
+    const expected = [
+      ['go.mod', 'gartograph'],
+      ['Cargo.toml', 'rustograph'],
+      ['pyproject.toml', 'pythograph'],
+      ['requirements.txt', 'pythograph'],
+      ['manage.py', 'pythograph'],
+      ['pubspec.yaml', 'dartograph'],
+      ['Package.swift', 'cartograph'],
+      ['build.gradle.kts', 'kartograph'],
+      ['build.gradle', 'kartograph'],
+      ['package.json', 'tsograph'],
+    ] as const;
+    for (const [manifest, producer] of expected) {
+      assert.equal(await detectProjectProducer('/work/app', statOf(manifest)), producer, manifest);
+    }
+  });
+
+  it('resolves several manifests by fixed priority and ignores directories', async () => {
+    assert.equal(await detectProjectProducer('/work/app', statOf('package.json', 'Cargo.toml', 'go.mod')), 'gartograph');
+    assert.equal(await detectProjectProducer('/work/app', statOf('package.json', 'build.gradle', 'pubspec.yaml')), 'dartograph');
+    assert.equal(await detectProjectProducer('/work/app', statOf('package.json', 'manage.py')), 'pythograph');
+    await assert.rejects(detectProjectProducer('/work/app', async () => 'directory'), /No supported project manifest/u);
+  });
+
+  it('builds the routes arguments each producer accepts', () => {
+    const args = (producer: Parameters<typeof buildProducerCommand>[0], role: 'server' | 'client') =>
+      buildProducerCommand(producer, '/p', role, 'tsograph');
+    for (const role of ['server', 'client'] as const) {
+      for (const command of ['gartograph', 'rustograph'] as const) {
+        assert.deepEqual(args(command, role), { command, args: ['routes', '--role', role, '--dir', '/p'] });
+      }
+      for (const command of ['pythograph', 'kartograph', 'tsograph'] as const) {
+        assert.deepEqual(args(command, role), { command, args: ['routes', '--role', role, '--project', '/p'] });
+      }
+    }
+    assert.deepEqual(args('cartograph', 'client'), { command: 'cartograph', args: ['routes', '--project', '/p'] });
+    assert.deepEqual(args('dartograph', 'client'), {
+      command: 'dartograph', args: ['routes', '--role', 'client', '--project', '/p', '/p'],
+    });
+    assert.throws(() => args('cartograph', 'server'), /cartograph extracts client route calls only/u);
+    assert.throws(() => args('dartograph', 'server'), /dartograph extracts client route calls only/u);
+  });
+
+  it('applies --tsograph to tsograph only and runs scripts through node', () => {
+    assert.deepEqual(buildProducerCommand('tsograph', '/p', 'server', '/t/main.js'), {
+      command: process.execPath, args: ['/t/main.js', 'routes', '--role', 'server', '--project', '/p'],
+    });
+    assert.equal(buildProducerCommand('tsograph', '/p', 'server', '/t/tsograph').command, '/t/tsograph');
+    assert.equal(buildProducerCommand('gartograph', '/p', 'server', '/t/main.js').command, 'gartograph');
+  });
+
+  it('runs the detected producer and exits 2 without a usable manifest', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'isthmus-guard-'));
+    try {
+      const deps = createDefaultGuardDependencies((path) => readFile(path, 'utf8'), (path, text) => writeFile(path, text));
+      const producer = join(dir, 'producer.mjs');
+      const doc = makeServerDoc([{ method: 'GET', channel: '/api/orders/{}', file: 'a.ts', line: 1 }]);
+      const client = join(dir, 'client.json');
+      await writeFile(producer, `process.stdout.write(${JSON.stringify(JSON.stringify(doc))});\n`);
+      await writeFile(client, JSON.stringify(makeClientDoc('js', dir, [
+        { method: 'GET', channel: '/api/orders/{}', file: 'b.ts', line: 1, symbol: 'getOrder' },
+      ])));
+      const command = ['try', dir, client, '--tsograph', producer];
+
+      const missing = await runTryCommand(command, deps);
+      assert.equal(missing.exitCode, 2);
+      assert.match(missing.standardError, /No supported project manifest in .*go\.mod.*package\.json/u);
+
+      await writeFile(join(dir, 'package.json'), '{}');
+      const joined = await runTryCommand(command, deps);
+      assert.equal(joined.exitCode, 0, joined.standardError);
+      assert.match(joined.standardOutput, /OK: 1 client call\(s\) matched/u);
+
+      await writeFile(join(dir, 'Package.swift'), '');
+      const clientOnly = await runTryCommand(command, deps);
+      assert.equal(clientOnly.exitCode, 2);
+      assert.match(clientOnly.standardError, /cartograph extracts client route calls only/u);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

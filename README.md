@@ -13,7 +13,7 @@ Type checkers (`tsc`, `swiftc`, `kotlinc`) and `grep` pass when a server route c
 > **Note:** Install `isthmus-cli` (do **not** run bare `npx isthmus`, which resolves to an unrelated npm package).
 
 ```bash
-# 1. Zero-config HTTP contract check across separate server & client directories (no manifest needed)
+# 1. Zero-config HTTP contract check across separate server & client directories (no workspace manifest needed)
 npx isthmus-cli try ./server ./web
 
 # 2. Post-edit contract breakage guard (silent on normal edits, 5-line warning when a client breaks)
