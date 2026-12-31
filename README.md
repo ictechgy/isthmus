@@ -2,16 +2,56 @@
 
 <img src="https://raw.githubusercontent.com/ictechgy/isthmus/main/icon.png" alt="isthmus's heron mascot" width="112" height="112" align="right">
 
-**Cross-language bridge calls in cross-platform apps, joined into one graph.**
-[cartograph](https://github.com/ictechgy/cartograph) (Swift) · [kartograph](https://github.com/ictechgy/kartograph) (Kotlin) ·
-[dartograph](https://github.com/ictechgy/dartograph) (Dart) each draw their own map; isthmus
-joins them into one.
+**Your agent greps. `isthmus` catches what grep can't see — broken App ↔ API ↔ DB contracts before commit.**
 
 [한국어 문서](README.ko.md)
 
-The name refers to an isthmus — the narrow strip of land that connects two landmasses. On a
-map, it is the bridge.
+Type checkers (`tsc`, `swiftc`, `kotlinc`) and `grep` pass when a server route changes from `DELETE /api/v1/orders/:id` to `POST /api/v1/orders/:id/cancel` while a web `fetch(\`/api/v1/orders/${id}\`)` or iOS/Android client still calls the old route. `isthmus` joins language-specific graph facts across string boundaries (HTTP routes, mobile native bridges, SQL/ORM tables) and catches those breaks automatically.
 
+## 30-Second Quickstart
+
+> **Note:** Install `isthmus-cli` (do **not** run bare `npx isthmus`, which resolves to an unrelated npm package).
+
+```bash
+# 1. Zero-config HTTP contract check across separate server & client directories (no manifest needed)
+npx isthmus-cli try ./server ./web
+
+# 2. Post-edit contract breakage guard (silent on normal edits, 5-line warning when a client breaks)
+npx isthmus-cli guard --claude-hook   # prints ready-to-paste Claude Code PostToolUse hook JSON
+```
+
+When an edit breaks a client caller, `isthmus guard` prints a bounded `<150 token` packet (and stays **0 bytes silent** on non-boundary or safe edits):
+
+```text
+[isthmus-guard] BREAKS 2 client call(s) (2 proven)
+  ✗ [js] DELETE /api/v1/orders/{} (method-mismatch) <- src/ordersApi.ts:5  | return fetch(`/api/v1/orders/${id}`, { method: 'DELETE' });
+  ✗ [swift] DELETE /api/v1/orders/{} (method-mismatch) <- ios/Orders/OrdersEndpoint.swift:44  (OrdersEndpoint.cancel)
+unknown: 1 coverage gap(s) (run isthmus diff --http for full evidence)
+Action: update the broken caller(s) above or restore the previous route.
+```
+
+## When to use `grep` vs `isthmus`
+
+| Task | Best tool | Why |
+| --- | --- | --- |
+| Single-repo symbol lookup / 1-hop callers | **`grep` / LSP** | Faster (`~10ms`), zero setup, already accurate for unique names |
+| Server route / HTTP method change breaking Web / iOS / Android callers | **`isthmus try` / `isthmus guard`** | Template syntax differs across languages & repos; `grep` misses callers silently |
+| Mobile native bridge (`MethodChannel`, Pigeon, RN/Expo) & dead-code false positives | **`isthmus check` / `retentions`** | Compilers cannot see string-dispatched handlers |
+| DB column / view change → Backend ORM/SQL → API → App trace | **`isthmus trace` / `diff --contracts`** | Joins across SQL, server handlers, and clients in one query |
+
+## One Front Door, Eight Language Engines
+
+`isthmus` is the single entry point; language producers export standardized `bridge-facts` v1 documents into it:
+[tsograph](https://github.com/ictechgy/tsograph) (TS/JS) ·
+[pythograph](https://github.com/ictechgy/pythograph) (Python) ·
+[gartograph](https://github.com/ictechgy/gartograph) (Go) ·
+[rustograph](https://github.com/ictechgy/rustograph) (Rust) ·
+[dartograph](https://github.com/ictechgy/dartograph) (Dart/Flutter) ·
+[cartograph](https://github.com/ictechgy/cartograph) (Swift/iOS) ·
+[kartograph](https://github.com/ictechgy/kartograph) (Kotlin/Java) ·
+[schemagraph](https://github.com/ictechgy/schemagraph) (SQL/DB).
+
+---
 
 This checkout targets **isthmus-cli 0.15.1**. The matching npm release and its producer compatibility are separate checks; confirm the version on [npm](https://www.npmjs.com/package/isthmus-cli).
 For explicit HTTP/DB field changes at the same route or relation, use the additive
@@ -21,7 +61,6 @@ before/after caller evidence, unknown freshness and bounded coverage.
 The optional [AI-DLC adapter](docs/AI-DLC-ADAPTER.md) forwards existing `task` results
 to planning and validation through a separately composed experimental plugin.
 Recorded capture evidence does not verify the current checkout.
-
 
 ## What it does, and why
 
