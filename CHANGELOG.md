@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.16.0] - 2027-01-01
+
 ### Added
 
 - `isthmus try <server> <client> [more-clients...]`: zero-config HTTP contract check across separate

@@ -53,7 +53,7 @@ Action: update the broken caller(s) above or restore the previous route.
 
 ---
 
-이 checkout의 대상은 **isthmus-cli 0.15.1**이다. 같은 버전의 npm 발행과 producer 호환성은 따로 검증한다. 설치할 버전은 [npm](https://www.npmjs.com/package/isthmus-cli)에서 확인한다.
+이 checkout의 대상은 **isthmus-cli 0.16.0**이다. 같은 버전의 npm 발행과 producer 호환성은 따로 검증한다. 설치할 버전은 [npm](https://www.npmjs.com/package/isthmus-cli)에서 확인한다.
 
 같은 HTTP route/DB relation의 명시 필드 변경은 새 [`diff --contracts`](docs/CONTRACT-DIFF.md)로
 비교한다. 전후 호출 근거·미확인 신선도·분석/출력 범위는 분리해 보존한다.
@@ -102,7 +102,7 @@ rustograph **0.4.1**, tsograph **0.10.0**, pythograph **0.2.1**이다 — 설치
 manifest를 유지한다. tsograph는 isthmus-cli npm 0.10.0 발행 뒤 저장소 manifest에 더했으므로 그
 tarball에는 없고 0.11.0 tarball에는 tsograph 0.2.0이 포함된다. MethodChannel 조인과 보존 근거 왕복은
 cartograph 0.5.3 이상·dartograph 0.1.1 이상부터 지원하며, 이전 공개 세트
-(cartograph 0.15.1·dartograph 0.10.0·isthmus 0.6.0)로 왕복을 다시 확인했다.
+(cartograph 0.16.0·dartograph 0.10.0·isthmus 0.6.0)로 왕복을 다시 확인했다.
 React Native 모듈·컴포넌트 사실(`module-import`↔`module-export`,
 `component-require`↔`component-export`)은 `react-native` target 안에서 이름으로
 조인된다. 선택적 `mechanism` 필드가 core와 Expo 해석 경로를 구분한다. Expo의

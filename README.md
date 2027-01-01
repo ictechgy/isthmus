@@ -53,7 +53,7 @@ Action: update the broken caller(s) above or restore the previous route.
 
 ---
 
-This checkout targets **isthmus-cli 0.15.1**. The matching npm release and its producer compatibility are separate checks; confirm the version on [npm](https://www.npmjs.com/package/isthmus-cli).
+This checkout targets **isthmus-cli 0.16.0**. The matching npm release and its producer compatibility are separate checks; confirm the version on [npm](https://www.npmjs.com/package/isthmus-cli).
 For explicit HTTP/DB field changes at the same route or relation, use the additive
 [`diff --contracts` workflow](docs/CONTRACT-DIFF.md). It preserves independent
 before/after caller evidence, unknown freshness and bounded coverage.
@@ -107,7 +107,7 @@ were published with; tsograph was added to the repository manifest after the ist
 tarball was published, so that tarball does not list it and the 0.11.0 tarball includes tsograph 0.2.0. MethodChannel joins and the retention
 round trip are supported from cartograph 0.5.3+ and dartograph 0.1.1+ — exercised on a
 public battery plugin — and the round trip was re-verified on the previous public
-set (cartograph 0.15.1, dartograph 0.10.0, isthmus 0.6.0).
+set (cartograph 0.16.0, dartograph 0.10.0, isthmus 0.6.0).
 React Native module/component facts (`module-import`↔`module-export`,
 `component-require`↔`component-export`) join by name inside the `react-native`
 target. An optional `mechanism` field keeps the core and Expo resolution paths
