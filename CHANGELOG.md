@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [0.17.0] - 2027-01-02
+
+### Added
+
+- 9-tool common MCP/CLI v1 specification (`docs/MCP-CLI-STANDARD.md`) and conformance harness (`scripts/verify-mcp-conformance.mjs`).
+- `isthmus mcp` canonical subcommand (`serve` kept as alias), 4-version negotiation (`2025-11-25`..`2024-11-05`), strict `initialize.params` validation, and dual `content` + `structuredContent` JSON responses.
+
 ## [0.16.0] - 2027-01-01
 
 ### Added

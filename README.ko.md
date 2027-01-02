@@ -85,7 +85,7 @@ MCP를 쓰는 에이전트는 [`isthmus serve`](docs/MCP.md)로 나머지 명령
 [kartograph](https://github.com/ictechgy/kartograph)(Kotlin/Java) ·
 [schemagraph](https://github.com/ictechgy/schemagraph)(SQL/DB).
 
-이 checkout의 대상은 **isthmus-cli 0.16.0**이다. 호환 생산자 세트는
+이 checkout의 대상은 **isthmus-cli 0.17.0**이다. 호환 생산자 세트는
 cartograph **0.25.0**, kartograph **0.20.0**, dartograph **0.16.1**, schemagraph **0.7.0**,
 gartograph **0.9.1**, rustograph **0.4.1**, tsograph **0.10.0**, pythograph **0.2.1**이다.
 설치 명령·고정 예제·CI 예시는 [호환 버전](docs/COMPATIBILITY.md)에 있다. npm 발행본과 공개
@@ -822,14 +822,14 @@ dynamic `channelPrefix` 경로는 판정이 아니라 후보다 — 항상
 
 - 기능별 최초 버전: `diff` 0.1.4, `limitationScopes` 0.2.0, `preflight` 0.6.0,
   `retentions --for kartograph`와 Objective-C Clang USR 내보내기 0.8.0, `http` 도메인 0.10.0,
-  `trace` 진입점 0.12.0, `task` 0.14.0, `try`·`guard` 0.16.0.
+  `trace` 진입점 0.12.0, `task` 0.14.0, `try`·`guard` 0.17.0.
 - 변경 사전 점검과 런타임 검증은 실제 macOS·Android 검증 앱에서 공개 플러그인 API로 실행해
   보았다.
 - 이전 npm 아카이브는 발행 당시의 manifest를 유지한다. tsograph는 isthmus-cli npm 0.10.0 발행
   뒤에 저장소 manifest에 더했으므로 그 tarball에는 없고, 0.11.0 tarball에는 tsograph 0.2.0이
   들어 있다.
 - MethodChannel 조인과 보존 근거 왕복은 cartograph 0.5.3 이상·dartograph 0.1.1 이상부터
-  지원하며 공개 배터리 플러그인으로 확인했다. 이전 공개 세트(cartograph 0.16.0·dartograph
+  지원하며 공개 배터리 플러그인으로 확인했다. 이전 공개 세트(cartograph 0.17.0·dartograph
   0.10.0·isthmus 0.6.0)로도 왕복을 다시 확인했다.
 - EventChannel v2 전송은 자매 저장소 전반에 구현됐고, `check`가 v2 Bridge·Event 문서를 직접
   소비해 transport별 진단을 낸다.
