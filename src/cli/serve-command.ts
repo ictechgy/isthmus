@@ -27,7 +27,7 @@ export async function runServeCommand(
   producerVersion?: string,
   io?: ServeIo,
 ): Promise<CommandResult> {
-  if (arguments_[0] !== 'serve' || arguments_.length !== 1) {
+  if ((arguments_[0] !== 'serve' && arguments_[0] !== 'mcp') || arguments_.length !== 1) {
     return {
       standardOutput: '',
       standardError: `${serveUsage}\n`,

@@ -54,6 +54,7 @@ const commandUsages = new Map([
   ['verify-runtime', runtimeUsage],
   ['retentions', retentionUsage],
   ['serve', serveUsage],
+  ['mcp', serveUsage],
   ['guard', guardUsage],
   ['try', tryUsage],
   ['extract-js', extractJsUsage],
@@ -81,7 +82,8 @@ Commands:
   extract-js   Extract React Native caller-side bridge facts from JS/TS
   doctor       Validate a capture config and its executable paths
   init         Write a capture config scaffold
-  serve        Speak MCP over stdio for agent clients
+  mcp          Speak MCP over stdio for agent clients (v1 standard; alias: serve)
+  serve        Alias for mcp
   help         Show command help
 
 Options:
@@ -245,6 +247,7 @@ async function dispatchCommand(
         captureFileSystem,
         process.cwd(),
       );
+    case 'mcp':
     case 'serve':
       // 세션은 요청을 하나씩 처리한다. CLI와 같은 일반 파일 리더라 FIFO·장치 경로 하나가 이후 모든 요청을 막지 않는다.
       return runServeCommand(

@@ -263,16 +263,16 @@ test('allowLegacyPrefix and baseline profile support gradual migration', async (
   assert.equal(baselineReport.verdict, 'PASS');
 });
 
-test('real isthmus serve passes baseline MCP conformance', async () => {
+test('real isthmus mcp passes v1 MCP conformance', async () => {
   const mainJs = join(repositoryRoot, 'dist/cli/main.js');
   if (!existsSync(mainJs)) {
     assert.fail('dist/cli/main.js not built; run npm run build first');
   }
   const report = await runMcpConformance({
     command: process.execPath,
-    args: [mainJs, 'serve'],
+    args: [mainJs, 'mcp'],
     cwd: repositoryRoot,
-    profile: 'baseline',
+    profile: 'v1',
   });
   assert.equal(report.verdict, 'PASS', JSON.stringify(report.checks, null, 2));
   assert.equal(report.serverName, 'isthmus');
