@@ -20,7 +20,12 @@ import type { CommandResult, ReadTextFile, WriteTextFile } from './command-suppo
  */
 
 /** 현재 서버가 협상할 수 있는 MCP 프로토콜 개정 목록이다. */
-const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'] as const;
+const SUPPORTED_PROTOCOL_VERSIONS = [
+  '2025-11-25',
+  '2025-06-18',
+  '2025-03-26',
+  '2024-11-05',
+] as const;
 
 /** JSON-RPC 오류 코드다. 알 수 없는 상수를 만들지 않는다. */
 const PARSE_ERROR = -32700;
@@ -366,11 +371,7 @@ async function dispatchRequest(
 ): Promise<JsonRpcResponse> {
   switch (method) {
     case 'initialize':
-      return {
-        jsonrpc: '2.0',
-        id,
-        result: initializeResult(dependencies, params),
-      };
+      return initializeResponse(dependencies, id, params);
     case 'ping':
       return { jsonrpc: '2.0', id, result: {} };
     case 'tools/list':
@@ -387,30 +388,46 @@ async function dispatchRequest(
 }
 
 /** initialize 요청의 프로토콜 버전을 협상하고 서버 정보를 돌려준다. */
-function initializeResult(
+function initializeResponse(
   dependencies: McpServerDependencies,
+  id: string | number | null,
   params: unknown,
-): Record<string, unknown> {
-  const requested = isInitializeParams(params) ? params.protocolVersion : undefined;
-  const protocolVersion = requested !== undefined
-      && (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(requested)
+): JsonRpcResponse {
+  if (typeof params !== 'object' || params === null || Array.isArray(params)) {
+    return errorResponse(id, INVALID_PARAMS, 'initialize params must be an object');
+  }
+  const record = params as Record<string, unknown>;
+  if (typeof record.protocolVersion !== 'string' || record.protocolVersion.length === 0) {
+    return errorResponse(id, INVALID_PARAMS, 'initialize.params.protocolVersion must be a non-empty string');
+  }
+  if (
+    record.capabilities !== undefined
+    && (typeof record.capabilities !== 'object' || record.capabilities === null || Array.isArray(record.capabilities))
+  ) {
+    return errorResponse(id, INVALID_PARAMS, 'initialize.params.capabilities must be an object');
+  }
+  if (
+    record.clientInfo !== undefined
+    && (typeof record.clientInfo !== 'object' || record.clientInfo === null || Array.isArray(record.clientInfo))
+  ) {
+    return errorResponse(id, INVALID_PARAMS, 'initialize.params.clientInfo must be an object');
+  }
+  const requested = record.protocolVersion;
+  const protocolVersion = (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(requested)
     ? requested
     : SUPPORTED_PROTOCOL_VERSIONS[0];
   return {
-    protocolVersion,
-    capabilities: { tools: {} },
-    serverInfo: {
-      name: 'isthmus',
-      version: dependencies.producerVersion ?? 'unknown',
+    jsonrpc: '2.0',
+    id,
+    result: {
+      protocolVersion,
+      capabilities: { tools: {} },
+      serverInfo: {
+        name: 'isthmus',
+        version: dependencies.producerVersion ?? 'unknown',
+      },
     },
   };
-}
-
-function isInitializeParams(
-  value: unknown,
-): value is { readonly protocolVersion: string } {
-  if (typeof value !== 'object' || value === null) return false;
-  return typeof (value as Record<string, unknown>).protocolVersion === 'string';
 }
 
 async function toolsCallResult(
@@ -737,13 +754,20 @@ function commandResultContent(result: CommandResult): Record<string, unknown> {
   if (content.length === 0) {
     content.push({ type: 'text', text: '(no output)\n' });
   }
-  return {
-    content,
-    // 종료 코드 2는 항상 내부 오류다 — 부분 stdout이 있어도 도구 오류로 표시한다.
-    // 1/64는 문서가 있으면 정답(조사 결과·notFound)이고, 문서 없는 실패만 오류다.
-    isError: result.exitCode === 2
-      || (result.exitCode !== 0 && result.standardOutput.length === 0),
-  };
+  const isError = result.exitCode === 2
+    || (result.exitCode !== 0 && result.standardOutput.length === 0);
+  const response: Record<string, unknown> = { content, isError };
+  if (!isError && result.standardOutput.trimStart().startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(result.standardOutput);
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        response.structuredContent = parsed;
+      }
+    } catch {
+      // JSON이 아닌 출력(dot/mermaid 등)은 텍스트로만 전달한다.
+    }
+  }
+  return response;
 }
 
 function errorResponse(

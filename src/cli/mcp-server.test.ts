@@ -54,7 +54,7 @@ test('initialize는 모르는 프로토콜 버전에 최신 지원 버전을 제
     ))!,
   );
 
-  assert.equal(response.result.protocolVersion, '2025-06-18');
+  assert.equal(response.result.protocolVersion, '2025-11-25');
 });
 
 test('알림은 응답을 만들지 않는다', async () => {
