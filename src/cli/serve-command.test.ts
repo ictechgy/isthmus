@@ -29,7 +29,7 @@ test('serve는 줄 단위 세션을 돌리고 입력이 닫히면 0으로 끝난
     '0.0.0-test',
     {
       lines: linesOf([
-        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}',
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}',
         '',
         '   ',
         '{"jsonrpc":"2.0","method":"notifications/initialized"}',
