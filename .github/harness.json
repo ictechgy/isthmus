@@ -7,8 +7,10 @@
       "conformance/**",
       "conformance.lock",
       "docs/GRAPH-EXCHANGE.md",
+      "docs/MCP-CLI-STANDARD.md",
       "scripts/graph-harness.mjs",
       "scripts/conformance-drift.mjs",
+      "scripts/verify-mcp-conformance.mjs",
       ".github/actions/graph-harness/**"
     ],
     "0": ["**/*.md", "docs/**", "LICENSE"]
