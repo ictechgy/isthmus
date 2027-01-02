@@ -96,7 +96,7 @@ registry 설치본과 cold-cache CI의 실제 버전을 대조한다. 과거 발
 
 | 도구 | 호환 버전 | 설치 | 이 세트가 제공하는 기능 |
 | --- | --- | --- | --- |
-| isthmus-cli | **0.16.0** | `npm install --global isthmus-cli@0.16.0` (Node 22.18.0 이상) | `check`·`query`·`graph`·`diff`(`--http` 포함)·`retentions`·`impact`·`preflight`·`trace`·`surface export`·`verify-runtime`·`extract-js`·`trace-navigation`, GitHub Action `ictechgy/isthmus@v0.16.0` |
+| isthmus-cli | **0.17.0** | `npm install --global isthmus-cli@0.17.0` (Node 22.18.0 이상) | `check`·`query`·`graph`·`diff`(`--http` 포함)·`retentions`·`impact`·`preflight`·`trace`·`surface export`·`verify-runtime`·`extract-js`·`trace-navigation`, GitHub Action `ictechgy/isthmus@v0.17.0` |
 | cartograph | **0.25.0** | GitHub Release 아카이브(`cartograph-0.25.0-macos-universal.tar.gz`), `brew install ictechgy/tap/cartograph`(tap의 최신판) | `bridges --target flutter`, `bridges --messages`·`--events`(v2), Expo Modules DSL(`mechanism`), `impact`, `dead --external-retentions`, `schema`(persistence), `routes`(http `route-call`: URLSession·Alamofire·Moya), `impact --format language-traversal`(`--roots-from`) |
 | kartograph | **0.20.0** | GitHub Release 아카이브(`kartograph-0.20.0.tar`/`.zip`), Gradle plugin `io.github.ictechgy.kartograph` | `impact --graph-file`, `bridges --target flutter --messages --graph-file`, `bridges --target flutter --events`, Expo Modules DSL(`mechanism`), `schema`(persistence), `routes --role client`(Retrofit·RestTemplate·RestClient·WebClient·`@HttpExchange`)·`--role server`(Spring MVC·WebFlux), `impact --format language-traversal`, `reach` |
 | dartograph | **0.16.1** | `dart pub global activate dartograph 0.16.1` | `bridges --format json`, `bridges --messages`·`--events --format json`(v2), `impact`, `schema`(persistence, `symbol.usr`), `routes --role client`(http·dio·retrofit.dart·chopper), `impact --format language-traversal` |
@@ -139,7 +139,7 @@ manifest와 일치함을 확인했고(macOS arm64), cold-cache workflow의 `api-
 
 isthmus 0.10.0은 http 도메인(check·query·`diff --http`·trace·surface)과 persistence·language-traversal 입력을
 받는다. 이 세트의 producer는 그 문서를 생산하는 첫 발행본이다 — cartograph 0.23.0(Homebrew·GitHub Release),
-kartograph 0.18.0(GitHub Release·Gradle Plugin Portal), dartograph 0.16.0(pub.dev), schemagraph 0.7.0(crates.io
+kartograph 0.18.0(GitHub Release·Gradle Plugin Portal), dartograph 0.17.0(pub.dev), schemagraph 0.7.0(crates.io
 `schemagraph-cli`·GitHub Release 아카이브), gartograph 0.9.0·rustograph 0.4.0(GitHub Release·Homebrew). 새로 더한
 schemagraph·gartograph·rustograph 행은 cold-cache CI가 발행 아카이브의 checksum과 `--version`을 manifest와 대조한다.
 cold-cache는 빌드 시간이 없는 schemagraph 릴리스 아카이브를 쓰고, crates.io 설치 경로는 아래 발행 전 확인에서 따로
@@ -147,7 +147,7 @@ cold-cache는 빌드 시간이 없는 schemagraph 릴리스 아카이브를 쓰�
 
 발행 전 확인(2026-09-30, macOS arm64): 위 여섯 producer의 발행 아카이브(cartograph는 formula·릴리스 노트의
 sha256, kartograph TAR·gartograph·rustograph·schemagraph는 발행 checksum 파일과 일치)와 격리한 pub cache의
-dartograph 0.16.0, 릴리스 브랜치에서 `npm pack`한 isthmus-cli 0.10.0 후보 tarball의 격리 설치본이
+dartograph 0.17.0, 릴리스 브랜치에서 `npm pack`한 isthmus-cli 0.10.0 후보 tarball의 격리 설치본이
 `scripts/verify-installed-compatibility.mjs`를 통과했다. 같은 후보와 cartograph·dartograph·kartograph 발행본으로
 `scripts/verify-cold-cache.mjs`의 고정 문서 조인·retention·preflight와 `fixtures/bridge-app` 3방향 MethodChannel
 조인도 통과했다. crates.io에서 격리 root로 `cargo install schemagraph-cli --version 0.7.0 --locked`한 설치본도
@@ -201,15 +201,15 @@ Expo Swift/Kotlin 4메서드와 RN 전역 이벤트의 명시된 source-fact 범
 
 ## 실측으로 확인한 범위 (2026-09-16, 2026-09-18 추가)
 
-2026-09-16 측정은 이전 세트(isthmus 0.6.0 · cartograph 0.16.0 · kartograph
+2026-09-16 측정은 이전 세트(isthmus 0.6.0 · cartograph 0.17.0 · kartograph
 0.10.0 · dartograph 0.10.0)에서 했다. 아래는 당시 검증 이력이며, 현재 조합의
 추가 측정은 위 절과 공개 코퍼스 결과를 따른다.
 
-- cartograph 0.16.0 `bridges` → isthmus 0.6.0 `retentions --for cartograph` →
-  cartograph 0.16.0 `dead --external-retentions`의 억제와 `--explain` 근거 문장을
+- cartograph 0.17.0 `bridges` → isthmus 0.6.0 `retentions --for cartograph` →
+  cartograph 0.17.0 `dead --external-retentions`의 억제와 `--explain` 근거 문장을
   공개 corpus(Flutter 스텁을 포함한 SwiftPM fixture)에서 확인했다.
   재현: `node scripts/verify-cartograph-roundtrip.mjs <cartograph> <dartograph> <fixture-root>`.
-- cartograph 0.16.0과 dartograph 0.10.0의 `bridges --messages`가 bridge-facts v2
+- cartograph 0.17.0과 dartograph 0.10.0의 `bridges --messages`가 bridge-facts v2
   (`transport: basic-message-channel`) 문서를 출력함을 확인했다.
 - kartograph의 `bridges` 실행은 2026-09-18에 해소됐다(아래 항목) — 위에서
   "0.10.0을 Android 프로젝트로 실행하지 않았다"는 제한은 더 이상 적용되지 않는다.

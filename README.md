@@ -85,7 +85,7 @@ Agents that speak MCP can call the other commands through [`isthmus serve`](docs
 [kartograph](https://github.com/ictechgy/kartograph) (Kotlin/Java) ·
 [schemagraph](https://github.com/ictechgy/schemagraph) (SQL/DB).
 
-This checkout targets **isthmus-cli 0.16.0**. Its compatible producer set is
+This checkout targets **isthmus-cli 0.17.0**. Its compatible producer set is
 cartograph **0.25.0**, kartograph **0.20.0**, dartograph **0.16.1**, schemagraph **0.7.0**,
 gartograph **0.9.1**, rustograph **0.4.1**, tsograph **0.10.0**, and pythograph **0.2.1**.
 Install commands, a fixed end-to-end example and a CI sketch are in
@@ -880,7 +880,7 @@ Release history is in [CHANGELOG.md](CHANGELOG.md), and per-version producer set
 
 - Features by first version: `diff` 0.1.4, `limitationScopes` 0.2.0, `preflight` 0.6.0,
   `retentions --for kartograph` and Objective-C Clang USR export 0.8.0, the `http` domain 0.10.0,
-  `trace` entry points 0.12.0, `task` 0.14.0, and `try`/`guard` 0.16.0.
+  `trace` entry points 0.12.0, `task` 0.14.0, `try`/`guard` 0.16.0, and common MCP/CLI v1 standard 0.17.0.
 - Actual macOS and Android fixture apps have exercised public plugin APIs for change preflight
   and runtime verification.
 - Earlier npm archives keep the manifest they were published with. tsograph was added to the
@@ -888,7 +888,7 @@ Release history is in [CHANGELOG.md](CHANGELOG.md), and per-version producer set
   does not list it, and the 0.11.0 tarball includes tsograph 0.2.0.
 - MethodChannel joins and the retention round trip are supported from cartograph 0.5.3+ and
   dartograph 0.1.1+ — exercised on a public battery plugin — and the round trip was re-verified
-  on a previous public set (cartograph 0.16.0, dartograph 0.10.0, isthmus 0.6.0).
+  on a previous public set (cartograph 0.17.0, dartograph 0.10.0, isthmus 0.6.0).
 - EventChannel v2 transport is implemented across the sister repositories, and `check` consumes
   the v2 Bridge/Event documents directly with transport-specific diagnostics.
 
